@@ -19,7 +19,7 @@ python -m pip install .
 policydiff
 ```
 
-Alternatively install the wheel with `python -m pip install policydiff-0.2.0-py3-none-any.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
+Alternatively install the wheel with `python -m pip install policydiff-0.3.0-py3-none-any.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
 
 ```bash
 policydiff serve pair.json --no-browser --port 8765
@@ -28,6 +28,53 @@ policydiff check pair.json --tolerance 5
 ```
 
 Exports embed both the demo and the requested data. Keep exports private when recordings are sensitive. The check command prints paired B minus A returns and duration differences. It exits 1 if any B return drops more than the tolerance in absolute reward units, 0 on pass and 2 for an input error. The demo has one lower return at seed 7. This is a screening threshold, not a significance test. Logs without rewards default to zero and cannot establish a reward regression.
+
+## Compare policies
+
+Try the bundled recordings without installing a simulator.
+
+```bash
+policydiff diff --stat
+policydiff diff --failures-only --actions
+policydiff diff --same-input --observations --visual
+policydiff diff --actions --same-input --observations --html report.html
+policydiff doctor
+```
+
+Open **Comparison report** and choose seed 42. In the observations table, click **Jump to 2.416 s** on the height row. The recorded torso heights differ by 0.624 m there. Switch to **Same input** to compare predictions on SAC's observations. The scenes always show the original rollouts.
+
+- **Actions** compares commands on each run's own trajectory. **Observations** compares recorded states. In Hopper this uses the 11 policy inputs, excluding horizontal position and clipping velocities to ±10. Both comparisons stop at the shorter run. Returns and step counts use full episodes.
+- **Same input** uses saved alternate predictions on A's frames. This requires the paired Hopper format. The tool refuses to infer these predictions from separate recordings.
+- **Peak** is the earliest largest absolute difference. MAE and RMSE use the original signal units. Correlation is undefined for constant inputs. Use `--frequency` with the analysis extra for the dominant non-DC FFT bin in Hz after mean removal and Hann windowing. Treat short, irregular and nonstationary signals with care.
+- **Failures only** filters for lower B returns. On seed 7 B scores 4.09 points less even though both policies reach the time limit. This flag measures reward regression, not task failure. Use `--json` for scripts. The diff command exits 0 on a successful comparison even when differences exist.
+
+### Files and training directories
+
+```bash
+policydiff diff pair.json
+policydiff diff examples/baseline examples/candidate --config
+policydiff diff run_a run_b --json
+policydiff doctor run_a --deployment deployment.json --robot robot.urdf
+python -m pip install '.[weights,yaml,analysis]'
+policydiff diff baseline.pt candidate.pt --weights
+```
+
+Supply one paired recording or two single-run recordings. To save one side, call `policydiff.save_run("run_a/trace.json", a, dt=0.02, seed=42, task="Reach")` after creating the folder. Supply the same task, seed, time origin, units, signal order and sample interval on both sides. Lists of episodes pair by task and seed. Duplicate or unmatched keys are rejected.
+
+Directory discovery looks at the top level for one recording (trace.json, episodes.json or results.json), one configuration (config, params or args with JSON or YAML extension) and one checkpoint. Specify a section or explicit files to resolve ambiguity. Config paths use JSON Pointer syntax. Lists are compared as whole values. Reports may include private settings, so review them before sharing.
+
+Weight comparisons support NumPy NPZ, Safetensors, PyTorch tensor dictionaries (.pt or .pth), and SB3 ZIP archives containing policy.pth. Only compare trusted files. PyTorch uses weights_only mode. L2 distance, baseline-relative distance and cosine similarity apply to identically named and shaped tensors. A zero denominator gives null. Matching names alone cannot establish shared training lineage.
+
+Doctor validates trace structure and finite values, checks supplied top-level control_hz, action_dim, observation_dim, joint_names and units where available, and scans checkpoint tensors. The URDF check assumes one command per movable non-mimic joint in document order. Omit this check for custom mappings. A pass covers the supplied metadata only. It cannot establish hardware readiness or infer preprocessing from weights.
+
+### Behavioral tests
+
+```bash
+policydiff test examples/suite.json
+policydiff test examples/suite.json pair.json --json
+```
+
+The sample suite intentionally fails five of 18 checks on the bundled data. The example 0.5 m height threshold is exceeded on five seeds. Define a JSON or YAML tests list with inclusive min and/or max bounds. Episode metrics include B's return, duration in seconds and return_delta (B minus A). Signal metrics combine actions, observations or same_input with mae, rmse or peak using a dot, plus a signal name. Use the exact names shown by diff. Exit codes are 0 for pass, 1 for failed checks and 2 for invalid suites or inputs.
 
 ## Investigate a failure
 
@@ -78,7 +125,7 @@ policydiff serve skeleton.json
 
 ## Development
 
-Run `python -m unittest test_recorder test_features`. Optional integration tests skip when dependencies are absent. Run `python test_browser.py` with Playwright and Chromium installed while serving the default demo on port 8765. Build a wheel with `python -m pip wheel . --no-deps -w dist`.
+Run `python -m unittest test_recorder test_features test_diff`. Optional integration tests skip when dependencies are absent. Run `python test_report_browser.py` for report navigation. Run `python test_browser.py` with Playwright and Chromium installed while serving the default demo on port 8765. Build a wheel with `python -m pip wheel . --no-deps -w dist`.
 
 The bundled data was generated with Gymnasium 1.2.2, NumPy 2.5.5 and MuJoCo 3.3.7. The evaluate command downloads the two public archives in SOURCES.md unless sac.zip and td3.zip exist locally. It verifies their hashes and reads specific raw actor tensors into NumPy. Each actor uses two ReLU layers and a tanh output. SAC uses the deterministic mean. No pickle is executed by this command.
 

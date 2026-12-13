@@ -44,3 +44,11 @@ def record_gym(env, predict, name, seed, steps=1000):
             break
         obs=nxt
     return run
+
+
+def save_run(path, run, *, dt, seed=0, task='Robot', outcome='Recorded'):
+    """Write one side of a future two-file diff."""
+    if len(run.frames) < 2 or not .00001 <= dt <= 60:
+        raise ValueError("Expected at least two frames and a valid timestep")
+    episode = dict(task=task, signals=run.schema, seed=seed, dt=dt, runs=[run.data(outcome)])
+    Path(path).write_text(json.dumps([episode], allow_nan=False), encoding='utf8')

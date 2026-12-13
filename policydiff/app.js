@@ -5,6 +5,18 @@ const icon=i=>'<svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8"
 document.querySelectorAll('[data-i]').forEach(e=>e.insertAdjacentHTML('afterbegin',icon(e.dataset.i)))
 let generic=false,signals,states,commands
 const hopper={1:['Torso height','m'],0:['Position X','m'],6:['Forward speed','m/s'],2:['Torso angle','rad'],3:['Hip angle','rad'],4:['Knee angle','rad'],5:['Ankle angle','rad'],12:['Hip action',''],13:['Knee action',''],14:['Ankle action',''],34:['Reward','']}
+for(const [i,label] of ['X','Z','Pitch','Hip','Knee','Ankle'].entries())
+ hopper[36+i]=[label+' velocity (observation)',i<2?'m/s':'rad/s']
+function showPeaks(index){
+ for(const el of document.querySelectorAll('#diffReport section'))el.hidden=el.id!=='peak-'+index
+}
+function inspectPeak(i,modeName,column,step){
+ episodes=initial;populate();init(i);page(false)
+ $('signal').value=!generic&&column>=6&&column<=11?column+30:column
+ setMode(modeName);jump(step)
+ $('diffReport').open=false
+ $('workspace').scrollIntoView()
+}
 function configure(){
  generic=!!ep.signals
  document.querySelector('h1').textContent=generic?ep.task:'Hopper'
@@ -15,13 +27,14 @@ function configure(){
  commands=generic?ep.signals[1].map((_,i)=>1+states.length+i):[12,13,14]
  signals=generic?['Reward',...ep.signals.flat()].map(s=>[s,'']):hopper
  $('signal').replaceChildren()
- for(const j of generic?[...states,...commands,0]:[1,0,6,2,3,4,5,12,13,14,34]) $('signal').add(new Option(signals[j][0],j))
+ for(const j of generic?[...states,...commands,0]:[1,0,6,2,3,4,5,12,13,14,34,36,37,38,39,40,41]) $('signal').add(new Option(signals[j][0],j))
 }
 let episodes=initial||demo,ep,runs,names,last,common,idx,peak,peakDelta,playing=false,overlay=false,trails=true,mode='state',full=false,focus=-1,origin,start
 const frame=(k,i=idx)=>runs[k].frames[i], sec=i=>(ep.dt*i).toFixed(3), num=x=>x==null?'—':x.toFixed(3)
 const sig=()=>+$('signal').value
 const values=(i,j)=>{
  const a=frame(0,i),b=frame(1,i)
+ if(!generic&&j>=36&&j<=41)return [a,b].map(f=>f?Math.min(10,Math.max(-10,f[j-30])):undefined)
  return [a?.[j], mode==='replay'?a?.[j+3]:b?.[j]]
 }
 function init(index){
@@ -29,6 +42,7 @@ function init(index){
  common=Math.min(...runs.map(r=>r.frames.length))-1
  last=Math.max(...runs.map(r=>r.frames.length))-1
  idx=episodes===demo?Math.min(270,common):0
+ if($('peakEpisode')&&episodes===initial){$('peakEpisode').value=index;showPeaks(index)}
  $('seek').max=last;$('seed').value=index
  $('la').textContent=names[0];$('lb').textContent=names[1]
  $('type').textContent=[...new Set(runs.map(r=>r.source))].join(' / ')

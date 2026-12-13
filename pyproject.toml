@@ -4,12 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "policydiff"
-version = "0.2.0"
+version = "0.3.0"
 description = "Offline comparison and regression testing for robot policies"
 readme = "README.md"
 requires-python = ">=3.10"
 
 [project.optional-dependencies]
+weights = ["torch>=2.6", "numpy", "safetensors"]
+yaml = ["PyYAML>=6"]
+analysis = ["numpy"]
 sim = ["packaging", "mujoco==3.3.7", "gymnasium==1.2.2", "numpy", "imageio", "pillow"]
 logs = ["mcap-ros2-support>=0.5", "pyarrow>=14"]
 sb3 = ["stable-baselines3>=2.5,<3"]

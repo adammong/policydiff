@@ -1,0 +1,7 @@
+{
+  "tests": [
+    {"name":"Return drops by at most five points","metric":"return_delta","min":-5},
+    {"name":"Candidate runs for eight seconds","metric":"duration","min":8},
+    {"name":"Torso paths stay within half a meter vertically","metric":"observations.peak","signal":"height","max":0.5}
+  ]
+}

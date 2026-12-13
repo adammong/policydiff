@@ -1,0 +1,1 @@
+{"training":{"learning_rate":0.0003,"epochs":10},"joint_names":["hip","knee","ankle"],"control_hz":125,"action_dim":3,"observation_dim":11}

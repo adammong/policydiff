@@ -1,0 +1,263 @@
+"""Discover local artifacts and check their compatibility before comparing them."""
+
+import io
+import json
+import pickle
+import zipfile
+from math import isfinite
+from pathlib import Path
+
+WEIGHTS = {".pt", ".pth", ".safetensors", ".npz", ".zip"}
+DEMO = Path(__file__).with_name("episodes.json")
+
+
+def config(path):
+    if path.suffix.lower() == ".json":
+        value = json.loads(path.read_text(encoding="utf8"))
+    else:
+        try:
+            import yaml
+        except ImportError as exc:
+            raise ValueError("Install the yaml extra for YAML files") from exc
+        try:
+            value = yaml.safe_load(path.read_text(encoding="utf8"))
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid YAML in {path}") from exc
+    if not isinstance(value, dict):
+        raise TypeError(f"{path} must contain a configuration mapping")
+    json.dumps(value, allow_nan=False)
+    return value
+
+
+def discover(source, wanted):
+    path = Path(source)
+    if path.is_dir():
+        found = {}
+        for item in sorted(path.iterdir()):
+            if not item.is_file():
+                continue
+            ext = item.suffix.lower()
+            if ext in WEIGHTS:
+                kind = "weights"
+            elif item.stem in ("config", "params", "args") and ext in (
+                ".json",
+                ".yaml",
+                ".yml",
+            ):
+                kind = "config"
+            elif item.name in ("episodes.json", "trace.json", "results.json"):
+                kind = "trace"
+            else:
+                continue
+            if kind not in wanted:
+                continue
+            if kind in found:
+                raise ValueError(
+                    f"Multiple {kind} files in {path}. Pass explicit files."
+                )
+            found[kind] = item
+        if not found:
+            raise ValueError(f"No requested artifacts in {path}")
+        return found
+    if not path.is_file():
+        raise ValueError(f"Missing input {path}")
+    ext = path.suffix.lower()
+    if ext in WEIGHTS:
+        kind = "weights"
+    elif ext in (".yaml", ".yml"):
+        kind = "config"
+    elif ext == ".json":
+        obj = json.loads(path.read_text(encoding="utf8"))
+        kind = (
+            "trace"
+            if isinstance(obj, list) or isinstance(obj, dict) and "runs" in obj
+            else "config"
+        )
+    else:
+        raise ValueError(f"Unknown input format {ext}")
+    return {kind: path}
+
+
+def validate(ep):
+    if not isinstance(ep["seed"], int) or not 0.00001 <= ep["dt"] <= 60:
+        raise ValueError("Expected integer seed and valid sampling interval")
+    generic = "signals" in ep
+    if generic:
+        groups = ep["signals"]
+        if (
+            not isinstance(ep.get("task"), str)
+            or len(groups) != 2
+            or any(
+                not isinstance(g, list)
+                or not g
+                or not all(isinstance(s, str) and s for s in g)
+                or len(set(g)) != len(g)
+                for g in groups
+            )
+        ):
+            raise ValueError("Expected task and two groups of unique signal names")
+        width = sum(map(len, groups)) + 2
+    else:
+        width = 35
+    for run in ep["runs"]:
+        if not all(isinstance(run[key], str) for key in ("name", "source", "outcome")):
+            raise ValueError("Run metadata must be text")
+        if not isfinite(run["score"]) or len(run["frames"]) < 2:
+            raise ValueError("Expected finite score and at least two frames")
+        for i, row in enumerate(run["frames"]):
+            if not isinstance(row, list) or len(row) != width:
+                raise ValueError(f"Frame {i} expected {width} entries")
+            if generic and row[-1] is not None and not isinstance(row[-1], str):
+                raise ValueError("Expected base64 image or null")
+            for j, v in enumerate(row[:-1] if generic else row):
+                if not generic and 15 <= j < 18 and v is None:
+                    continue
+                if not isinstance(v, (float, int)) or not isfinite(v):
+                    raise ValueError(
+                        f"Non-finite or invalid value at frame {i}, column {j}"
+                    )
+
+
+def traces(path, count):
+    data = json.loads(path.read_text(encoding="utf8"))
+    if isinstance(data, dict):
+        data = [data]
+    if not data:
+        raise ValueError("Empty trace")
+    result = {}
+    for ep in data:
+        if len(ep["runs"]) != count:
+            raise ValueError(
+                f"Expected {count} run(s) per episode in {path}. Use one paired file or two single-run files."
+            )
+        validate(ep)
+        key = (ep.get("task"), ep["seed"])
+        if key in result:
+            raise ValueError(f"Duplicate task and seed {key}")
+        result[key] = ep
+    return result
+
+
+def paired(paths):
+    left = traces(paths[0], 3 - len(paths))
+    if len(paths) == 1:
+        return list(left.values())
+    right = traces(paths[1], 1)
+    if left.keys() != right.keys():
+        raise ValueError("Task and seed sets must match")
+    pairs = []
+    for key, a in left.items():
+        b = right[key]
+        if a["dt"] != b["dt"] or a.get("signals") != b.get("signals"):
+            raise ValueError(f"Sampling interval or signal order differs at {key}")
+        if "signals" not in a:
+            # Each file's alternate predictions may belong to an unrelated actor.
+            for run in a["runs"] + b["runs"]:
+                for row in run["frames"]:
+                    row[15:18] = [None] * 3
+        pairs.append(dict(a, runs=a["runs"] + b["runs"]))
+    return pairs
+
+
+def weights(path):
+    try:
+        import numpy as np
+    except ImportError as exc:
+        raise ValueError("Install the weights extra for checkpoints") from exc
+    ext = path.suffix.lower()
+    try:
+        if ext == ".npz":
+            with np.load(path, allow_pickle=False) as archive:
+                raw = dict(archive)
+        elif ext == ".safetensors":
+            from safetensors.numpy import load_file
+
+            raw = load_file(str(path))
+        else:
+            import torch
+
+            stream = path
+            if ext == ".zip":
+                with zipfile.ZipFile(path) as archive:
+                    stream = io.BytesIO(archive.read("policy.pth"))
+            raw = torch.load(stream, map_location="cpu", weights_only=True)
+            for key in ("state_dict", "model_state_dict"):
+                if isinstance(raw, dict) and key in raw:
+                    raw = raw[key]
+                    break
+            if not isinstance(raw, dict):
+                raise ValueError("Expected tensor state dictionary")
+            raw = {
+                k: v.detach().double().numpy()
+                for k, v in raw.items()
+                if torch.is_tensor(v) and not v.is_complex()
+            }
+    except ImportError as exc:
+        raise ValueError("Install the weights extra for this format") from exc
+    except (
+        zipfile.BadZipFile,
+        pickle.UnpicklingError,
+        RuntimeError,
+        EOFError,
+        IndexError,
+        KeyError,
+    ) as exc:
+        raise ValueError(f"Cannot read tensor checkpoint {path}") from exc
+    if not raw:
+        raise ValueError("No tensors found")
+    for name, v in raw.items():
+        if v.dtype.kind not in "fiub" or not v.size or not np.isfinite(v).all():
+            raise ValueError(f"Empty, nonnumeric or non-finite tensor {name}")
+    return raw
+
+
+def compare_weights(a, b):
+    import numpy as np
+
+    result = []
+    for name in sorted(a.keys() | b.keys()):
+        x, y = a.get(name), b.get(name)
+        row = {
+            "layer": name,
+            "a_shape": None if x is None else list(x.shape),
+            "b_shape": None if y is None else list(y.shape),
+        }
+        if x is None or y is None:
+            row["status"] = "added" if x is None else "removed"
+        elif x.shape != y.shape:
+            row["status"] = "shape mismatch"
+        else:
+            u, v = x.astype(float).ravel(), y.astype(float).ravel()
+            na, nb = float(np.linalg.norm(u)), float(np.linalg.norm(v))
+            delta = float(np.linalg.norm(v - u))
+            row.update(
+                status="changed" if delta else "equal",
+                l2=delta,
+                relative=delta / na if na else None,
+                cosine=float(u @ v) / (na * nb) if na and nb else None,
+            )
+        result.append(row)
+    return result
+
+
+def config_diff(a, b, path=""):
+    changes = []
+    for key in sorted(a.keys() | b.keys()):
+        label = path + "/" + key.replace("~", "~0").replace("/", "~1")
+        x, y = a.get(key), b.get(key)
+        if isinstance(x, dict) and isinstance(y, dict):
+            changes.extend(config_diff(x, y, label))
+        elif key not in a or key not in b or x != y or type(x) != type(y):
+            changes.append(
+                {
+                    "path": label,
+                    "status": "added"
+                    if key not in a
+                    else "removed"
+                    if key not in b
+                    else "changed",
+                    "before": x,
+                    "after": y,
+                }
+            )
+    return changes

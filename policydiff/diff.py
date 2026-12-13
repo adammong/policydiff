@@ -1,0 +1,476 @@
+"""Pair recordings by task and seed, then compare synchronized samples."""
+
+import json
+import math
+from html import escape
+from pathlib import Path
+from statistics import fmean
+
+from .artifacts import (
+    DEMO,
+    compare_weights,
+    config,
+    config_diff,
+    discover,
+    paired,
+    traces,
+    weights,
+)
+
+KINDS = {"trace", "config", "weights"}
+OBS = [
+    "height",
+    "pitch",
+    "hip",
+    "knee",
+    "ankle",
+    "x velocity",
+    "z velocity",
+    "pitch rate",
+    "hip rate",
+    "knee rate",
+    "ankle rate",
+]
+
+
+def signal_stats(ep, observations, same_input, frequency=False):
+    a, b = ep["runs"]
+    generic = "signals" in ep
+    if same_input and generic:
+        raise ValueError("Same-input predictions require paired Hopper recordings")
+    if generic:
+        names = ep["signals"][0 if observations else 1]
+        start = 1 if observations else 1 + len(ep["signals"][0])
+    else:
+        names = OBS if observations else ["hip", "knee", "ankle"]
+        start = 1 if observations else 12
+    if same_input:
+        if any(None in f[15:18] for f in a["frames"]):
+            raise ValueError("No verified same-input predictions")
+        rows = [(f, f) for f in a["frames"]]
+    else:
+        rows = list(zip(a["frames"], b["frames"]))
+    result = []
+    for j, name in enumerate(names, start):
+
+        def sample(row, k):
+            x = row[k]
+            return (
+                min(10, max(-10, x)) if not generic and observations and k >= 6 else x
+            )
+
+        x = [sample(r, j) for r, _ in rows]
+        y = [sample(r, j + 3 if same_input else j) for _, r in rows]
+        d = [abs(u - v) for u, v in zip(x, y)]
+        peak = d.index(max(d))
+        mx, my = fmean(x), fmean(y)
+        xx = sum((v - mx) ** 2 for v in x)
+        yy = sum((v - my) ** 2 for v in y)
+        corr = (
+            sum((u - mx) * (v - my) for u, v in zip(x, y)) / math.sqrt(xx * yy)
+            if xx and yy
+            else None
+        )
+        stats = {
+            "signal": name,
+            "samples": len(d),
+            "mae": fmean(d),
+            "rmse": math.sqrt(fmean(v * v for v in d)),
+            "peak": d[peak],
+            "step": peak,
+            "seconds": peak * ep["dt"],
+            "correlation": corr,
+        }
+        if frequency:
+            import numpy as np
+
+            def dominant(values):
+                if len(values) < 4 or min(values) == max(values):
+                    return None
+                spectrum = np.abs(
+                    np.fft.rfft(
+                        (np.array(values) - fmean(values)) * np.hanning(len(values))
+                    )
+                )
+                return (int(np.argmax(spectrum[1:])) + 1) / (len(values) * ep["dt"])
+
+            stats.update(a_hz=dominant(x), b_hz=dominant(y))
+        result.append(stats)
+    return result
+
+
+def compare(args):
+    selected = {k for k in ("config", "weights") if getattr(args, k)}
+    explicit = args.actions or args.observations or args.same_input or args.frequency
+    if explicit or args.failures_only:
+        selected.add("trace")
+    sources = args.inputs or [DEMO]
+    if len(sources) > 2:
+        raise ValueError("Provide one paired trace or two inputs")
+    files = [discover(p, selected or KINDS) for p in sources]
+    kinds = selected or set.union(*(set(f) for f in files))
+    if any(kinds - set(f) for f in files):
+        raise ValueError(
+            "Artifact types differ or are missing. Select a shared section explicitly."
+        )
+    if len(files) == 1 and kinds != {"trace"}:
+        raise ValueError("Config and weight comparisons require two inputs")
+    out = {}
+    episodes = []
+    if "config" in kinds:
+        out["config"] = config_diff(*(config(f["config"]) for f in files))
+    if "weights" in kinds:
+        out["weights"] = compare_weights(*(weights(f["weights"]) for f in files))
+    if "trace" in kinds:
+        all_eps = paired([f["trace"] for f in files])
+        details = []
+        for ep in all_eps:
+            a, b = ep["runs"]
+            delta = b["score"] - a["score"]
+            if args.failures_only and delta >= 0:
+                continue
+            episodes.append(ep)
+            row = {
+                "task": ep.get("task", "Hopper"),
+                "seed": ep["seed"],
+                "a": a["name"],
+                "b": b["name"],
+                "a_return": a["score"],
+                "b_return": b["score"],
+                "delta": round(delta, 9),
+                "a_steps": len(a["frames"]),
+                "b_steps": len(b["frames"]),
+            }
+            if not args.stat:
+                if (
+                    args.actions
+                    or (args.frequency and not args.same_input)
+                    or not explicit
+                ):
+                    row["actions"] = signal_stats(ep, False, False, args.frequency)
+                if args.same_input:
+                    row["same_input"] = signal_stats(ep, False, True, args.frequency)
+                if args.observations or not explicit:
+                    row["observations"] = signal_stats(ep, True, False, args.frequency)
+            details.append(row)
+        out["summary"] = {
+            "total": len(all_eps),
+            "shown": len(details),
+            "lower_returns": sum(r["delta"] < 0 for r in details),
+            "mean_delta": fmean(r["delta"] for r in details) if details else None,
+        }
+        out["episodes"] = details
+    if args.stat:
+        for k in ("weights", "config"):
+            if k in out:
+                rows = out[k]
+                out[k] = {
+                    status: sum(r["status"] == status for r in rows)
+                    for status in sorted({r["status"] for r in rows})
+                }
+    return out, episodes
+
+
+def doctor(args):
+    files = discover(args.input or DEMO, KINDS)
+    messages = []
+    errors = []
+    configs = []
+    if "config" in files:
+        configs.append(config(files["config"]))
+    if args.deployment:
+        configs.append(config(Path(args.deployment)))
+    for c in configs:
+        for key in ("control_hz", "action_dim", "observation_dim"):
+            if key in c and (
+                type(c[key]) not in (int, float)
+                or c[key] <= 0
+                or (key != "control_hz" and type(c[key]) != int)
+            ):
+                errors.append(f"Invalid {key}")
+        if "joint_names" in c:
+            names = c["joint_names"]
+            if (
+                not isinstance(names, list)
+                or not names
+                or not all(isinstance(n, str) and n for n in names)
+                or len(names) != len(set(names))
+            ):
+                errors.append("Invalid or duplicate joint_names")
+            elif "action_dim" in c and len(names) != c["action_dim"]:
+                errors.append("joint_names length differs from action_dim")
+        messages.append("Configuration parsed")
+    if args.robot:
+        from xml.etree import ElementTree
+
+        try:
+            robot = ElementTree.parse(args.robot).getroot()
+        except ElementTree.ParseError as exc:
+            raise ValueError("Malformed URDF") from exc
+        joints = [
+            j.attrib["name"]
+            for j in robot.findall("joint")
+            if j.get("type") in ("revolute", "continuous", "prismatic")
+            and j.find("mimic") is None
+        ]
+        if robot.tag != "robot" or not joints or len(joints) != len(set(joints)):
+            raise ValueError("Expected URDF with unique movable joints")
+        messages.append(f"{len(joints)} movable non-mimic URDF joints")
+        if not any("joint_names" in c for c in configs):
+            errors.append("Provide joint_names to check URDF mapping")
+        for c in configs:
+            if "joint_names" in c and joints != c["joint_names"]:
+                errors.append("joint_names differ from URDF document order")
+    if len(configs) == 2:
+        for key in (
+            "control_hz",
+            "joint_names",
+            "observation_dim",
+            "action_dim",
+            "units",
+        ):
+            if (
+                key in configs[0]
+                and key in configs[1]
+                and configs[0][key] != configs[1][key]
+            ):
+                errors.append(f"Deployment mismatch in {key}")
+    if "weights" in files:
+        tensors = weights(files["weights"])
+        messages.append(f"{len(tensors)} finite tensors")
+    if "trace" in files:
+        data = json.loads(files["trace"].read_text(encoding="utf8"))
+        first = data[0] if isinstance(data, list) and data else data
+        count = len(first["runs"])
+        if count not in (1, 2):
+            raise ValueError("Expected one or two runs")
+        eps = traces(files["trace"], count)
+        for ep in eps.values():
+            obs, act = map(len, ep.get("signals", [OBS, range(3)]))
+            for c in configs:
+                for key, value in [
+                    ("observation_dim", obs),
+                    ("action_dim", act),
+                    ("control_hz", 1 / ep["dt"]),
+                ]:
+                    if key in c and not math.isclose(c[key], value, rel_tol=0.0001):
+                        errors.append(
+                            f"Seed {ep['seed']} {key} differs from trace ({value:g})"
+                        )
+        messages.append(f"{len(eps)} valid episode(s)")
+    if not configs:
+        messages.append("No configuration supplied. Deployment checks skipped.")
+    return {"checks": messages, "errors": errors}
+
+
+def fmt(v):
+    return "—" if v is None else f"{v:.7g}" if isinstance(v, float) else str(v)
+
+
+def terminal(data):
+    lines = ["PolicyDiff"]
+    for section in ("config", "weights"):
+        if section not in data:
+            continue
+        rows = data[section]
+        lines.append(section.upper())
+        if isinstance(rows, dict):
+            lines.append(json.dumps(rows))
+            continue
+        if not rows:
+            lines.append("No changes")
+        for r in rows:
+            if section == "config":
+                for sign, key, skip in [
+                    ("-", "before", "added"),
+                    ("+", "after", "removed"),
+                ]:
+                    if r["status"] != skip:
+                        lines.append(f"{sign} {r['path']}  {json.dumps(r[key])}")
+            else:
+                metrics = " ".join(
+                    f"{k}={fmt(r[k])}" for k in ("l2", "relative", "cosine") if k in r
+                )
+                lines.append(
+                    f"{r['status']:15} {r['layer']}  {r['a_shape']} → {r['b_shape']} {metrics}"
+                )
+    if "summary" in data:
+        s = data["summary"]
+        lines.append(
+            f"{s['shown']}/{s['total']} episodes · lower returns {s['lower_returns']} · mean Δ {fmt(s['mean_delta'])}"
+        )
+    for r in data.get("episodes", []):
+        lines.append(
+            f"{r['task']} seed {r['seed']}  {r['a']} {fmt(r['a_return'])} → {r['b']} {fmt(r['b_return'])}  Δ {fmt(r['delta'])}  steps {r['a_steps']} → {r['b_steps']}"
+        )
+        for section in ("actions", "observations", "same_input"):
+            if section not in r:
+                continue
+            freq = "a_hz" in r[section][0]
+            lines.append(
+                f"  {section:20}      MAE      RMSE      Peak    Time(s)      Corr"
+                + ("    A Hz    B Hz" if freq else "")
+            )
+            for row in r[section]:
+                keys = ["mae", "rmse", "peak", "seconds", "correlation"] + (
+                    ["a_hz", "b_hz"] if freq else []
+                )
+                lines.append(
+                    f"  {row['signal']:20} "
+                    + " ".join(f"{fmt(row[k]):>9}" for k in keys)
+                )
+    return "\n".join(lines)
+
+
+def register(cmd):
+    d = cmd.add_parser(
+        "diff", help="Compare recordings, configs or checkpoints (default: demo)"
+    )
+    d.add_argument("inputs", nargs="*", type=Path)
+    for flag, helptext in {
+        "stat": "Summaries only",
+        "config": "Compare JSON or YAML settings",
+        "weights": "Compare tensor values",
+        "actions": "Executed controls",
+        "observations": "Recorded states or Hopper observations",
+        "same_input": "Use both actors on A observations",
+        "frequency": "Estimate dominant non-DC frequency",
+        "failures_only": "Only show lower candidate returns",
+        "json": "Machine-readable output",
+        "visual": "Launch browser report",
+        "no_browser": "Disable browser launch",
+    }.items():
+        d.add_argument(
+            "--" + flag.replace("_", "-"), action="store_true", help=helptext
+        )
+    d.add_argument("--html", type=Path, help="Save self-contained HTML")
+    d.add_argument("--port", type=int, default=8765)
+    p = cmd.add_parser(
+        "doctor", help="Validate recordings, checkpoints and deployment metadata"
+    )
+    p.add_argument("input", nargs="?", type=Path)
+    p.add_argument("--deployment", type=Path)
+    p.add_argument(
+        "--robot", type=Path, help="Check declared joint names against URDF order"
+    )
+    suite = cmd.add_parser("test", help="Run offline behavioral thresholds")
+    suite.add_argument("suite", type=Path)
+    suite.add_argument("trace", type=Path, nargs="?")
+    suite.add_argument("--json", action="store_true")
+    p.add_argument("--json", action="store_true")
+
+
+def run(args):
+    from .cli import render, serve
+
+    if args.command == "test":
+        from .gates import test_suite
+
+        rows = test_suite(args.suite, args.trace)
+        if args.json:
+            print(json.dumps(rows, indent=2))
+        else:
+            for r in rows:
+                t = r["test"]
+                print(
+                    "PASS" if r["passed"] else "FAIL",
+                    r["task"],
+                    r["seed"],
+                    t.get("name", t["metric"]),
+                    fmt(r["value"]),
+                )
+            print(f"{sum(not r['passed'] for r in rows)} failed / {len(rows)} checks")
+        return int(any(not r["passed"] for r in rows))
+    if args.command == "doctor":
+        try:
+            result = doctor(args)
+        except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
+            result = {"checks": [], "errors": [str(exc)]}
+        if args.json:
+            print(json.dumps(result))
+        else:
+            for s in result["checks"]:
+                print("  ", s)
+            for s in result["errors"]:
+                print("ERROR", s)
+            print("FAIL" if result["errors"] else "PASS")
+        return int(bool(result["errors"]))
+    if args.stat and (args.same_input or args.frequency):
+        raise ValueError("Remove --stat for signal metrics")
+    if args.json and args.visual:
+        raise ValueError("Use --html with --json instead of --visual")
+    data, eps = compare(args)
+    text = terminal(data)
+    print(json.dumps(data, indent=2, allow_nan=False) if args.json else text)
+    if args.visual or args.html:
+        block = (
+            '<pre style="padding:20px;overflow:auto;background:#13161c;color:#d6e3fa">'
+            + escape(text)
+            + "</pre>"
+        )
+        if eps:
+            panels = []
+            for i, (episode, record) in enumerate(zip(eps, data["episodes"])):
+                rows = []
+                for key, mode in [
+                    ("actions", "actions"),
+                    ("same_input", "replay"),
+                    ("observations", "state"),
+                ]:
+                    for j, row in enumerate(record.get(key, [])):
+                        if "signals" in episode:
+                            col = (
+                                j
+                                + 1
+                                + (len(episode["signals"][0]) if mode != "state" else 0)
+                            )
+                        else:
+                            col = j + (1 if mode == "state" else 12)
+                        label = f"Seed {record['seed']} · {key} · {row['signal']} · {row['seconds']:.3f} s"
+                        cells = "".join(
+                            f"<td>{fmt(row[k])}</td>"
+                            for k in ("mae", "rmse", "correlation", "peak")
+                        )
+                        rows.append(
+                            f"""<tr><td>{key.replace("_", " ").title()}</td><td>{escape(row["signal"])}</td>{cells}<td><button class="push" aria-label="{escape(label)}" onclick="inspectPeak({i},'{mode}',{col},{row["step"]})">Jump to {row["seconds"]:.3f} s →</button></td></tr>"""
+                        )
+                if rows:
+                    panels.append(
+                        f"""<section id="peak-{i}" {"hidden" if i else ""}><div class="panel scroll" style="max-height:40vh"><table>
+                    <tr><th>Group</th><th>Signal</th><th>MAE</th><th>RMSE</th><th>Correlation</th><th>Peak |Δ|</th><th>Playback</th></tr>"""
+                        + "".join(rows)
+                        + "</table></div></section>"
+                    )
+            if panels:
+                options = "".join(
+                    f"""<option value="{i}">{escape(r["task"])} · Seed {r["seed"]} · Δ return {fmt(r["delta"])}</option>"""
+                    for i, r in enumerate(data["episodes"])
+                )
+                block = (
+                    '<div class="row" style="margin:16px 0;flex-wrap:wrap"><h2>Peak differences</h2><select id="peakEpisode" aria-label="Report episode" onchange="showPeaks(this.value)">'
+                    + options
+                    + "</select></div>"
+                    + "".join(panels)
+                    + '<details><summary style="cursor:pointer;margin-top:12px">Full report</summary>'
+                    + block
+                    + "</details>"
+                )
+            html = render(episodes=eps).replace(
+                "<main>",
+                '<main><details id="diffReport"><summary style="cursor:pointer;padding-top:16px">Comparison report</summary>'
+                + block
+                + "</details>",
+                1,
+            )
+        else:
+            html = (
+                '<!doctype html><meta charset="utf-8"><title>PolicyDiff</title><body style="background:#13161c">'
+                + block
+            )
+        if args.html:
+            if args.html.suffix.lower() != ".html":
+                raise ValueError("Use an .html output path")
+            args.html.write_text(html, encoding="utf8")
+        if args.visual:
+            serve(html, args.port, not args.no_browser)
+    return 0
