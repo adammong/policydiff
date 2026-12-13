@@ -2,6 +2,14 @@
 
 Compare paired robot recordings locally. The default demo includes six seeded SAC vs TD3 simulations. The viewer and recorder need Python 3.10+ and no external runtime dependencies.
 
+## Demo
+
+Watch SAC and TD3 hop side by side on seed 42. **Peak Δ** jumps to the largest gap in torso height. **Overlay** shows where the robots diverge, and **Same input** compares the actions both policies predict from SAC’s observations.
+
+[![PolicyDiff replay comparing SAC and TD3 in MuJoCo Hopper](demo.gif)](demo.mp4)
+
+[Watch the full 17-second demo (MP4)](demo.mp4)
+
 ## Install and launch
 
 From the source checkout, run these commands in a virtual environment.
