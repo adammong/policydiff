@@ -6,3 +6,9 @@
   - `td3.zip` SHA-256: `485b7c8f76dac287a19338604d0f40913a74928cee5ffa42775993ae45ac241e`
 
 Layer widths were verified from actor tensor sizes and hyperparameters from archive metadata; model weight and optimizer pickle files were not loaded or executed. Both archives report Stable-Baselines3 1.5.1a8.
+
+## UR5e demonstration and rendering
+
+The [MuJoCo Menagerie UR5e model](https://github.com/google-deepmind/mujoco_menagerie/tree/526cc497b73413ecd990200b926be9357c6e6b26/universal_robots_ur5e) supplies the visual OBJ meshes and actuator settings. Copyright 2018 ROS Industrial Consortium, distributed under the [BSD 3-Clause terms](policydiff/UR5e-LICENSE.txt). The packaged arm recording includes compiled mesh coordinates, faces, material colors, the license and simulated poses. To regenerate, install the sim extra and run `python example_arm.py /path/to/mujoco_menagerie/universal_robots_ur5e` from the checkout. Both controllers follow the same scripted joint targets. Run B receives targets 180 ms later. The reward is the negative Euclidean norm of the joint tracking error against the undelayed target at each sample.
+
+[Three.js 0.160.1](https://www.npmjs.com/package/three/v/0.160.1) is bundled as build/three.min.js for offline WebGL rendering under the [MIT license](policydiff/three-LICENSE.txt).

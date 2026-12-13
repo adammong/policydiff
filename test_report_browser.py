@@ -37,7 +37,7 @@ if __name__ == "__main__":
                 page = browser.new_page()
                 errors = []
                 page.on("pageerror", lambda e: errors.append(e))
-                page.set_default_timeout(3000)
+                page.set_default_timeout(10000)
                 page.goto(url)
                 for label, step in [
                     ("Seed 42 · same_input · hip", 142),

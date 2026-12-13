@@ -1,0 +1,594 @@
+// One persistent WebGL context per viewport. Layout changes reuse the contexts.
+const modelView = (() => {
+  const T = window.THREE,
+    pool = [],
+    active = [];
+  let azimuth,
+    elevation,
+    zoom,
+    model,
+    joints = [],
+    scale = {},
+    series = [],
+    heat = true,
+    fit;
+  const stops = ['#314c84', '#309eac', '#f1ca60', '#ff843b', '#ef414c'];
+  function shade(fraction) {
+    let u = Math.min(3.99999, Math.max(0, fraction * 4)),
+      i = Math.floor(u);
+    return new T.Color(stops[i]).lerp(new T.Color(stops[i + 1]), u - i);
+  }
+  function reset() {
+    azimuth = model ? -0.54 : 0.28;
+    elevation = model ? 0.32 : 0.17;
+    zoom = 1;
+  }
+  function prepare(keepView = false) {
+    model = ep.model;
+    joints = model
+      ? model.joints
+      : generic
+        ? []
+        : ['Hip', 'Knee', 'Ankle'].map((name, i) => ({
+            name,
+            column: i + 3,
+            body: i + 1,
+            unit: 'rad',
+          }));
+    if (!keepView) {
+      reset();
+      $('heatMode').replaceChildren(new Option('Joint position', 'pose'));
+      if (!generic || model?.actionUnit)
+        $('heatMode').add(new Option('Executed action', 'control'));
+      if (
+        !generic &&
+        runs[0].frames.every((f) => f.slice(15, 18).every(Number.isFinite))
+      )
+        $('heatMode').add(new Option('Same input', 'replay'));
+    }
+    const metric = $('heatMode').value;
+    if (metric !== 'pose')
+      joints = joints.map((j, i) => ({
+        ...j,
+        unit: model ? model.actionUnit : 'norm',
+        column: model ? commands[ep.signals[1].indexOf(j.name)] : 12 + i,
+      }));
+    scale = {};
+    series = joints.map((j) => {
+      const arr = [];
+      for (let i = 0; i <= common; i++) {
+        const [a, b] =
+          metric === 'replay'
+            ? [frame(0, i)[j.column], frame(0, i)[j.column + 3]]
+            : runs.map(
+                (r) =>
+                  (model && metric === 'pose' ? r.motion.qpos[i] : r.frames[i])[
+                    j.column
+                  ],
+              );
+        arr.push(Math.abs(a - b));
+      }
+      const max = arr.reduce((a, b) => Math.max(a, b), 0);
+      scale[j.unit] = Math.max(scale[j.unit] || 0, max);
+      return { arr, max, peak: arr.indexOf(max) };
+    });
+    if (model) {
+      const bounds = new T.Box3(),
+        v = new T.Vector3();
+      for (const r of runs)
+        for (const pose of r.motion.poses)
+          for (let b = 1; b < pose.length; b++)
+            bounds.expandByPoint(v.fromArray(pose[b]));
+      const center = bounds.getCenter(new T.Vector3());
+      let radius = 0.01;
+      for (const r of runs)
+        for (const pose of r.motion.poses)
+          for (const geom of model.geoms) {
+            let p = pose[geom.body];
+            v.fromArray(geom.pos)
+              .applyQuaternion(quat(p, 3))
+              .add(new T.Vector3().fromArray(p));
+            radius = Math.max(
+              radius,
+              v.distanceTo(center) + Math.hypot(...geom.size),
+            );
+          }
+      fit = { center, radius };
+    }
+    $('modelBar').hidden = generic && !model;
+    $('heatToggle').disabled = !joints.length;
+    $('heatList').replaceChildren();
+    $('heatLegend').textContent = Object.entries(scale)
+      .map(([unit, v]) => '0 – ' + Number(v.toPrecision(3)) + ' ' + unit)
+      .join('  /  ');
+    for (const [n, j] of joints.entries()) {
+      const row = document.createElement('div');
+      row.className = 'heatRow';
+      row.innerHTML =
+        '<span></span><div class="heatTrack"><canvas></canvas><i></i></div><output></output><button></button>';
+      row.children[0].textContent = j.name
+        .replace(/_joint$/, '')
+        .replaceAll('_', ' ');
+      const { arr, max, peak } = series[n],
+        el = row.querySelector('canvas');
+      el.width = Math.min(arr.length, 2000);
+      el.height = 1;
+      const ctx = el.getContext('2d');
+      for (let x = 0; x < el.width; x++) {
+        const start = Math.floor((x * arr.length) / el.width),
+          end = Math.floor(((x + 1) * arr.length) / el.width);
+        let v = 0;
+        for (let i = start; i < end; i++) v = Math.max(v, arr[i]);
+        ctx.fillStyle = '#' + shade(v / (scale[j.unit] || 1)).getHexString();
+        ctx.fillRect(x, 0, 1, 1);
+      }
+      function navigate(i) {
+        const column =
+          model && metric === 'pose'
+            ? ep.signals[0].indexOf(j.name) + 1
+            : j.column;
+        const target =
+          metric === 'pose'
+            ? 'state'
+            : metric === 'control'
+              ? 'actions'
+              : 'replay';
+        if (column && (sig() !== column || mode !== target)) {
+          $('signal').value = column;
+          setMode(target);
+        }
+        jump(i);
+      }
+      series[n].navigate = navigate;
+      const toIndex = (e) =>
+        Math.min(
+          common,
+          Math.max(0, Math.floor((e.offsetX / el.clientWidth) * arr.length)),
+        );
+      el.onpointerdown = (e) => {
+        el.setPointerCapture(e.pointerId);
+        navigate(toIndex(e));
+      };
+      el.onpointermove = (e) => {
+        const i = toIndex(e);
+        el.title = sec(i) + ' s · ' + num(arr[i]) + ' ' + j.unit;
+        if (el.hasPointerCapture(e.pointerId)) navigate(i);
+      };
+      const button = row.lastElementChild;
+      button.textContent = 'Peak ' + sec(peak) + ' s';
+      button.title = j.name + ' · ' + num(max) + ' ' + j.unit;
+      button.onclick = () => navigate(peak);
+      $('heatList').append(row);
+    }
+    updateHeat();
+  }
+  function updateHeat() {
+    $('heatToggle').setAttribute(
+      'aria-pressed',
+      String(heat && !!joints.length),
+    );
+    $('heatPanel').hidden = !heat || !joints.length;
+    if (!heat || !joints.length) return;
+    $('heatStatus').textContent =
+      idx > common ? 'Outside shared interval' : '0 – ' + sec(common) + ' s';
+    for (let i = 0; i < series.length; i++) {
+      const row = $('heatList').children[i],
+        v = series[i].arr[idx];
+      const cursor = row.querySelector('i');
+      cursor.style.left = (100 * idx) / common + '%';
+      cursor.hidden = v == null;
+      row.querySelector('output').textContent =
+        v == null ? '—' : num(v) + ' ' + joints[i].unit;
+    }
+  }
+  const quat = (p, i = 0) =>
+    new T.Quaternion(p[i + 1], p[i + 2], p[i + 3], p[i]).normalize();
+  function geometry(g) {
+    const [x, y, z] = g.size;
+    switch (g.kind) {
+      case 'box':
+        return new T.BoxGeometry(2 * x, 2 * y, 2 * z);
+      case 'sphere':
+        return new T.SphereGeometry(x, 32, 20);
+      case 'ellipsoid':
+        return new T.SphereGeometry(1, 32, 20).scale(x, y, z);
+      case 'cylinder':
+        return new T.CylinderGeometry(x, x, y * 2, 40).rotateX(Math.PI / 2);
+      case 'capsule':
+        return new T.CapsuleGeometry(x, y * 2, 10, 32).rotateX(Math.PI / 2);
+      case 'mesh': {
+        const src = model.meshes[g.mesh],
+          geo = new T.BufferGeometry();
+        geo.setAttribute(
+          'position',
+          new T.Float32BufferAttribute(src.vertices, 3),
+        );
+        geo.setIndex(src.faces);
+        geo.computeVertexNormals();
+        return geo;
+      }
+    }
+  }
+  function release() {
+    for (const view of active)
+      if (view) {
+        view.root.traverse((obj) => {
+          obj.geometry?.dispose();
+          obj.material?.map?.dispose();
+          obj.material?.dispose();
+        });
+        view.renderer.renderLists.dispose();
+      }
+    active.length = 0;
+  }
+  function create(k, el) {
+    let renderer = pool[k];
+    if (!renderer) {
+      const context = el.getContext('webgl2', { antialias: true, alpha: true });
+      if (!context) {
+        $('camHint').textContent = 'WebGL unavailable · fallback view';
+        return null;
+      }
+      renderer = pool[k] = new T.WebGLRenderer({
+        canvas: el,
+        context,
+        antialias: true,
+        alpha: true,
+      });
+    } else {
+      el.replaceWith(renderer.domElement);
+      el = renderer.domElement;
+    }
+    el.id = 'c' + k;
+    el.style.touchAction = 'none';
+    el.style.cursor = 'grab';
+    let start;
+    el.onpointerdown = (e) => {
+      el.setPointerCapture(e.pointerId);
+      el.style.cursor = 'grabbing';
+      start = [e.clientX, e.clientY];
+    };
+    el.onclick = (e) => {
+      if (!start || Math.hypot(e.clientX - start[0], e.clientY - start[1]) > 4)
+        return;
+      const ray = new T.Raycaster();
+      ray.setFromCamera(
+        {
+          x: (2 * e.offsetX) / el.clientWidth - 1,
+          y: 1 - (2 * e.offsetY) / el.clientHeight,
+        },
+        camera,
+      );
+      const parts = robots.flatMap((r) => r.parts);
+      const hit = ray.intersectObjects(
+        parts.map((p) => p.obj),
+        false,
+      )[0];
+      if (!hit) return;
+      let body = parts.find((p) => p.obj === hit.object).body;
+      while (body > 0) {
+        const n = joints.findIndex((j) => j.body === body);
+        if (n >= 0) {
+          if (!heat) {
+            heat = true;
+            updateHeat();
+          }
+          series[n].navigate(Math.min(idx, common));
+          const row = $('heatList').children[n];
+          row.scrollIntoView({ block: 'nearest' });
+          row.animate(
+            [{ background: '#5875ac88' }, { background: 'transparent' }],
+            900,
+          );
+          return;
+        }
+        body = model ? model.parents[body] : 0;
+      }
+    };
+    el.onpointerup = () => (el.style.cursor = 'grab');
+    el.onpointermove = (e) => {
+      if (!el.hasPointerCapture(e.pointerId)) return;
+      azimuth -= e.movementX * 0.009;
+      elevation = Math.max(
+        -1.5,
+        Math.min(1.5, elevation + e.movementY * 0.009),
+      );
+      draw();
+    };
+    el.onwheel = (e) => {
+      e.preventDefault();
+      zoom = Math.min(6, Math.max(0.35, zoom * Math.exp(-e.deltaY * 0.001)));
+      draw();
+    };
+    el.ondblclick = () => {
+      reset();
+      draw();
+    };
+    const root = new T.Scene(),
+      camera = new T.OrthographicCamera(-1, 1, 1, -1, 0.001, 100);
+    camera.up.set(0, 0, 1);
+    const hemi = new T.HemisphereLight(0xe6f4ff, 0x8b98be, 1.6);
+    hemi.position.set(0, 0, 1);
+    root.add(hemi);
+    for (const [x, y, z, s] of [
+      [-3, -4, 6, 2.45],
+      [4, 2, 2, 1.8],
+      [1, 3, 5, 1.2],
+    ]) {
+      const sun = new T.DirectionalLight(0xffffff, s);
+      sun.position.set(x, y, z);
+      root.add(sun);
+    }
+    const grid = new T.GridHelper(60, 120, 0x556580, 0x576781);
+    grid.rotation.x = Math.PI / 2;
+    grid.material.transparent = true;
+    grid.material.opacity = 0.21;
+    root.add(grid);
+    const robots = [];
+    for (const t of overlay ? [0, 1] : [k]) {
+      const parts = [],
+        tint = new T.Color(colors[t]);
+      function add(geo, body, base, alpha = 1) {
+        const mat = new T.MeshStandardMaterial({
+          roughness: 0.48,
+          metalness: 0.22,
+          side: T.DoubleSide,
+          transparent: true,
+        });
+        const obj = new T.Mesh(geo, mat);
+        root.add(obj);
+        parts.push({ obj, body, base, alpha });
+        return obj;
+      }
+      const groups = [];
+      if (model) {
+        for (let i = 0; i < model.bodies; i++) {
+          groups.push(new T.Group());
+          root.add(groups[i]);
+        }
+        for (const g of model.geoms) {
+          const obj = add(
+            geometry(g),
+            g.body,
+            new T.Color().setRGB(...g.color.slice(0, 3), T.SRGBColorSpace),
+            g.color[3],
+          );
+          groups[g.body].add(obj);
+          obj.position.fromArray(g.pos);
+          obj.quaternion.copy(quat(g.quat));
+        }
+      } else {
+        // Capsule endpoints and radii from the Hopper-v4 model.
+        const row = frame(t, 0);
+        for (let i = 0; i < 4; i++) {
+          const j = 18 + 4 * i,
+            r = [0.05, 0.05, 0.04, 0.06][i],
+            len = Math.hypot(row[j + 2] - row[j], row[j + 3] - row[j + 1]);
+          const obj = add(
+            new T.CapsuleGeometry(r, len, 10, 32),
+            i,
+            i ? new T.Color('#c0cede') : tint,
+          );
+          groups.push(obj);
+        }
+      }
+      const pts = runs[t].frames.map((f, i) =>
+        model
+          ? new T.Vector3().fromArray(runs[t].motion.poses[i].at(-1))
+          : new T.Vector3(f[0], 0, f[1]),
+      );
+      const path = new T.Line(
+        new T.BufferGeometry().setFromPoints(pts),
+        new T.LineBasicMaterial({
+          color: tint,
+          transparent: true,
+          opacity: 0.82,
+        }),
+      );
+      root.add(path);
+      const stamp = document.createElement('canvas');
+      stamp.width = stamp.height = 96;
+      const ctx = stamp.getContext('2d'),
+        blur = ctx.createRadialGradient(48, 48, 1, 48, 48, 48);
+      blur.addColorStop(0, '#000000cc');
+      blur.addColorStop(1, '#00000000');
+      ctx.fillStyle = blur;
+      ctx.fillRect(0, 0, 96, 96);
+      const shadow = new T.Mesh(
+        new T.PlaneGeometry(1, 1),
+        new T.MeshBasicMaterial({
+          map: new T.CanvasTexture(stamp),
+          transparent: true,
+          depthWrite: false,
+        }),
+      );
+      shadow.renderOrder = -1;
+      root.add(shadow);
+      robots.push({ t, parts, groups, path, tint, shadow });
+    }
+    return { root, camera, grid, renderer, el, robots };
+  }
+  function paint(k, el) {
+    if (generic && !model) return false;
+    const view = (active[k] ??= create(k, el));
+    if (!view) return false;
+    const { root, camera, grid, renderer, robots } = view;
+    el = view.el;
+    const w = el.clientWidth,
+      h = el.clientHeight;
+    if (!w || !h) return true;
+    const ratio = Math.min(devicePixelRatio, 1.75);
+    if (
+      el.width !== Math.floor(w * ratio) ||
+      el.height !== Math.floor(h * ratio)
+    ) {
+      renderer.setPixelRatio(ratio);
+      renderer.setSize(w, h, false);
+    }
+    const at = (t) => frame(t, Math.min(idx, runs[t].frames.length - 1));
+    const mid = robots.reduce((v, r) => v + at(r.t)[0], 0) / robots.length;
+    const center = model ? fit.center : new T.Vector3(mid, 0, 0.83);
+    const radius = model
+      ? fit.radius
+      : Math.max(1.14, ((Math.abs(mid - at(k)[0]) + 0.8) * h) / w);
+    const extent = (radius * Math.max(1, h / w)) / zoom;
+    camera.left = -(camera.right = (extent * w) / h);
+    camera.bottom = -(camera.top = extent);
+    camera.far = radius * 30;
+    camera.near = 0.001 * radius;
+    camera.position
+      .set(
+        Math.sin(azimuth) * Math.cos(elevation),
+        -Math.cos(azimuth) * Math.cos(elevation),
+        Math.sin(elevation),
+      )
+      .multiplyScalar(radius * 8)
+      .add(center);
+    camera.lookAt(center);
+    camera.updateProjectionMatrix();
+    grid.scale.setScalar(radius * 0.54);
+    grid.position.x = Math.round(center.x / (radius * 0.27)) * radius * 0.27;
+    const differences = new Map();
+    if (heat && idx <= common)
+      joints.forEach((j, i) => {
+        const value = series[i].arr[idx] / (scale[j.unit] || 1);
+        differences.set(j.body, Math.max(differences.get(j.body) || 0, value));
+      });
+    for (const { t, parts, groups, path, tint, shadow } of robots) {
+      const pos = Math.min(idx, runs[t].frames.length - 1),
+        row = at(t);
+      if (model) {
+        const pose = runs[t].motion.poses[pos];
+        groups.forEach((obj, i) => {
+          obj.position.fromArray(pose[i]);
+          obj.quaternion.copy(quat(pose[i], 3));
+        });
+      } else
+        groups.forEach((obj, i) => {
+          const j = 18 + 4 * i,
+            dx = row[j + 2] - row[j],
+            dz = row[j + 3] - row[j + 1];
+          obj.position.set(row[j] + dx / 2, 0, row[j + 1] + dz / 2);
+          obj.quaternion.setFromUnitVectors(
+            new T.Vector3(0, 1, 0),
+            new T.Vector3(dx, 0, dz).normalize(),
+          );
+        });
+      const base = model ? groups[1].position : groups[3].position;
+      shadow.position.set(base.x, base.y, 0.001);
+      shadow.scale.setScalar(model ? radius * 0.64 : 0.86);
+      path.visible = trails;
+      path.geometry.setDrawRange(
+        Math.max(0, pos - 130),
+        Math.min(131, pos + 1),
+      );
+      for (const { obj, body, base, alpha } of parts) {
+        const mat = obj.material;
+        let b = body;
+        while (model && b > 0 && !differences.has(b)) b = model.parents[b];
+        const level = differences.get(b);
+        mat.color.copy(base);
+        if (level !== undefined) mat.color.copy(shade(level));
+        else if (overlay) mat.color.lerp(tint, 0.6);
+        mat.opacity =
+          alpha * (!frame(t) ? 0.23 : overlay && t === 1 ? 0.48 : 1);
+        mat.depthWrite = mat.opacity >= 0.99;
+        obj.renderOrder = overlay && t === 1 ? 2 : 1;
+      }
+    }
+    renderer.render(root, camera);
+    el.nextElementSibling.textContent = overlay
+      ? 'A solid · B translucent'
+      : model
+        ? 'Step ' + Math.min(idx, runs[k].frames.length - 1)
+        : 'x ' +
+          at(k)[0].toFixed(2) +
+          ' m   ·   ' +
+          at(k)[6].toFixed(2) +
+          ' m/s';
+    el.parentElement.previousElementSibling.querySelector(
+      '.status',
+    ).textContent = overlay
+      ? 'World coordinates'
+      : !frame(k)
+        ? 'Ended · last pose'
+        : runs[k].outcome + ' · ' + sec(runs[k].frames.length) + ' s';
+    return true;
+  }
+  $('heatMode').onchange = () => {
+    prepare(true);
+    draw();
+  };
+  $('heatToggle').onclick = () => {
+    heat = !heat;
+    draw();
+  };
+  $('resetView').onclick = () => {
+    reset();
+    draw();
+  };
+  return { prepare, paint, release, updateHeat };
+})();
+
+function validGeometry(e) {
+  const m = e.model;
+  if (!m) return true;
+  const vec = (a, n) =>
+    Array.isArray(a) && a.length === n && a.every(Number.isFinite);
+  const body = (b) => Number.isInteger(b) && b >= 1 && b < m.bodies;
+  return (
+    !!e.signals &&
+    Number.isInteger(m.bodies) &&
+    m.bodies > 1 &&
+    vec(m.parents, m.bodies) &&
+    m.parents.every(
+      (p, i) => Number.isInteger(p) && p >= 0 && (i === 0 ? p === 0 : p < i),
+    ) &&
+    Array.isArray(m.geoms) &&
+    m.geoms.length &&
+    m.geoms.every(
+      (g) =>
+        body(g.body) &&
+        vec(g.pos, 3) &&
+        vec(g.quat, 4) &&
+        vec(g.size, 3) &&
+        vec(g.color, 4) &&
+        (['box', 'sphere', 'capsule', 'cylinder', 'ellipsoid'].includes(
+          g.kind,
+        ) ||
+          (g.kind === 'mesh' && Object.hasOwn(m.meshes, g.mesh))),
+    ) &&
+    Object.values(m.meshes).every(
+      (g) =>
+        g.vertices.length % 3 === 0 &&
+        vec(g.vertices, g.vertices.length) &&
+        g.faces.length % 3 === 0 &&
+        g.faces.every(
+          (i) => Number.isInteger(i) && i >= 0 && 3 * i < g.vertices.length,
+        ),
+    ) &&
+    Array.isArray(m.joints) &&
+    m.joints.every(
+      (j) =>
+        body(j.body) &&
+        typeof j.name === 'string' &&
+        ['rad', 'm'].includes(j.unit) &&
+        Number.isInteger(j.column) &&
+        j.column >= 0 &&
+        (!m.actionUnit || e.signals[1].includes(j.name)),
+    ) &&
+    e.runs.every(
+      (r) =>
+        r.motion.poses.length === r.frames.length &&
+        r.motion.poses.every(
+          (p) => p.length === m.bodies && p.every((b) => vec(b, 7)),
+        ) &&
+        r.motion.qpos.length === r.frames.length &&
+        r.motion.qpos.every(
+          (q) =>
+            q.every(Number.isFinite) &&
+            m.joints.every((j) => j.column < q.length),
+        ),
+    )
+  );
+}

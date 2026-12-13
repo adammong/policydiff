@@ -1,9 +1,12 @@
 import argparse
+import gzip
 import json
 import math
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+from .geometry import bind_recordings, check_geometry
 
 ROOT = Path(__file__).parent
 
@@ -13,6 +16,7 @@ def read(path):
     if not isinstance(data, list) or not data:
         raise ValueError("Expected a nonempty list of episodes")
     for ep in data:
+        check_geometry(ep)
         if len(ep["runs"]) != 2 or not 0.00001 <= ep["dt"] <= 60:
             raise ValueError("Expected paired runs at a shared positive timestep")
         for r in ep["runs"]:
@@ -48,12 +52,30 @@ def render(path=None, *, episodes=None):
     html = (ROOT / "index.html").read_text(encoding="utf8")
     demo = (ROOT / "episodes.json").read_text(encoding="utf8")
     js = (ROOT / "app.js").read_text(encoding="utf8")
+    vendor = (ROOT / "three.min.js").read_text(encoding="utf8")
+    license_text = (ROOT / "three-LICENSE.txt").read_text(encoding="utf8")
+    viewer = (ROOT / "viewer3d.js").read_text(encoding="utf8")
+    js = (
+        "/*"
+        + license_text
+        + "*/\n"
+        + vendor
+        + "\n;"
+        + js.replace("// MODEL_VIEW", viewer)
+    )
+    arm = gzip.decompress((ROOT / "arm.json.gz").read_bytes()).decode()
     extra = (
         json.dumps(episodes if episodes is not None else read(path), allow_nan=False)
         if path or episodes is not None
         else "null"
     )
-    payload = demo + ";const initial=" + extra.replace("<", r"\u003c")
+    payload = (
+        demo
+        + ";const armDemo="
+        + arm.replace("<", r"\u003c")
+        + ";const initial="
+        + ("armDemo" if episodes == "arm" else extra.replace("<", r"\u003c"))
+    )
     return html.replace(
         '<script src="app.js"></script>', "<script>" + js + "</script>"
     ).replace("DATA_HERE", payload, 1)
@@ -86,18 +108,29 @@ def serve(html, port, launch):
 
 def main():
     parser = argparse.ArgumentParser(description="Compare two robot policy recordings")
-    parser.add_argument("--version", action="version", version="%(prog)s 0.3.0")
+    parser.add_argument("--version", action="version", version="%(prog)s 0.4.0")
     cmd = parser.add_subparsers(dest="command")
     from . import diff
 
     diff.register(cmd)
     view = cmd.add_parser("serve", help="Start the viewer with optional paired JSON")
     view.add_argument("file", nargs="?")
+    view.add_argument("--arm", action="store_true", help="Open the UR5e mesh demo")
     view.add_argument("--port", type=int, default=8765)
     view.add_argument("--no-browser", action="store_true")
     export = cmd.add_parser("export", help="Write a standalone HTML viewer")
     export.add_argument("output")
     export.add_argument("--file")
+    export.add_argument("--arm", action="store_true")
+    for target in (view, export):
+        target.add_argument(
+            "--model",
+            type=Path,
+            help="Local MJCF/URDF with joint names matching state columns",
+        )
+        target.add_argument(
+            "--action-unit", help="Unit of corresponding named joint commands"
+        )
     check = cmd.add_parser("check", help="Exit 1 for paired reward regressions")
     check.add_argument("file", nargs="?")
     check.add_argument("--tolerance", type=float, default=0)
@@ -109,6 +142,18 @@ def main():
     try:
         if args.command in ("diff", "doctor", "test"):
             return diff.run(args)
+        arm = getattr(args, "arm", False)
+        if arm and args.file:
+            parser.error("Choose --arm or a recording")
+        selected = "arm" if arm else None
+        if getattr(args, "model", None):
+            if not args.file:
+                parser.error("--model requires a trace file")
+            selected = bind_recordings(
+                read(args.file), args.model, action_unit=args.action_unit
+            )
+        elif getattr(args, "action_unit", None):
+            parser.error("--action-unit requires --model")
         if args.command == "check":
             rows = report(args.file, args.tolerance)
             print(json.dumps(rows, indent=2))
@@ -118,10 +163,12 @@ def main():
 
             evaluate(args.output, args.seeds, args.reverse)
         elif args.command == "export":
-            Path(args.output).write_text(render(args.file), encoding="utf8")
+            Path(args.output).write_text(
+                render(args.file, episodes=selected), encoding="utf8"
+            )
         else:
             serve(
-                render(getattr(args, "file", None)),
+                render(getattr(args, "file", None), episodes=selected),
                 getattr(args, "port", 8765),
                 not getattr(args, "no_browser", False),
             )

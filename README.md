@@ -19,7 +19,7 @@ python -m pip install .
 policydiff
 ```
 
-Alternatively install the wheel with `python -m pip install policydiff-0.3.0-py3-none-any.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
+Alternatively install the wheel with `python -m pip install policydiff-0.4.0-py3-none-any.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
 
 ```bash
 policydiff serve pair.json --no-browser --port 8765
@@ -28,6 +28,39 @@ policydiff check pair.json --tolerance 5
 ```
 
 Exports embed both the demo and the requested data. Keep exports private when recordings are sensitive. The check command prints paired B minus A returns and duration differences. It exits 1 if any B return drops more than the tolerance in absolute reward units, 0 on pass and 2 for an input error. The demo has one lower return at seed 7. This is a screening threshold, not a significance test. Logs without rewards default to zero and cannot establish a reward regression.
+
+## 3D playback and joint heatmaps
+
+[![UR5e arm replay with per-joint differences and aligned heatmap strips](arm-preview.jpg)](arm-demo.mp4)
+
+[Watch the arm walkthrough](arm-demo.mp4) or run `policydiff serve --arm`. Switch between Hopper and UR5e in the viewer. Both demos run offline in the base install. The UR5e example compares a nominal controller with a scripted 180 ms delay in MuJoCo. Hopper uses the trained SAC and TD3 checkpoints.
+
+1. Drag either view to orbit both cameras, scroll to zoom, and double-click to reset. **Overlay** shows A solid and B translucent in world coordinates. Disable **Joint heatmap** for original material colors in split view.
+2. Click a link to inspect its joint in the chart when its name matches a signal. Drag across a heat strip to scrub or use the peak button to seek the earliest maximum. For example, the arm's elbow peaks at 3.280 seconds.
+3. Choose joint position or executed action. Hopper also offers same-input predictions. Motion always shows the original runs. Heat is the absolute A/B difference at each matching sample, using raw joint coordinates without angle wrapping. Blue is zero and red is the maximum over all displayed joints **of that unit** across the shared interval. Colors are relative within an episode. Values outside the overlap are unavailable. Fixed descendants inherit the nearest mapped joint's color. On multi-joint bodies, color represents the largest normalized difference.
+4. Use `policydiff export arm.html --arm` to share a standalone viewer. Rendering needs WebGL 2. Without it, signal strips remain available alongside the fallback view.
+
+### Attach your own robot
+
+Install `python -m pip install '.[sim]'` in the checkout. For a generic recording whose state columns match the model's scalar joint names, use:
+
+```bash
+policydiff serve pair.json --model robot.urdf
+policydiff export replay.html --file pair.json --model robot.xml --action-unit rad
+```
+
+Provide radians for hinges and meters for slides. Only specify an action unit for commands in one common unit with exact joint names. For free joints, ball joints, or custom state ordering, attach poses in Python before saving.
+
+```python
+from policydiff import attach_model, save
+
+# a and b are populated Run objects. Each qpos array has shape (frames, model.nq).
+attach_model(a, "robot.xml", qpos_a)
+attach_model(b, "robot.xml", qpos_b)
+save("pair.json", a, b, dt=0.02, task="Reach")
+```
+
+The exporter accepts local MuJoCo-compatible URDF, MJCF or a compiled MjModel. Resolve mesh references locally first. It embeds triangle geometry, primitive shapes, colors and body transforms. Visual-only geometry is preferred per body. Pass `groups=[2]` for models that use group 2 for visuals. Free and ball joints animate but have no scalar heat strip. World scenery, textures, deformable objects and physics simulation in the browser are outside this viewer. Exports include robot geometry, so check permissions before sharing.
 
 ## Compare policies
 
@@ -125,7 +158,7 @@ policydiff serve skeleton.json
 
 ## Development
 
-Run `python -m unittest test_recorder test_features test_diff`. Optional integration tests skip when dependencies are absent. Run `python test_report_browser.py` for report navigation. Run `python test_browser.py` with Playwright and Chromium installed while serving the default demo on port 8765. Build a wheel with `python -m pip wheel . --no-deps -w dist`.
+Run `python -m unittest test_recorder test_features test_diff test_geometry`. Optional integration tests skip when dependencies are absent. Run `python test_report_browser.py` for report navigation. Run `python test_browser.py` and `python test_mesh_browser.py` with Playwright and Chromium installed while serving the default demo on port 8765. Build a wheel with `python -m pip wheel . --no-deps -w dist`.
 
 The bundled data was generated with Gymnasium 1.2.2, NumPy 2.5.5 and MuJoCo 3.3.7. The evaluate command downloads the two public archives in SOURCES.md unless sac.zip and td3.zip exist locally. It verifies their hashes and reads specific raw actor tensors into NumPy. Each actor uses two ReLU layers and a tanh output. SAC uses the deterministic mean. No pickle is executed by this command.
 

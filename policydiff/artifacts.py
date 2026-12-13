@@ -79,6 +79,8 @@ def discover(source, wanted):
 
 
 def validate(ep):
+    from .geometry import check_geometry
+    check_geometry(ep)
     if not isinstance(ep["seed"], int) or not 0.00001 <= ep["dt"] <= 60:
         raise ValueError("Expected integer seed and valid sampling interval")
     generic = "signals" in ep
@@ -148,6 +150,8 @@ def paired(paths):
     pairs = []
     for key, a in left.items():
         b = right[key]
+        if a.get("model") != b.get("model"):
+            raise ValueError(f"Model geometry differs at {key}")
         if a["dt"] != b["dt"] or a.get("signals") != b.get("signals"):
             raise ValueError(f"Sampling interval or signal order differs at {key}")
         if "signals" not in a:

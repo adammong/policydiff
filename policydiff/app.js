@@ -3,6 +3,7 @@ const icons={
  split:'M3 4h18v16H3z M12 4v16',bars:'M4 20V10m7 10V4m7 16v-6',upload:'M12 16V3m-5 5 5-5 5 5M4 15v5h16v-5',down:'M12 3v13m-5-5 5 5 5-5M4 15v5h16v-5',box:'M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5m-9 5v10',layers:'M2 8l10-5 10 5-10 5zM2 12l10 5 10-5M2 16l10 5 10-5',path:'M3 18C3 4 18 21 18 6M16 5a2 2 0 1 0 4 0 2 2 0 1 0-4 0M1 19h4',back:'M6 5v14M18 5 8 12l10 7z',next:'M18 5v14M6 5l10 7-10 7z',play:'M6 3v18l14-9z',pause:'M6 4h4v16H6zM14 4h4v16h-4z',jump:'M3 6h4l5 12 5-12h4M12 3v7',flag:'M5 22V3h14l-3 5 3 5H5',info:'M12 3a9 9 0 1 0 .01 0M12 11v6m0-10v.4',expand:'M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5'}
 const icon=i=>'<svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="'+(['play','pause'].includes(i)?'currentColor':'none')+'"><path d="'+icons[i]+'"/></svg>'
 document.querySelectorAll('[data-i]').forEach(e=>e.insertAdjacentHTML('afterbegin',icon(e.dataset.i)))
+// MODEL_VIEW
 let generic=false,signals,states,commands
 const hopper={1:['Torso height','m'],0:['Position X','m'],6:['Forward speed','m/s'],2:['Torso angle','rad'],3:['Hip angle','rad'],4:['Knee angle','rad'],5:['Ankle angle','rad'],12:['Hip action',''],13:['Knee action',''],14:['Ankle action',''],34:['Reward','']}
 for(const [i,label] of ['X','Z','Pitch','Hip','Knee','Ankle'].entries())
@@ -11,7 +12,8 @@ function showPeaks(index){
  for(const el of document.querySelectorAll('#diffReport section'))el.hidden=el.id!=='peak-'+index
 }
 function inspectPeak(i,modeName,column,step){
- episodes=initial;populate();init(i);page(false)
+ if(episodes!==initial){episodes=initial;populate(i)}else if(ep!==initial[i])init(i)
+ if($('workspace').hidden)page(false)
  $('signal').value=!generic&&column>=6&&column<=11?column+30:column
  setMode(modeName);jump(step)
  $('diffReport').open=false
@@ -20,7 +22,10 @@ function inspectPeak(i,modeName,column,step){
 function configure(){
  generic=!!ep.signals
  document.querySelector('h1').textContent=generic?ep.task:'Hopper'
- $('overlay').disabled=generic;$('trail').disabled=generic
+ $('overlay').disabled=generic&&!ep.model;$('trail').disabled=generic&&!ep.model
+ $('changeRobot').textContent=episodes===armDemo?'Hopper demo':'UR5e demo'
+ $('trail').title=ep.model?'Toggle last body paths':'Toggle torso paths'
+ document.title='PolicyDiff · '+document.querySelector('h1').textContent
  if(generic){overlay=false;mode='state'}
  focus=-1
  states=generic?ep.signals[0].map((_,i)=>i+1):[1,6,3,4,5]
@@ -41,23 +46,25 @@ function init(index){
  stop(); ep=episodes[index];runs=ep.runs;configure();names=runs.map(r=>r.name)
  common=Math.min(...runs.map(r=>r.frames.length))-1
  last=Math.max(...runs.map(r=>r.frames.length))-1
- idx=episodes===demo?Math.min(270,common):0
+ idx=episodes===demo?Math.min(270,common):episodes===armDemo?58:0
+ modelView.prepare()
  if($('peakEpisode')&&episodes===initial){$('peakEpisode').value=index;showPeaks(index)}
  $('seek').max=last;$('seed').value=index
  $('la').textContent=names[0];$('lb').textContent=names[1]
  $('type').textContent=[...new Set(runs.map(r=>r.source))].join(' / ')
- $('env').hidden=episodes!==demo
- $('source').textContent=(episodes===demo?'Stable-Baselines3  ·  Hopper-v4':'Imported traces')+'  ·  '+(1/ep.dt).toFixed(1)+' Hz  ·  '+runs.map(r=>r.frames.length).join(' / ')+' steps'
+ $('env').hidden=episodes!==demo&&episodes!==armDemo
+ $('source').textContent=(episodes===demo?'Stable-Baselines3  ·  Hopper-v4':episodes===armDemo?'MuJoCo · Target tracking · 180 ms command delay':'Imported traces')+'  ·  '+(1/ep.dt).toFixed(1)+' Hz  ·  '+runs.map(r=>r.frames.length).join(' / ')+' steps'
  $('replay').disabled=generic||runs[0].frames.some(f=>f.slice(15,18).includes(null))
  if($('replay').disabled&&mode==='replay') mode='state'
  layout();setMode(mode)
 }
-function populate(){
+function populate(index=0){
  $('regress').checked=false
  $('seed').replaceChildren(...episodes.map((e,i)=>new Option('Episode '+String(i+1).padStart(2,'0')+'   ·   Seed '+e.seed,i)))
- init(0)
+ init(index)
 }
 function layout(){
+ modelView.release()
  $('views').classList.toggle('stack',overlay||focus>=0)
  $('views').classList.toggle('wide',focus>=0)
  $('split').classList.toggle('on',!overlay);$('overlay').classList.toggle('on',overlay)
@@ -144,6 +151,7 @@ function camera(k,el){
 }
 function scene(k){
  const el=$('c'+k);if(!el)return
+ if(modelView.paint(k,el))return
  if(generic)return runs[k].skeleton?rig(k,el):camera(k,el)
  const [c,w,h]=canvas(el),keys=overlay?[0,1]:[k],at=t=>frame(t,Math.min(idx,runs[t].frames.length-1))
  const center=keys.reduce((s,t)=>s+at(t)[0],0)/keys.length
@@ -258,7 +266,7 @@ function draw(){
  $('time').innerHTML=sec(idx)+' <span class="sub">/ '+sec(last)+' s</span>'
  $('frame').textContent='Step '+idx
  $('seek').value=idx;$('seek').style.setProperty('--p',100*idx/last+'%')
- scene(0);scene(1);plot()
+ modelView.updateHeat();scene(0);scene(1);plot()
  const rows=mode==='state'?states:commands
  $('tbl').innerHTML='<tr><th>Signal</th><th></th><th></th><th>Δ B − A</th></tr>'+rows.map(j=>{
   const [a,b]=values(idx,j)
@@ -325,7 +333,7 @@ function page(list){
 }
 $('evals').onclick=()=>page(true);$('compare').onclick=()=>page(false)
 function modal(title,html){stop();$('heading').textContent=title;$('body').innerHTML=html;$('modal').showModal()}
-$('details').onclick=()=>modal('Episode data',episodes===demo?'<p>Public <a href="https://huggingface.co/sb3/sac-Hopper-v3">SAC</a> and <a href="https://huggingface.co/sb3/td3-Hopper-v3">TD3</a> Hopper-v3 actors evaluated deterministically in Gymnasium Hopper-v4 with MuJoCo 3.3.7. Both runs start from the same seed. The viewer draws stylized links using the recorded capsule endpoints.</p><p>The gold marker is the largest absolute difference for the selected signal across comparable steps. Same input uses the SAC observation history. A prediction alone cannot establish a different outcome.</p>':'<p>Imported recordings. Results and coordinate conventions are supplied by the file.</p>')
+$('details').onclick=()=>modal('Episode data',episodes===demo?'<p>Public <a href="https://huggingface.co/sb3/sac-Hopper-v3">SAC</a> and <a href="https://huggingface.co/sb3/td3-Hopper-v3">TD3</a> Hopper-v3 actors evaluated deterministically in Gymnasium Hopper-v4 with MuJoCo 3.3.7. Both runs start from the same seed. The 3D viewer uses the recorded capsule endpoints.</p><p>The gold marker is the largest absolute difference for the selected signal across comparable steps. Same input uses the SAC observation history. A prediction alone cannot establish a different outcome.</p>':episodes===armDemo?'<p>UR5e in MuJoCo. Both position controllers follow the same sinusoidal targets. The second receives targets 180 ms later. Each reward is negative joint tracking error relative to the current target. These are scripted controllers.</p><small>'+escaped(ep.model.attribution)+'</small>':'<p>Imported recordings. Results and coordinate conventions are supplied by the file.</p>')
 $('exportBtn').onclick=()=>{
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify($('workspace').hidden?episodes:[ep])],{type:'application/json'}));a.download='policy-traces.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
 }
@@ -339,8 +347,9 @@ $('file').onchange=async e=>{
  try{
   const data=JSON.parse(await f.text())
   const valid=(r,e)=>validRig(r)&&['name','outcome','source'].every(k=>typeof r[k]==='string'&&r[k].length>0&&r[k].length<60)&&Number.isFinite(r.score)&&Array.isArray(r.frames)&&r.frames.length>=2&&r.frames.every(row=>Array.isArray(row)&&(e.signals?row.length===e.signals.flat().length+2&&row.slice(0,-1).every(Number.isFinite)&&(row.at(-1)===null||typeof row.at(-1)==='string'):row.length===35&&row.every((x,j)=>Number.isFinite(x)&&Math.abs(x)<1e7||j>=15&&j<=17&&x===null)))
-  if(!Array.isArray(data)||!data.length||!data.every(e=>Number.isInteger(e.seed)&&e.dt>=.00001&&e.dt<=60&&Number.isFinite(e.dt)&&Array.isArray(e.runs)&&e.runs.length===2&&(!e.signals||typeof e.task==='string'&&Array.isArray(e.signals)&&e.signals.length===2&&e.signals.every(a=>Array.isArray(a)&&a.length&&a.every(x=>typeof x==='string'&&x.length<100)))&&e.runs.every(r=>valid(r,e))))throw Error()
+  if(!Array.isArray(data)||!data.length||!data.every(e=>validGeometry(e)&&Number.isInteger(e.seed)&&e.dt>=.00001&&e.dt<=60&&Number.isFinite(e.dt)&&Array.isArray(e.runs)&&e.runs.length===2&&(!e.signals||typeof e.task==='string'&&Array.isArray(e.signals)&&e.signals.length===2&&e.signals.every(a=>Array.isArray(a)&&a.length&&a.every(x=>typeof x==='string'&&x.length<100)))&&e.runs.every(r=>valid(r,e))))throw Error()
   episodes=data;$('modal').close();populate();page(false)
  }catch{$('body').insertAdjacentHTML('beforeend','<p class="warn">Invalid trace. Expected two aligned runs from recorder.py or the Hopper export format.</p>')}
 }
-$('regress').onchange=()=>page(true);onresize=draw;populate()
+$('changeRobot').onclick=()=>{episodes=episodes===armDemo?demo:armDemo;populate();page(false)}
+$('regress').onchange=()=>page(true);onresize=draw;if(!episodes.every(validGeometry)){alert("Invalid geometry. Showing Hopper demo.");episodes=demo}populate()
