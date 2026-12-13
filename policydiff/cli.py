@@ -1,0 +1,105 @@
+import argparse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import webbrowser
+import math
+
+ROOT = Path(__file__).parent
+
+
+def read(path):
+    data = json.loads(Path(path or ROOT / 'episodes.json').read_text(encoding='utf8'))
+    if not isinstance(data, list) or not data:
+        raise ValueError('Expected a nonempty list of episodes')
+    for ep in data:
+        if len(ep['runs']) != 2 or not .00001 <= ep['dt'] <= 60:
+            raise ValueError('Expected paired runs at a shared positive timestep')
+        for r in ep['runs']:
+            if len(r['frames']) < 2 or not math.isfinite(r['score']):
+                raise ValueError('Expected at least two frames and a finite score')
+    return data
+
+
+def report(path=None, tolerance=0):
+    """Return paired regression records, assuming higher rewards are better."""
+    if tolerance < 0 or not math.isfinite(tolerance):
+        raise ValueError('Tolerance must be finite and nonnegative')
+    result = []
+    for ep in read(path):
+        a, b = ep['runs']
+        delta = b['score'] - a['score']
+        result.append(dict(seed=ep['seed'], baseline=a['name'], candidate=b['name'],
+                           delta=round(delta, 8), regression=delta < -tolerance,
+                           duration_delta=round((len(b['frames'])-len(a['frames']))*ep['dt'], 8)))
+    return result
+
+
+def render(path=None):
+    html = (ROOT / 'index.html').read_text(encoding='utf8')
+    demo = (ROOT / 'episodes.json').read_text(encoding='utf8')
+    js = (ROOT / 'app.js').read_text(encoding='utf8')
+    extra = json.dumps(read(path), allow_nan=False) if path else 'null'
+    payload = demo + ';const initial=' + extra.replace('<', r'\u003c')
+    return html.replace('<script src="app.js"></script>', '<script>'+js+'</script>').replace('DATA_HERE', payload, 1)
+
+
+def serve(html, port, launch):
+    content = html.encode()
+    class Viewer(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path not in ('/', '/index.html'):
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(content)))
+            self.end_headers()
+            self.wfile.write(content)
+    with ThreadingHTTPServer(('127.0.0.1', port), Viewer) as server:
+        url = f'http://127.0.0.1:{server.server_port}/'
+        print(f'PolicyDiff at {url} (Ctrl+C to stop)', flush=True)
+        if launch:
+            webbrowser.open(url)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description='Compare two robot policy recordings')
+    parser.add_argument('--version', action='version', version='%(prog)s 0.2.0')
+    cmd = parser.add_subparsers(dest='command')
+    view = cmd.add_parser('serve', help='Start the viewer with optional paired JSON')
+    view.add_argument('file', nargs='?')
+    view.add_argument('--port', type=int, default=8765)
+    view.add_argument('--no-browser', action='store_true')
+    export = cmd.add_parser('export', help='Write a standalone HTML viewer')
+    export.add_argument('output')
+    export.add_argument('--file')
+    check = cmd.add_parser('check', help='Exit 1 for paired reward regressions')
+    check.add_argument('file', nargs='?')
+    check.add_argument('--tolerance', type=float, default=0)
+    sim = cmd.add_parser('evaluate', help='Run the two pinned Hopper actors')
+    sim.add_argument('output')
+    sim.add_argument('--seeds', nargs='+', type=int, default=[42,7,19,23,88,101])
+    sim.add_argument('--reverse', action='store_true')
+    args = parser.parse_args()
+    try:
+        if args.command == 'check':
+            rows = report(args.file, args.tolerance)
+            print(json.dumps(rows, indent=2))
+            return int(any(r['regression'] for r in rows))
+        if args.command == 'evaluate':
+            from .evaluate import evaluate
+            evaluate(args.output, args.seeds, args.reverse)
+        elif args.command == 'export':
+            Path(args.output).write_text(render(args.file), encoding='utf8')
+        else:
+            serve(render(getattr(args,'file',None)), getattr(args,'port',8765),
+                  not getattr(args,'no_browser',False))
+    except ImportError as exc:
+        parser.error(f'{exc}. Install the sim extra for evaluation.')
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        parser.error(str(exc))

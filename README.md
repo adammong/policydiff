@@ -1,0 +1,78 @@
+# PolicyDiff
+
+Compare paired robot recordings locally. The default demo includes six seeded SAC vs TD3 simulations. The viewer and recorder need Python 3.10+ and no external runtime dependencies.
+
+## Install and launch
+
+From the source checkout, run these commands in a virtual environment.
+
+```bash
+python -m pip install .
+policydiff
+```
+
+Alternatively install the wheel with `python -m pip install policydiff-0.2.0-py3-none-any.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
+
+```bash
+policydiff serve pair.json --no-browser --port 8765
+policydiff export comparison.html --file pair.json
+policydiff check pair.json --tolerance 5
+```
+
+Exports embed both the demo and the requested data. Keep exports private when recordings are sensitive. The check command prints paired B minus A returns and duration differences. It exits 1 if any B return drops more than the tolerance in absolute reward units, 0 on pass and 2 for an input error. The demo has one lower return at seed 7. This is a screening threshold, not a significance test. Logs without rewards default to zero and cannot establish a reward regression.
+
+## Investigate a failure
+
+1. Start on seed 42. Press **Peak Δ** on Torso height. At step 302 (2.416 s) SAC is at 0.709 m and TD3 at 1.333 m. SAC terminates on the next transition. Step times are pre-action, so the last recorded pose precedes the terminal state by 8 ms.
+2. Select **Overlay** to lock both robots to world coordinates. The two panels in split mode track each torso independently. Paths trace torso centers. The drawings use measured capsule endpoints with decorative shading and a perspective grid.
+3. Compare **Actions** with **Same input**. Actions shows executed controls on each independent rollout. Same input shows deterministic predictions of both actors on A’s observation at each step. The scenes always show the original rollouts. Select Hip action and press **Peak Δ** again. Large differences identify moments to investigate and do not establish causality.
+4. Click a graph to seek, or use Space and the arrow keys. The gold marker denotes maximum absolute difference for the current signal on matching samples. The timeline includes the longer run. Ended runs hold their final pose and have no further signal values. Choose **Evaluations** to compare seed 7 where both survive 1,000 steps.
+
+## Bring your own data
+
+Use the Python SDK for synchronized, fixed-rate logs. For example, inside a loop over two existing recordings, create a Run for each recording, then call log once per timestamp.
+
+```python
+from policydiff import Run, save
+
+def capture(name, source, samples):
+    run = Run(name, source)
+    for s in samples:
+        run.log({'Joint 1 (rad)':float(s['q'][0])},
+                {'Motor 1 (Nm)':float(s['torque'][0])},
+                reward=s.get('reward', 0), jpeg=s.get('jpeg_bytes'))
+    return run
+
+a = capture('Baseline', 'Simulation', sim_samples)
+b = capture('Candidate', 'Hardware', robot_samples)
+save('pair.json', a, b, dt=0.02, task='Arm reach')
+```
+
+Choose **Import** and select pair.json. Supply at least two frames per run. Use identical signal names, ordering, units, frames of reference, time origin and sampling intervals. Align different clocks and sample rates before recording. JPEG bytes are optional. Without images, each panel displays the selected signal. Start with short clips since images are embedded in JSON.
+
+## Optional integrations
+
+Install extras from the checkout as needed.
+
+```bash
+python -m pip install '.[sim]'
+policydiff evaluate results.json --seeds 42 7
+policydiff serve results.json
+python example_3d.py
+policydiff serve skeleton.json
+```
+
+- **MuJoCo**. Drag either 3D view in the skeleton example to orbit both. `policydiff.adapters.skeleton(run, model_path, qpos)` takes MJCF or MuJoCo-compatible URDF and one full qpos vector per frame in the compiled model order. It draws body origins and parent links, centered on the first body. Fixed links may be fused by MuJoCo. This view omits meshes. The original Hopper overlay and same-input mode use the specialized demo format.
+- **Gymnasium and Stable-Baselines3**. Install `python -m pip install '.[sb3]'`. Use `from policydiff.adapters import sb3` then `a = sb3('baseline.zip', 'ppo', env, 'Baseline', seed=42)`. Repeat for B and call save with the environment control interval. Only load trusted checkpoints. Supports PPO, SAC and TD3 for flat Box observations and actions with deterministic predictions. Supply the same preprocessing and wrappers used during training. For other actors use `policydiff.record_gym(env, predict, name, seed)`.
+- **LeRobot and ROS 2**. Install `python -m pip install '.[logs]'`. Use `from policydiff.adapters import lerobot, ros2_mcap`. Call `a, dt = lerobot('part.parquet', 0, 'A')` on a single shard with timestamp, episode_index, observation.state and action columns. Or call `a, dt = ros2_mcap('a.mcap', 'A')` for CDR JointState data on /joint_states with position and effort arrays. Effort is a measured signal displayed in Actions, not a command. Neither adapter decodes videos. Use two matching runs and verify intervals and time origins before saving. Irregular logs need external resampling.
+- **Isaac Lab**. Call `policydiff.adapters.isaac_sample(run, env, actions, index=0)` before stepping a batched scene with a robot articulation. This hook expects joint_names and joint_pos. It has not been verified on an Isaac installation.
+- **Sim-to-real**. Use `policydiff.adapters.tracking(a, b, 'Joint 1 (rad)', dt, max_shift=20)` on aligned runs to estimate B's lag in seconds and compare raw and shifted RMSE. This searches whole-sample shifts on a fixed interior window. Periodic signals can have ambiguous matches. The estimate alone does not identify the cause of a delay.
+
+## Development
+
+Run `python -m unittest test_recorder test_features`. Optional integration tests skip when dependencies are absent. Run `python test_browser.py` with Playwright and Chromium installed while serving the default demo on port 8765. Build a wheel with `python -m pip wheel . --no-deps -w dist`.
+
+The bundled data was generated with Gymnasium 1.2.2, NumPy 2.5.5 and MuJoCo 3.3.7. The evaluate command downloads the two public archives in SOURCES.md unless sac.zip and td3.zip exist locally. It verifies their hashes and reads specific raw actor tensors into NumPy. Each actor uses two ReLU layers and a tanh output. SAC uses the deterministic mean. No pickle is executed by this command.
+
+- Public Hopper-v3 policies were evaluated in Gymnasium Hopper-v4 with default reset noise, dt 0.008 s and 1,000-step horizon. The six seeds are illustrative. These results are specific to the simulator version and inference implementation. Floating-point differences can change trajectories.
+- Each Hopper frame contains 6 qpos, 6 qvel, 3 executed actions, 3 alternate predictions on this observation, 16 coordinates (two x,z endpoints each for torso, thigh, shin and foot), and transition reward. A null alternate prediction disables same-input mode on A. Episode score is the undiscounted sum of rewards.
