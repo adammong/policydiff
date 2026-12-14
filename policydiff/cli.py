@@ -106,6 +106,45 @@ def serve(html, port, launch):
             pass
 
 
+def pairs(items, separator, flag):
+    out = {}
+    for item in items:
+        name, sep, value = item.partition(separator)
+        if not sep or not name or not value:
+            raise ValueError(f"{flag} expects NAME{separator}VALUE, got {item!r}")
+        out[name] = value
+    return out
+
+
+def playground(args):
+    from mujoco_playground import registry
+
+    from .mjx import compare_playground, load_brax_policy
+
+    env = registry.load(args.env)
+    names = args.names or [args.a.resolve().parent.name or "A", args.b.resolve().parent.name or "B"]
+    if names[0] == names[1]:
+        names = [f"A ({names[0]})", f"B ({names[1]})"]
+    episodes = compare_playground(
+        env,
+        load_brax_policy(args.a, args.algo),
+        load_brax_policy(args.b, args.algo),
+        args.output,
+        args.seeds,
+        steps=args.steps,
+        names=names,
+        task=args.env,
+        observations=args.observations,
+        attach=not args.no_model,
+    )
+    for ep in episodes:
+        a, b = ep["runs"]
+        print(f"seed {ep['seed']}: {a['name']} {a['score']:.3f} ({len(a['frames'])} steps)"
+              f" vs {b['name']} {b['score']:.3f} ({len(b['frames'])} steps)")
+    print(f"Wrote {args.output}. Open it with: policydiff serve {args.output}")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="Compare two robot policy recordings")
     parser.add_argument("--version", action="version", version="%(prog)s 0.5.0")
@@ -130,6 +169,20 @@ def main():
         )
         target.add_argument(
             "--action-unit", help="Unit of corresponding named joint commands"
+        )
+        target.add_argument(
+            "--package",
+            action="append",
+            default=[],
+            metavar="NAME=DIR",
+            help="ROS package directory for package:// URIs and $(find NAME)",
+        )
+        target.add_argument(
+            "--xacro-arg",
+            action="append",
+            default=[],
+            metavar="NAME:=VALUE",
+            help="Argument for a .xacro model",
         )
     check = cmd.add_parser("check", help="Exit 1 for paired reward regressions")
     check.add_argument("file", nargs="?")
@@ -160,6 +213,19 @@ def main():
         help="Map simulator observation keys to checkpoint keys (default: match cameras)",
     )
     vla.add_argument("--open", action="store_true", help="Open the viewer afterwards")
+    pg = cmd.add_parser(
+        "playground", help="Run two Brax checkpoints in a MuJoCo Playground env"
+    )
+    pg.add_argument("env", help="Playground environment name, e.g. Go1JoystickFlatTerrain")
+    pg.add_argument("a", type=Path, help="Checkpoint step folder for policy A")
+    pg.add_argument("b", type=Path, help="Checkpoint step folder for policy B")
+    pg.add_argument("output", type=Path)
+    pg.add_argument("--seeds", nargs="+", type=int, default=[0])
+    pg.add_argument("--steps", type=int, help="Defaults to the env episode length")
+    pg.add_argument("--algo", choices=["ppo", "sac"], default="ppo")
+    pg.add_argument("--names", nargs=2, default=None, metavar=("A", "B"))
+    pg.add_argument("--observations", action="store_true", help="Also record observations")
+    pg.add_argument("--no-model", action="store_true", help="Skip 3D geometry")
     args = parser.parse_args()
     try:
         if args.command in ("diff", "doctor", "test"):
@@ -168,14 +234,22 @@ def main():
         if arm and args.file:
             parser.error("Choose --arm or a recording")
         selected = "arm" if arm else None
+        if args.command == "playground":
+            return playground(args)
         if getattr(args, "model", None):
             if not args.file:
                 parser.error("--model requires a trace file")
             selected = bind_recordings(
-                read(args.file), args.model, action_unit=args.action_unit
+                read(args.file),
+                args.model,
+                action_unit=args.action_unit,
+                packages=pairs(args.package, "=", "--package"),
+                xacro_args=pairs(args.xacro_arg, ":=", "--xacro-arg"),
             )
         elif getattr(args, "action_unit", None):
             parser.error("--action-unit requires --model")
+        elif getattr(args, "package", None) or getattr(args, "xacro_arg", None):
+            parser.error("--package and --xacro-arg require --model")
         if args.command == "check":
             rows = report(args.file, args.tolerance)
             print(json.dumps(rows, indent=2))

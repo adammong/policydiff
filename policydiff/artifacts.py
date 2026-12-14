@@ -7,7 +7,9 @@ import zipfile
 from math import isfinite
 from pathlib import Path
 
-WEIGHTS = {".pt", ".pth", ".safetensors", ".npz", ".zip", ".onnx"}
+from .jax_checkpoints import is_orbax, is_pickle
+
+WEIGHTS = {".pt", ".pth", ".safetensors", ".npz", ".zip", ".onnx", ".msgpack"}
 DEMO = Path(__file__).with_name("episodes.json")
 
 
@@ -31,13 +33,22 @@ def config(path):
 
 def discover(source, wanted):
     path = Path(source)
+    if is_orbax(path):
+        found = {"weights": path} if "weights" in wanted else {}
+        configs = sorted(path.glob("*_network_config.json"))
+        if "config" in wanted and len(configs) == 1:
+            found["config"] = configs[0]
+        if not found:
+            raise ValueError(f"{path} is a checkpoint folder. Request weights")
+        return found
     if path.is_dir():
         found = {}
         for item in sorted(path.iterdir()):
-            if not item.is_file():
+            if is_orbax(item):
+                kind = "weights"
+            elif not item.is_file():
                 continue
-            ext = item.suffix.lower()
-            if ext in WEIGHTS:
+            elif (ext := item.suffix.lower()) in WEIGHTS:
                 kind = "weights"
             elif item.stem in ("config", "params", "args") and ext in (
                 ".json",
@@ -62,7 +73,7 @@ def discover(source, wanted):
     if not path.is_file():
         raise ValueError(f"Missing input {path}")
     ext = path.suffix.lower()
-    if ext in WEIGHTS:
+    if ext in WEIGHTS or is_pickle(path):
         kind = "weights"
     elif ext in (".yaml", ".yml"):
         kind = "config"
@@ -168,9 +179,18 @@ def weights(path):
         import numpy as np
     except ImportError as exc:
         raise ValueError("Install the weights extra for checkpoints") from exc
+    from . import jax_checkpoints as jc
+
+    path = Path(path)
     ext = path.suffix.lower()
     try:
-        if ext == ".onnx":
+        if is_pickle(path):
+            jc.refuse_pickle(path)
+        if path.is_dir():
+            raw = jc.orbax_tensors(path)
+        elif ext == ".msgpack":
+            raw = jc.msgpack_tensors(path)
+        elif ext == ".onnx":
             raw = onnx_tensors(path)
         elif ext == ".npz":
             with np.load(path, allow_pickle=False) as archive:
