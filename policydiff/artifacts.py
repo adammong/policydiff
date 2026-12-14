@@ -7,7 +7,7 @@ import zipfile
 from math import isfinite
 from pathlib import Path
 
-WEIGHTS = {".pt", ".pth", ".safetensors", ".npz", ".zip"}
+WEIGHTS = {".pt", ".pth", ".safetensors", ".npz", ".zip", ".onnx"}
 DEMO = Path(__file__).with_name("episodes.json")
 
 
@@ -170,7 +170,9 @@ def weights(path):
         raise ValueError("Install the weights extra for checkpoints") from exc
     ext = path.suffix.lower()
     try:
-        if ext == ".npz":
+        if ext == ".onnx":
+            raw = onnx_tensors(path)
+        elif ext == ".npz":
             with np.load(path, allow_pickle=False) as archive:
                 raw = dict(archive)
         elif ext == ".safetensors":
@@ -213,6 +215,72 @@ def weights(path):
         if v.dtype.kind not in "fiub" or not v.size or not np.isfinite(v).all():
             raise ValueError(f"Empty, nonnumeric or non-finite tensor {name}")
     return raw
+
+
+def load_onnx(path, tensors=True):
+    """Parse an ONNX graph without executing it. External weight files load only when needed."""
+    try:
+        import onnx
+        from google.protobuf.message import DecodeError
+    except ImportError as exc:
+        raise ValueError("Install the onnx extra for ONNX models") from exc
+    try:
+        return onnx.load(str(path), load_external_data=tensors)
+    except (DecodeError, OSError) as exc:
+        raise ValueError(f"Cannot read ONNX model {path}") from exc
+
+
+def onnx_tensors(path):
+    """Numeric initializers and Constant node values, keyed by tensor name."""
+    from onnx import numpy_helper
+
+    graph = load_onnx(path).graph
+    found = [(t.name, t) for t in graph.initializer]
+    for node in graph.node:
+        if node.op_type == "Constant" and node.output:
+            found += [(node.output[0], a.t) for a in node.attribute if a.name == "value"]
+    raw = {}
+    for name, tensor in found:
+        value = numpy_helper.to_array(tensor)
+        # Shape scalars and empty placeholders are graph plumbing, not learned weights.
+        if value.size and value.dtype.kind in "fiub":
+            raw[name] = value
+    return raw
+
+
+def onnx_interface(path):
+    """Inputs, outputs, opsets, producer and metadata as a config-diffable mapping."""
+    from onnx import TensorProto
+
+    model = load_onnx(path, tensors=False)
+    weights = {t.name for t in model.graph.initializer}
+
+    def describe(values):
+        rows = {}
+        for i, v in enumerate(x for x in values if x.name not in weights):
+            kind = v.type.tensor_type
+            rows[str(i)] = {
+                "name": v.name,
+                "dtype": TensorProto.DataType.Name(kind.elem_type),
+                "shape": [d.dim_param or (d.dim_value if d.HasField("dim_value") else None)
+                          for d in kind.shape.dim],
+            }
+        return rows
+
+    metadata = {}
+    for prop in model.metadata_props:
+        try:
+            value = json.loads(prop.value, parse_constant=str)
+        except ValueError:
+            value = prop.value
+        metadata[prop.key] = value
+    return {
+        "inputs": describe(model.graph.input),
+        "outputs": describe(model.graph.output),
+        "opset": {o.domain or "ai.onnx": o.version for o in model.opset_import},
+        "producer": f"{model.producer_name} {model.producer_version}".strip(),
+        "metadata": metadata,
+    }
 
 
 def compare_weights(a, b):

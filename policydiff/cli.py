@@ -108,7 +108,7 @@ def serve(html, port, launch):
 
 def main():
     parser = argparse.ArgumentParser(description="Compare two robot policy recordings")
-    parser.add_argument("--version", action="version", version="%(prog)s 0.4.0")
+    parser.add_argument("--version", action="version", version="%(prog)s 0.5.0")
     cmd = parser.add_subparsers(dest="command")
     from . import diff
 
@@ -138,6 +138,28 @@ def main():
     sim.add_argument("output")
     sim.add_argument("--seeds", nargs="+", type=int, default=[42, 7, 19, 23, 88, 101])
     sim.add_argument("--reverse", action="store_true")
+    vla = cmd.add_parser(
+        "vla", help="Run two LeRobot policies (e.g. VLAs from Hugging Face) side by side in sim"
+    )
+    vla.add_argument("policy_a", help="Hugging Face repo id or local checkpoint folder")
+    vla.add_argument("policy_b")
+    vla.add_argument("output", help="Paired recording to write, e.g. pair.json")
+    vla.add_argument("--env", default="libero", help="LeRobot env type (libero, metaworld, ...)")
+    vla.add_argument("--task", default="libero_spatial", help="Suite or task for that env")
+    vla.add_argument("--task-ids", nargs="*", type=int, default=[0])
+    vla.add_argument("--episodes", type=int, default=1, help="Episodes per task")
+    vla.add_argument("--seed", type=int, default=0)
+    vla.add_argument("--device", default="auto", help="auto, cuda, mps or cpu")
+    vla.add_argument("--max-steps", type=int)
+    vla.add_argument("--image-size", type=int, default=224, help="0 records no frames")
+    vla.add_argument("--names", nargs=2, metavar=("A", "B"))
+    vla.add_argument(
+        "--rename",
+        action="append",
+        metavar="SIM_KEY=POLICY_KEY",
+        help="Map simulator observation keys to checkpoint keys (default: match cameras)",
+    )
+    vla.add_argument("--open", action="store_true", help="Open the viewer afterwards")
     args = parser.parse_args()
     try:
         if args.command in ("diff", "doctor", "test"):
@@ -158,6 +180,33 @@ def main():
             rows = report(args.file, args.tolerance)
             print(json.dumps(rows, indent=2))
             return int(any(r["regression"] for r in rows))
+        if args.command == "vla":
+            from .vla import compare
+
+            if any("=" not in r for r in args.rename or []):
+                parser.error("Use --rename SIM_KEY=POLICY_KEY")
+            rows = compare(
+                args.policy_a,
+                args.policy_b,
+                args.output,
+                env=args.env,
+                task=args.task,
+                task_ids=args.task_ids,
+                episodes=args.episodes,
+                seed=args.seed,
+                device=args.device,
+                rename_map=dict(r.split("=", 1) for r in args.rename) if args.rename else None,
+                image_size=args.image_size,
+                max_steps=args.max_steps,
+                names=args.names,
+            )
+            for name, key in (("A", "a"), ("B", "b")):
+                wins = sum(r[key] for r in rows)
+                print(f"{name}: {wins}/{len(rows)} successful episodes")
+            print(f"Wrote {args.output}. Open it with: policydiff serve {args.output}")
+            if args.open:
+                serve(render(args.output), 8765, True)
+            return 0
         if args.command == "evaluate":
             from .evaluate import evaluate
 

@@ -12,6 +12,7 @@ from .artifacts import (
     config,
     config_diff,
     discover,
+    onnx_interface,
     paired,
     traces,
     weights,
@@ -101,6 +102,8 @@ def signal_stats(ep, observations, same_input, frequency=False):
 
 def compare(args):
     selected = {k for k in ("config", "weights") if getattr(args, k)}
+    if args.interface:
+        selected.add("weights")
     explicit = args.actions or args.observations or args.same_input or args.frequency
     if explicit or args.failures_only:
         selected.add("trace")
@@ -119,7 +122,17 @@ def compare(args):
     episodes = []
     if "config" in kinds:
         out["config"] = config_diff(*(config(f["config"]) for f in files))
-    if "weights" in kinds:
+    onnx = "weights" in kinds and all(
+        f["weights"].suffix.lower() == ".onnx" for f in files
+    )
+    if args.interface and not onnx:
+        raise ValueError("--interface compares two ONNX models")
+    if onnx:
+        out["interface"] = config_diff(
+            *(onnx_interface(f["weights"]) for f in files)
+        )
+    # --interface alone skips tensor statistics; add --weights for both.
+    if "weights" in kinds and (args.weights or not args.interface):
         out["weights"] = compare_weights(*(weights(f["weights"]) for f in files))
     if "trace" in kinds:
         all_eps = paired([f["trace"] for f in files])
@@ -161,7 +174,7 @@ def compare(args):
         }
         out["episodes"] = details
     if args.stat:
-        for k in ("weights", "config"):
+        for k in ("weights", "config", "interface"):
             if k in out:
                 rows = out[k]
                 out[k] = {
@@ -238,6 +251,19 @@ def doctor(args):
     if "weights" in files:
         tensors = weights(files["weights"])
         messages.append(f"{len(tensors)} finite tensors")
+        if files["weights"].suffix.lower() == ".onnx":
+            io = onnx_interface(files["weights"])
+            for side, key in (("inputs", "observation_dim"), ("outputs", "action_dim")):
+                rows = list(io[side].values())
+                messages.append(
+                    f"ONNX {side}: "
+                    + ", ".join(f"{r['name']} {r['dtype']} {r['shape']}" for r in rows)
+                )
+                # Only a single tensor with a fixed last axis has an unambiguous width.
+                last = rows[0]["shape"][-1] if len(rows) == 1 and rows[0]["shape"] else None
+                for c in configs:
+                    if isinstance(last, int) and key in c and c[key] != last:
+                        errors.append(f"{key} {c[key]} differs from ONNX {side} width {last}")
     if "trace" in files:
         data = json.loads(files["trace"].read_text(encoding="utf8"))
         first = data[0] if isinstance(data, list) and data else data
@@ -269,7 +295,7 @@ def fmt(v):
 
 def terminal(data):
     lines = ["PolicyDiff"]
-    for section in ("config", "weights"):
+    for section in ("interface", "config", "weights"):
         if section not in data:
             continue
         rows = data[section]
@@ -280,7 +306,7 @@ def terminal(data):
         if not rows:
             lines.append("No changes")
         for r in rows:
-            if section == "config":
+            if section in ("config", "interface"):
                 for sign, key, skip in [
                     ("-", "before", "added"),
                     ("+", "after", "removed"),
@@ -331,6 +357,7 @@ def register(cmd):
         "stat": "Summaries only",
         "config": "Compare JSON or YAML settings",
         "weights": "Compare tensor values",
+        "interface": "Compare ONNX inputs, outputs, opsets and metadata",
         "actions": "Executed controls",
         "observations": "Recorded states or Hopper observations",
         "same_input": "Use both actors on A observations",

@@ -166,3 +166,55 @@ class DiffCLI(unittest.TestCase):
         self.assertEqual(w["status"], "shape mismatch")
         np.savez(b, u=[float("nan")])
         self.call("doctor", b, code=1)
+
+
+def tiny_onnx(path, inp="obs", scale=1.0, metadata=None, width=3):
+    """A one-layer MatMul policy with optional JSON metadata."""
+    import numpy as np
+    from onnx import TensorProto, helper, numpy_helper, save_model
+
+    w = numpy_helper.from_array((np.eye(width, 2) * scale).astype("float32"), "w")
+    graph = helper.make_graph(
+        [helper.make_node("MatMul", [inp, "w"], ["actions"])],
+        "policy",
+        [helper.make_tensor_value_info(inp, TensorProto.FLOAT, ["batch", width])],
+        [helper.make_tensor_value_info("actions", TensorProto.FLOAT, ["batch", 2])],
+        [w],
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    for key, value in (metadata or {}).items():
+        model.metadata_props.add(key=key, value=json.dumps(value))
+    save_model(model, str(path))
+
+
+@unittest.skipUnless(importlib.util.find_spec("onnx"), "onnx extra")
+class OnnxDiff(unittest.TestCase):
+    setUp, call = DiffCLI.setUp, DiffCLI.call
+
+    def test_onnx(self):
+        a, b = self.root / "a.onnx", self.root / "b.onnx"
+        tiny_onnx(a, metadata={"contract": {"rate": 50, "cad": "v07"}})
+        tiny_onnx(b, "observation", 2.0, {"contract": {"rate": 50, "cad": "v06"}})
+        result = self.call("diff", a, b)
+        paths = {r["path"]: r for r in result["interface"]}
+        self.assertEqual(paths["/inputs/0/name"]["after"], "observation")
+        self.assertEqual(paths["/metadata/contract/cad"]["before"], "v07")
+        self.assertNotIn("/metadata/contract/rate", paths)
+        (w,) = result["weights"]
+        self.assertEqual(w["status"], "changed")
+        self.assertAlmostEqual(w["cosine"], 1)
+        only = self.call("diff", a, b, "--interface")
+        self.assertNotIn("weights", only)
+        self.assertEqual(self.call("diff", a, a)["interface"], [])
+        self.call("diff", self.left, self.right, "--interface", code=2)
+
+    def test_onnx_doctor(self):
+        model = self.root / "m" / "policy.onnx"
+        model.parent.mkdir()
+        tiny_onnx(model)
+        (model.parent / "config.json").write_text('{"observation_dim": 4, "action_dim": 2}')
+        result = self.call("doctor", model.parent, code=1)
+        self.assertTrue(any("ONNX inputs: obs" in c for c in result["checks"]))
+        self.assertEqual(result["errors"], ["observation_dim 4 differs from ONNX inputs width 3"])
+        model.write_bytes(b"not a model")
+        self.call("diff", model, model, code=2)
