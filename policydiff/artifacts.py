@@ -175,17 +175,18 @@ def paired(paths):
 
 
 def weights(path):
+    from . import jax_checkpoints as jc
+
+    path = Path(path)
+    # Refuse pickles before anything else, even without optional extras.
+    if is_pickle(path):
+        jc.refuse_pickle(path)
     try:
         import numpy as np
     except ImportError as exc:
         raise ValueError("Install the weights extra for checkpoints") from exc
-    from . import jax_checkpoints as jc
-
-    path = Path(path)
     ext = path.suffix.lower()
     try:
-        if is_pickle(path):
-            jc.refuse_pickle(path)
         if path.is_dir():
             raw = jc.orbax_tensors(path)
         elif ext == ".msgpack":

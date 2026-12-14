@@ -251,7 +251,7 @@ compare_playground(env, a, b, "pair.json", seeds=[0, 1], names=("PPO", "Zero"))
 runs = playground(env, a, "PPO", seeds=range(8))   # one Run per seed
 ```
 
-For a plain MJX model without Playground, `policydiff.mjx.mjx_rollout(mj_model, policy, name, seeds, steps=..., substeps=...)` calls `policy(mjx_data, key)` for the control vector, starts from keyframe 0 (or qpos0), records reward as zero and uses `mj_model.opt.timestep * substeps` as the interval. `compare_playground` accepts any object with `reset(key)`, `step(state, action)`, `mj_model` and `dt`, and a state with `data`, `obs`, `reward` and `done`.
+MJX must be the same release as MuJoCo, so with the `sim` extra install `'.[sim,mjx]' mujoco-mjx==3.3.7`. For a plain MJX model without Playground, `policydiff.mjx.mjx_rollout(mj_model, policy, name, seeds, steps=..., substeps=...)` calls `policy(mjx_data, key)` for the control vector, starts from keyframe 0 (or qpos0), records reward as zero and uses `mj_model.opt.timestep * substeps` as the interval. `compare_playground` accepts any object with `reset(key)`, `step(state, action)`, `mj_model` and `dt`, and a state with `data`, `obs`, `reward` and `done`.
 
 ## Development
 

@@ -7,9 +7,17 @@ import unittest
 from pathlib import Path
 from typing import NamedTuple
 
-HAS_MJX = all(importlib.util.find_spec(m) for m in ("jax", "mujoco")) and (
-    importlib.util.find_spec("mujoco.mjx") is not None
-)
+def _has_mjx():
+    if not all(importlib.util.find_spec(m) for m in ("jax", "mujoco")):
+        return False
+    try:
+        importlib.import_module("mujoco.mjx")  # Fails when versions do not match.
+    except (ImportError, AttributeError):
+        return False
+    return True
+
+
+HAS_MJX = _has_mjx()
 
 XML = """<mujoco><option timestep="0.01"/><worldbody>
 <body name="cart"><joint name="slider" type="slide" axis="1 0 0"/>

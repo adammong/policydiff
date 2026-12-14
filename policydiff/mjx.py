@@ -13,6 +13,20 @@ from .geometry import attach_model
 from .recorder import Run, episode, save_episodes
 
 
+def _mjx():
+    """Import MJX, which must match the installed MuJoCo release exactly."""
+    try:
+        from mujoco import mjx
+    except AttributeError as exc:
+        import importlib.metadata as md
+
+        raise ValueError(
+            f"mujoco-mjx {md.version('mujoco-mjx')} does not match mujoco "
+            f"{md.version('mujoco')}. Install the same version of both"
+        ) from exc
+    return mjx
+
+
 def joint_columns(model):
     """Name every qpos entry. Scalar joints use their exact joint name."""
     import mujoco as mj
@@ -189,8 +203,8 @@ def mjx_rollout(model, policy, name, seeds=(0,), *, steps, substeps=1,
     import jax.numpy as jp
     import mujoco as mj
     import numpy as np
-    from mujoco import mjx
 
+    mjx = _mjx()
     host = mj.MjData(model)
     if model.nkey:
         mj.mj_resetDataKeyframe(model, host, 0)
