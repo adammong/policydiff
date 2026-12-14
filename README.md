@@ -19,7 +19,7 @@ python -m pip install .
 policydiff
 ```
 
-Alternatively install the wheel with `python -m pip install policydiff-0.4.0-py3-none-any.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
+Alternatively install the wheel with `python -m pip install policydiff-0.5.0-py3-none-any.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
 
 ```bash
 policydiff serve pair.json --no-browser --port 8765
@@ -96,9 +96,22 @@ Supply one paired recording or two single-run recordings. To save one side, call
 
 Directory discovery looks at the top level for one recording (trace.json, episodes.json or results.json), one configuration (config, params or args with JSON or YAML extension) and one checkpoint. Specify a section or explicit files to resolve ambiguity. Config paths use JSON Pointer syntax. Lists are compared as whole values. Reports may include private settings, so review them before sharing.
 
-Weight comparisons support NumPy NPZ, Safetensors, PyTorch tensor dictionaries (.pt or .pth), and SB3 ZIP archives containing policy.pth. Only compare trusted files. PyTorch uses weights_only mode. L2 distance, baseline-relative distance and cosine similarity apply to identically named and shaped tensors. A zero denominator gives null. Matching names alone cannot establish shared training lineage.
+Weight comparisons support NumPy NPZ, Safetensors, PyTorch tensor dictionaries (.pt or .pth), SB3 ZIP archives containing policy.pth, and ONNX models. Only compare trusted files. PyTorch uses weights_only mode. L2 distance, baseline-relative distance and cosine similarity apply to identically named and shaped tensors. A zero denominator gives null. Matching names alone cannot establish shared training lineage.
 
 Doctor validates trace structure and finite values, checks supplied top-level control_hz, action_dim, observation_dim, joint_names and units where available, and scans checkpoint tensors. The URDF check assumes one command per movable non-mimic joint in document order. Omit this check for custom mappings. A pass covers the supplied metadata only. It cannot establish hardware readiness or infer preprocessing from weights.
+
+### ONNX policies
+
+```bash
+python -m pip install '.[onnx]'
+policydiff diff walking/policy.onnx sitstand/policy.onnx
+policydiff diff a.onnx b.onnx --interface
+policydiff doctor policy_dir --deployment deployment.json
+```
+
+Two ONNX models get an **Interface** section in addition to weights. It compares input and output tensor names, dtypes and shapes by position, opset versions, the producer, and every metadata property. Metadata values that hold JSON are compared key by key, so a changed `contract/rate_hz` shows up on its own line. Use `--interface` to skip tensor statistics. Weights cover graph initializers and Constant node values, which include gains baked into wrapper policies. Scalars and empty tensors are kept when numeric. Doctor lists the model's inputs and outputs and reports when `observation_dim` or `action_dim` disagrees with the last axis of a single input or output. The graph is parsed and never executed.
+
+Matching shapes do not guarantee matching meaning. Two policies with the same 61-wide input can still read a slot differently, which only shows up if the exporter wrote that into metadata.
 
 ### Behavioral tests
 
@@ -137,6 +150,24 @@ save('pair.json', a, b, dt=0.02, task='Arm reach')
 ```
 
 Choose **Import** and select pair.json. Supply at least two frames per run. Use identical signal names, ordering, units, frames of reference, time origin and sampling intervals. Align different clocks and sample rates before recording. JPEG bytes are optional. Without images, each panel displays the selected signal. Start with short clips since images are embedded in JSON.
+
+## Compare VLAs and other LeRobot policies in simulation
+
+```bash
+python -m pip install '.[vla]'          # Python 3.12+
+python -m pip install hf-libero          # macOS only; LeRobot installs it on Linux
+policydiff vla lerobot/smolvla_libero lerobot/pi05_libero_finetuned_v044 pair.json \
+    --task libero_spatial --task-ids 0 1 2 --episodes 2
+policydiff serve pair.json
+```
+
+`policydiff vla` loads two policies from the Hugging Face Hub or local checkpoint folders and runs each on the same simulated episodes. Both see the same task, language instruction, seed and LIBERO initial state, so the two recordings pair step by step. Policies run through LeRobot's own evaluation rollout and processors, so results should match `lerobot-eval` for the same seed. Each step records the end-effector state, the executed action, the reward and a downscaled agent-view frame. The viewer then plays both camera feeds side by side with the state and action traces. Every other command works on the output, for example `policydiff diff pair.json --actions` or `policydiff check pair.json`. In LIBERO the return is 1 for a success and 0 otherwise, so a return delta of -1 marks an episode B failed and A solved.
+
+- **Env and tasks**. `--env` takes any LeRobot env type, for example `libero` or `metaworld`. `--task` names its suite or task and `--task-ids` picks tasks within a suite. Episode k of every task uses seed `--seed + k` and LIBERO initial state k.
+- **Cameras**. Checkpoints name their cameras differently from the simulator. When no camera name matches, the cameras pair in sorted order and the mapping is printed. Use `--rename image=observation.images.camera1` to set it yourself.
+- **Hardware**. `--device auto` picks CUDA, then Apple MPS, then CPU. The two policies load one at a time. SmolVLA (450M parameters) runs on an Apple Silicon laptop. pi0 and pi0.5 (about 3B) need roughly 8 GB of free memory and run several times slower there.
+- **Size**. Frames are JPEGs embedded in the JSON, about 10 KB each at the default `--image-size 224`. Use `--image-size 0` to skip them or `--max-steps` to cut episodes short.
+- **Scope**. These are arm-and-gripper manipulation policies with camera and language input. They cannot drive a different robot than the one they were trained on. Treat a handful of episodes as a demo, not a benchmark: success rates need many episodes per task.
 
 ## Optional integrations
 
