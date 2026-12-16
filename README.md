@@ -60,20 +60,22 @@ attach_model(b, "robot.xml", qpos_b)
 save("pair.json", a, b, dt=0.02, task="Reach")
 ```
 
-The exporter accepts local URDF, xacro, MJCF or a compiled MjModel. It embeds triangle geometry, primitive shapes, colors and body transforms. Visual-only geometry is preferred per body. Pass `groups=[2]` for models that use group 2 for visuals. Free and ball joints animate but have no scalar heat strip. World scenery, textures, deformable objects and physics simulation in the browser are outside this viewer. Exports include robot geometry, so check permissions before sharing.
+The exporter accepts local URDF, xacro, Gazebo SDF (`.sdf`), MJCF or a compiled MjModel. It embeds triangle geometry, primitive shapes, colors and body transforms. Visual-only geometry is preferred per body. Pass `groups=[2]` for models that use group 2 for visuals. Free and ball joints animate but have no scalar heat strip. World scenery, textures, deformable objects and physics simulation in the browser are outside this viewer. Exports include robot geometry, so check permissions before sharing.
 
-#### ROS descriptions: xacro, package:// and Collada meshes
+#### ROS and Gazebo descriptions: xacro, SDF, package://, model:// and Collada meshes
 
-Install `python -m pip install '.[sim,urdf]'` to load robot descriptions straight from a ROS package, without a ROS install.
+Install `python -m pip install '.[sim,urdf]'` to load robot descriptions straight from a ROS package or Gazebo model folder, without a ROS or Gazebo install.
 
 ```bash
 policydiff serve pair.json --model ur_description/urdf/ur.urdf.xacro \
     --xacro-arg ur_type:=ur5e --xacro-arg name:=ur
 policydiff serve pair.json --model robot.urdf --package my_robot=~/ws/src/my_robot
+policydiff serve pair.json --model my_robot/model.sdf --package my_robot=~/models/my_robot
 ```
 
 - **xacro**. Files ending in `.xacro` are expanded first. Pass arguments with repeated `--xacro-arg name:=value`, or `xacro_args={"ur_type": "ur5e"}` in Python. `$(find pkg)` uses the same package lookup as mesh URIs.
-- **Mesh URIs**. `package://pkg/...` resolves from `--package pkg=DIR` (`packages={"pkg": DIR}` in Python), then a `package.xml` named `pkg` in a folder above the description or next to one of those folders, then `ROS_PACKAGE_PATH`, then `AMENT_PREFIX_PATH/share/pkg`. `file://` URIs and absolute paths load as given. Remote URLs are rejected.
+- **Gazebo SDF**. Standalone `.sdf` `<model>` files are converted to URDF (links, poses including `relative_to`, inertials, box/cylinder/sphere/mesh visuals, diffuse colors, and `revolute`, `continuous`, `prismatic`, `fixed`, `ball`, and `universal` joints) and then flow through the mesh pipeline. `<world>` files are rejected and `<plugin>` tags are ignored.
+- **Mesh URIs**. `package://pkg/...` resolves from `--package pkg=DIR` (`packages={"pkg": DIR}` in Python), then a `package.xml` named `pkg` in a folder above the description or next to one of those folders, then `ROS_PACKAGE_PATH`, then `AMENT_PREFIX_PATH/share/pkg`. `model://name/...` resolves from `--package name=DIR`, then a local `model.config` in a folder above the description or next to one of those folders, then `GZ_SIM_RESOURCE_PATH`, `IGN_GAZEBO_RESOURCE_PATH`, and `GAZEBO_MODEL_PATH`. `file://` URIs and absolute paths load as given. Remote URLs are rejected.
 - **Collada and other formats**. MuJoCo reads STL, OBJ and MSH directly. Other meshes, including `.dae`, are converted to OBJ with trimesh while loading. Collada files are scaled by their `<unit meter>` and rotated from their `<up_axis>` (Y up by default) to Z up, matching RViz. A Collada visual with several materials becomes one part per color, so a UR arm keeps its blue caps. An explicit URDF `<material>` wins over embedded colors when the mesh has a single color. Textures are not carried over.
 - **Inertia**. Only kinematics are used. Links without `<inertial>` get a tiny placeholder mass so visual-only descriptions compile. Set `boundmass` or `boundinertia` in a `<mujoco><compiler>` block to override.
 

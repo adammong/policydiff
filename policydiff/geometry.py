@@ -34,10 +34,11 @@ def attach_model(
 ):
     """Attach geometry and FK for one recording. Supply one full qpos per sample.
 
-    Pass a compiled MjModel or a local MJCF, URDF or xacro file. ``packages``
-    maps ROS package names to directories for package:// mesh URIs and
-    ``xacro_args`` sets xacro arguments. By default, prefer visual-only geoms
-    per body. An explicit group list overrides this filter.
+    Pass a compiled MjModel or a local MJCF, URDF, xacro or Gazebo SDF file.
+    ``packages`` maps ROS package or Gazebo model names to directories for
+    package:// and model:// mesh URIs and ``xacro_args`` sets xacro arguments.
+    By default, prefer visual-only geoms per body. An explicit group list
+    overrides this filter.
     """
     import mujoco as mj
     import numpy as np

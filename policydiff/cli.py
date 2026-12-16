@@ -165,7 +165,7 @@ def main():
         target.add_argument(
             "--model",
             type=Path,
-            help="Local MJCF/URDF with joint names matching state columns",
+            help="Local MJCF/URDF/xacro/SDF with joint names matching state columns",
         )
         target.add_argument(
             "--action-unit", help="Unit of corresponding named joint commands"
@@ -175,7 +175,7 @@ def main():
             action="append",
             default=[],
             metavar="NAME=DIR",
-            help="ROS package directory for package:// URIs and $(find NAME)",
+            help="ROS package or Gazebo model directory for package://, model:// and $(find NAME)",
         )
         target.add_argument(
             "--xacro-arg",
