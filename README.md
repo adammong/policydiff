@@ -137,9 +137,27 @@ policydiff diff a.onnx b.onnx --interface
 policydiff doctor policy_dir --deployment deployment.json
 ```
 
-Two ONNX models get an **Interface** section in addition to weights. It compares input and output tensor names, dtypes and shapes by position, opset versions, the producer, and every metadata property. Metadata values that hold JSON are compared key by key, so a changed `contract/rate_hz` shows up on its own line. Use `--interface` to skip tensor statistics. Weights cover graph initializers and Constant node values, which include gains baked into wrapper policies. Scalars and empty tensors are kept when numeric. Doctor lists the model's inputs and outputs and reports when `observation_dim` or `action_dim` disagrees with the last axis of a single input or output. The graph is parsed and never executed.
+Two ONNX models get an **Interface** section in addition to weights. It compares input and output tensor names, dtypes and shapes by position, opset versions, the producer, and every metadata property. Metadata values that hold JSON are compared key by key, so a changed `contract/rate_hz` shows up on its own line. Use `--interface` to skip tensor statistics. Weights cover graph initializers and Constant node values, which include gains baked into wrapper policies. Scalars and empty tensors are kept when numeric. Doctor lists the model's inputs and outputs and reports when `observation_dim` or `action_dim` disagrees with the last axis of a single input or output. `diff` and `doctor` parse the graph without executing it.
 
 Matching shapes do not guarantee matching meaning. Two policies with the same 61-wide input can still read a slot differently, which only shows up if the exporter wrote that into metadata.
+
+To execute exported ONNX policies in Python with deterministic single-threaded CPU inference (ONNX Runtime `CPUExecutionProvider`, `ORT_SEQUENTIAL`, one intra/inter-op thread), use `OnnxRunner` (or `onnx_runner`) and `onnx_same_input`:
+
+```python
+from policydiff import OnnxRunner, onnx_same_input, record_gym, save
+
+runner_a = OnnxRunner("a.onnx")
+runner_b = OnnxRunner("b.onnx", input_name="obs", output_name="actions")
+
+a = record_gym(env, runner_a, "Policy A", seed=42)
+b = record_gym(env, runner_b, "Policy B", seed=42)
+save("pair.json", a, b, dt=0.02, task="Walk")
+
+# Evaluate policy B on policy A's recorded observations for same-input comparison.
+b_on_a = onnx_same_input("b.onnx", a)
+```
+
+`OnnxRunner` reads explicit input and output names, dtypes, and shapes via `onnx_interface` (requiring `input_name`/`output_name` when a graph exposes multiple inputs or outputs), casts observations to the model's expected dtype (`FLOAT` to `float32`, `DOUBLE` to `float64`, etc.), and converts 1D `(obs_dim,)` observations to batched `(1, obs_dim)` inputs automatically while returning 1D action arrays compatible with `record_gym`. Only run trusted ONNX models.
 
 ### TorchScript policies
 

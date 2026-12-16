@@ -1,0 +1,312 @@
+"""Deterministic CPU inference for exported ONNX policies using ONNX Runtime."""
+
+import importlib
+from pathlib import Path
+
+from .artifacts import onnx_interface
+from .recorder import Run
+
+_ONNX_DTYPE_TO_NUMPY = {
+    "FLOAT": "float32",
+    "DOUBLE": "float64",
+    "FLOAT16": "float16",
+    "INT8": "int8",
+    "INT16": "int16",
+    "INT32": "int32",
+    "INT64": "int64",
+    "UINT8": "uint8",
+    "UINT16": "uint16",
+    "UINT32": "uint32",
+    "UINT64": "uint64",
+    "BOOL": "bool",
+}
+
+
+def _require_onnxruntime():
+    missing = []
+    loaded = {}
+    for name in ("numpy", "onnx", "onnxruntime"):
+        try:
+            loaded[name] = importlib.import_module(name)
+        except ImportError:
+            missing.append(name)
+    if missing:
+        names = ", ".join(missing)
+        raise ImportError(
+            f"Running ONNX policies requires {names}. "
+            "Install the onnx extra with: pip install 'policydiff[onnx]'"
+        )
+    return loaded["numpy"], loaded["onnxruntime"]
+
+
+def _select_io(specs_map, selected, kind):
+    specs = list(specs_map.values())
+    if not specs:
+        raise ValueError(f"ONNX model has no {kind} tensors")
+    if selected is None:
+        if len(specs) != 1:
+            names = ", ".join(s["name"] for s in specs)
+            param = "input_name" if kind == "input" else "output_name"
+            raise ValueError(
+                f"ONNX model has {len(specs)} {kind}s ({names}); "
+                f"pass {param} explicitly"
+            )
+        return specs[0]
+    for spec in specs:
+        if spec["name"] == selected:
+            return spec
+    names = ", ".join(s["name"] for s in specs)
+    raise ValueError(f"Unknown ONNX {kind} {selected!r}; available {kind}s: {names}")
+
+
+def _numpy_dtype(np, onnx_dtype, tensor_name, *, allow_undefined=False):
+    if onnx_dtype == "UNDEFINED" and allow_undefined:
+        return None
+    name = _ONNX_DTYPE_TO_NUMPY.get(onnx_dtype)
+    if name is None:
+        raise ValueError(
+            f"Unsupported ONNX tensor dtype {onnx_dtype!r} for {tensor_name!r}"
+        )
+    return np.dtype(name)
+
+
+def _static_dim(dim):
+    return isinstance(dim, int) and dim > 0
+
+
+def _validate_dims(arr, expected_shape, name, original_shape):
+    if not expected_shape:
+        return
+    if arr.ndim != len(expected_shape):
+        raise ValueError(
+            f"Expected input {name!r} with shape {expected_shape}, got {original_shape}"
+        )
+    for axis, (expected, actual) in enumerate(zip(expected_shape, arr.shape)):
+        if _static_dim(expected) and actual != expected:
+            raise ValueError(
+                f"Expected input {name!r} axis {axis} to have size "
+                f"{expected} (shape {expected_shape}), got {original_shape}"
+            )
+
+
+class OnnxRunner:
+    """Deterministic single-threaded CPU runner for an exported ONNX policy.
+
+    Inspects input and output names, dtypes, and shapes through
+    :func:`policydiff.artifacts.onnx_interface`, casts observations to the
+    model's expected NumPy dtype, and handles 1D ``(obs_dim,)`` <-> batched 2D
+    ``(1, obs_dim)`` conversion automatically so instances can be passed
+    directly to :func:`policydiff.record_gym`.
+    """
+
+    def __init__(self, path, *, input_name=None, output_name=None, extra_inputs=None):
+        np, ort = _require_onnxruntime()
+        self.path = Path(path)
+        self.interface = onnx_interface(self.path)
+        self.input_spec = _select_io(self.interface["inputs"], input_name, "input")
+        self.output_spec = _select_io(self.interface["outputs"], output_name, "output")
+        self.input_name = self.input_spec["name"]
+        self.output_name = self.output_spec["name"]
+        self.input_shape = list(self.input_spec["shape"])
+        self.output_shape = list(self.output_spec["shape"])
+        self.input_dtype = _numpy_dtype(np, self.input_spec["dtype"], self.input_name)
+        self.output_dtype = _numpy_dtype(
+            np, self.output_spec["dtype"], self.output_name, allow_undefined=True
+        )
+
+        input_specs = {s["name"]: s for s in self.interface["inputs"].values()}
+        self._extra_feed = {}
+        self._expand_batch = set()
+        for name, value in (extra_inputs or {}).items():
+            if name == self.input_name:
+                raise ValueError(
+                    f"extra_inputs must not override primary input {self.input_name!r}"
+                )
+            if name not in input_specs:
+                names = ", ".join(input_specs)
+                raise ValueError(
+                    f"Unknown ONNX input {name!r} in extra_inputs; available inputs: {names}"
+                )
+            spec = input_specs[name]
+            dtype = _numpy_dtype(np, spec["dtype"], name)
+            arr = np.asarray(value, dtype=dtype)
+            orig = arr.shape
+            if len(spec["shape"]) == 2 and arr.ndim == 1:
+                arr = arr[np.newaxis, :]
+            _validate_dims(arr, spec["shape"], name, orig)
+            self._extra_feed[name] = arr
+            if len(spec["shape"]) >= 2 and not _static_dim(spec["shape"][0]):
+                self._expand_batch.add(name)
+
+        missing_inputs = [
+            name
+            for name in input_specs
+            if name != self.input_name and name not in self._extra_feed
+        ]
+        if missing_inputs:
+            names = ", ".join(missing_inputs)
+            raise ValueError(
+                f"ONNX model requires additional input(s) ({names}); pass extra_inputs"
+            )
+
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 1
+        options.inter_op_num_threads = 1
+        options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        try:
+            self.session = ort.InferenceSession(
+                str(self.path),
+                sess_options=options,
+                providers=["CPUExecutionProvider"],
+            )
+        except Exception as exc:
+            raise ValueError(
+                f"Cannot load ONNX Runtime session for {self.path}: {exc}"
+            ) from exc
+        self._np = np
+        self._seed = None
+
+    def reset(self, seed=None):
+        """Reset episode state before a rollout."""
+        self._seed = seed
+
+    def _run_array(self, arr):
+        feed = {self.input_name: arr}
+        batch = arr.shape[0] if arr.ndim >= 2 else 1
+        for name, extra in self._extra_feed.items():
+            if name in self._expand_batch and extra.shape[0] == 1 and batch > 1:
+                feed[name] = self._np.repeat(extra, batch, axis=0)
+            else:
+                feed[name] = extra
+        (out,) = self.session.run([self.output_name], feed)
+        return self._np.asarray(out)
+
+    def predict(self, obs):
+        """Run deterministic CPU inference for a single observation or a batch.
+
+        A 1D observation ``(obs_dim,)`` always returns a 1D action array
+        ``(action_dim,)`` compatible with :func:`policydiff.record_gym`,
+        including when the ONNX graph expects a leading batch dimension
+        ``(1, obs_dim)``. A 2D batched observation ``(batch, obs_dim)`` returns
+        a 2D batched action array ``(batch, action_dim)``.
+        """
+        np = self._np
+        arr = np.asarray(obs, dtype=self.input_dtype)
+        original_shape = arr.shape
+        expected_rank = len(self.input_shape)
+
+        if expected_rank == 2 and arr.ndim == 1:
+            batched = arr[np.newaxis, :]
+            _validate_dims(batched, self.input_shape, self.input_name, original_shape)
+            out = self._run_array(batched)
+            if out.ndim >= 2 and out.shape[0] == 1:
+                out = out[0]
+            return out.reshape(1) if out.ndim == 0 else out
+
+        if expected_rank == 1 and arr.ndim == 2:
+            if _static_dim(self.input_shape[0]) and arr.shape[1] != self.input_shape[0]:
+                raise ValueError(
+                    f"Expected input {self.input_name!r} with shape {self.input_shape}, "
+                    f"got {original_shape}"
+                )
+            rows = []
+            for row in arr:
+                out = self._run_array(row)
+                if out.ndim >= 2 and out.shape[0] == 1:
+                    out = out[0]
+                rows.append(out.reshape(1) if out.ndim == 0 else out)
+            return np.stack(rows, axis=0)
+
+        _validate_dims(arr, self.input_shape, self.input_name, original_shape)
+        out = self._run_array(arr)
+        if arr.ndim == 1:
+            if out.ndim >= 2 and out.shape[0] == 1:
+                out = out[0]
+            return out.reshape(1) if out.ndim == 0 else out
+        if arr.ndim == 2 and out.ndim == 1 and out.shape[0] == arr.shape[0]:
+            return out[:, np.newaxis]
+        return out
+
+    def __call__(self, obs):
+        return self.predict(obs)
+
+
+def onnx_runner(path, *, input_name=None, output_name=None, extra_inputs=None):
+    """Create a deterministic CPU :class:`OnnxRunner` for an ONNX policy."""
+    return OnnxRunner(
+        path,
+        input_name=input_name,
+        output_name=output_name,
+        extra_inputs=extra_inputs,
+    )
+
+
+def onnx_same_input(
+    path,
+    observations,
+    *,
+    input_name=None,
+    output_name=None,
+    extra_inputs=None,
+    seed=None,
+):
+    """Evaluate an ONNX policy on a sequence of recorded observations.
+
+    ``path`` may be a path to an ``.onnx`` file or an existing
+    :class:`OnnxRunner`. ``observations`` may be a 2D array ``(steps, obs_dim)``,
+    an iterable of 1D observation vectors, or a :class:`policydiff.Run`.
+    Returns a 2D NumPy array of shape ``(steps, action_dim)`` computed step by
+    step for bit-exact parity with :meth:`OnnxRunner.predict`.
+    """
+    np, _ = _require_onnxruntime()
+    if isinstance(path, OnnxRunner):
+        runner = path
+        if input_name is not None and input_name != runner.input_name:
+            raise ValueError(
+                f"input_name {input_name!r} does not match runner input {runner.input_name!r}"
+            )
+        if output_name is not None and output_name != runner.output_name:
+            raise ValueError(
+                f"output_name {output_name!r} does not match runner output {runner.output_name!r}"
+            )
+        if extra_inputs is not None:
+            raise ValueError("Pass extra_inputs when constructing OnnxRunner")
+    else:
+        runner = OnnxRunner(
+            path,
+            input_name=input_name,
+            output_name=output_name,
+            extra_inputs=extra_inputs,
+        )
+
+    if isinstance(observations, Run):
+        if not observations.schema or not observations.frames:
+            raise ValueError("Run has no recorded observations")
+        width = len(observations.schema[0])
+        seq = [frame[1 : 1 + width] for frame in observations.frames]
+    elif isinstance(observations, np.ndarray):
+        if observations.ndim != 2:
+            raise ValueError(
+                f"Expected observations with shape (steps, obs_dim), got {observations.shape}"
+            )
+        seq = list(observations)
+    else:
+        seq = list(observations)
+
+    if not seq:
+        raise ValueError("Expected at least one observation")
+
+    runner.reset(seed=seed)
+    predictions = []
+    for i, obs in enumerate(seq):
+        vec = np.asarray(obs)
+        if vec.ndim != 1:
+            raise ValueError(
+                f"Observation {i} must be 1D (obs_dim,), got shape {vec.shape}"
+            )
+        action = np.asarray(runner.predict(vec))
+        predictions.append(action.reshape(-1))
+    return np.stack(predictions, axis=0)
+
+
+__all__ = ["OnnxRunner", "onnx_runner", "onnx_same_input"]
