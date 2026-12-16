@@ -1,0 +1,282 @@
+# PolicyDiff Recording Format (v1)
+
+PolicyDiff stores fixed-rate robot rollouts as UTF-8 JSON so any language, simulator, or hardware logging pipeline can produce files that work with `policydiff serve`, `export`, `diff`, `check`, `test`, `doctor`, and the browser viewer.
+
+- **Machine-readable schema**: [`docs/format.schema.json`](format.schema.json) (JSON Schema Draft 2020-12)
+- **Conformance fixtures**: `tests/fixtures/format/valid/` and `tests/fixtures/format/invalid/`
+- **Reference implementation**: [`policydiff/recorder.py`](../policydiff/recorder.py), [`policydiff/artifacts.py`](../policydiff/artifacts.py), and [`policydiff/geometry.py`](../policydiff/geometry.py)
+
+---
+
+## 1. File Structure, Pairing, and Compression
+
+A PolicyDiff recording file is UTF-8 JSON containing **strict RFC 8259 finite numbers only** (`NaN`, `Infinity`, and `-Infinity` are forbidden; the Python SDK writes with `allow_nan=False`).
+
+### List-of-episodes vs. single-episode files
+
+- **Standard form (recommended)**: a non-empty JSON array of episode objects (`[episode, ...]`).
+  - Written by `save()`, `save_episodes()`, `save_run()`, `policydiff evaluate`, `policydiff vla`, and `policydiff playground`.
+  - Accepted by **all** PolicyDiff commands and the browser viewer's **Import** button.
+- **Single-episode form**: a bare episode JSON object (`{...}`).
+  - Accepted by `policydiff.artifacts.traces()`, `policydiff diff`, `policydiff doctor`, and `policydiff test`, as well as `docs/format.schema.json`.
+  - Note: `policydiff serve`, `policydiff export`, `policydiff check` (`policydiff.cli.read()`), and browser import require the standard array form with 2 runs per episode. Always emit a JSON array for maximum compatibility.
+
+### Paired files vs. single-run files
+
+- **Paired recording**: each episode has `runs` of length `2` (`[baseline_A, candidate_B]`). Required by `serve`, `export`, `check`, browser import, and single-file `diff` / `test`.
+- **Single-run recording**: each episode has `runs` of length `1` (`[run]`). Written by `save_run()`. Pass two single-run files (or two training directories) to `policydiff diff a.json b.json` to pair them automatically.
+- **Pairing keys**: every episode in a file MUST have a unique `(task, seed)` key (where legacy Hopper episodes without `task` use `None`). When pairing two single-run files, both files MUST have the exact same set of `(task, seed)` keys, and each matching pair MUST share identical `dt`, `signals`, and `model`.
+
+### Gzip compression (`.json.gz`)
+
+Large recordings (especially those with embedded 3D meshes or JPEG frames) may be compressed as standard gzip-compressed UTF-8 JSON (`.json.gz`). For example, the bundled UR5e mesh demo [`policydiff/arm.json.gz`](../policydiff/arm.json.gz) is a standard gzip archive of the JSON array produced by `save()` (compressed with `gzip.compress(..., mtime=0)` in [`example_arm.py`](../example_arm.py) and decompressed on load by `policydiff serve --arm` / `export --arm`).
+
+Decompressing a `.json.gz` file with `gunzip` or Python's `gzip.decompress()` yields a standard PolicyDiff `.json` file that passes `validate()` and `docs/format.schema.json`. Plain CLI file arguments (`serve`, `diff`, `doctor`, `check`, `test`) and browser import currently read uncompressed `.json` files directly.
+
+---
+
+## 2. Format Version (`format`)
+
+Each episode object may carry an optional top-level integer field:
+
+```json
+"format": 1
+```
+
+- **Writers**: `episode()`, `save()`, `save_run()`, `save_episodes()`, and `policydiff vla` write `"format": 1`. When manually constructed episode dicts without `"format"` are passed to `save_episodes()`, `"format": 1` is added to the serialized output without mutating the caller's dicts.
+- **Readers**: Loaders (`policydiff.artifacts.validate()`, `policydiff.cli.read()`, and the browser importer) treat an omitted `"format"` field as version `1` for backward compatibility with older files and bundled demos.
+- **Strict typing & future versions**: `"format"` MUST be the JSON integer `1` (booleans such as `true`, strings such as `"1"`, floats such as `1.0`, `null`, `0`, or unknown future versions such as `2` are rejected with a `ValueError` reporting the unsupported format version).
+
+---
+
+## 3. Episode Object (Generic Format)
+
+Generic episodes are identified by the presence of the `signals` key.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `format` | `integer` (`1`) | Optional | Format version. Defaults to `1` when omitted. |
+| `task` | `string` | Yes | Human-readable task or environment name (e.g. `"UR5e · Tracking"`, `"Arm reach"`). Combined with `seed` as the episode pairing key. |
+| `seed` | `integer` | Yes | Integer seed identifying the initial state / episode instance (booleans rejected). |
+| `dt` | `number` | Yes | Fixed sampling interval in seconds: `0.00001 <= dt <= 60` (finite). Frame `i` (0-indexed) occurs at `t = i * dt` seconds (pre-action). |
+| `signals` | `[string[], string[]]` | Yes | Two-element array `[state_signals, action_signals]`. Each group MUST be non-empty and contain unique, non-empty strings. Names may overlap *between* the state and action groups (e.g. a joint's position and position command sharing the joint name). |
+| `runs` | `Run[]` | Yes | Array of `1` (single-run) or `2` (paired `[A, B]`) Run objects. |
+| `model` | `Model` | Optional | Shared compiled 3D robot geometry for WebGL playback and joint heatmaps. When present, every run in `runs` MUST include `motion`. |
+
+---
+
+## 4. Run Object
+
+Each entry in `episode.runs` describes one policy rollout.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `name` | `string` | Yes | Policy or controller display label (e.g. `"Baseline"`, `"Candidate"`, `"SAC"`). |
+| `source` | `string` | Yes | Rollout origin (e.g. `"Simulation"`, `"Hardware"`, `"MuJoCo Playground"`). |
+| `outcome` | `string` | Yes | Episode outcome label (e.g. `"Recorded"`, `"Terminated"`, `"Time limit"`, `"Success at step 84"`). |
+| `score` | `number` | Yes | Finite scalar episode return. In `Run.data()`, this is the undiscounted sum of frame rewards (`sum(f[0] for f in frames)`). |
+| `frames` | `Frame[]` | Yes | At least `2` frame rows (`len(frames) >= 2`). Runs A and B may have different lengths; comparisons and heatmaps operate over the shared prefix `min(len(A), len(B))`. |
+| `alt_actions` | `(number[] \| null)[]` | Optional | Counterfactual / same-input action predictions from the paired policy evaluated on this run's observations. Length MUST equal `len(frames)`. Each element is either an array of `len(signals[1])` finite numbers matching `signals[1]` in order, or `null` if unavailable for that frame. |
+| `motion` | `Motion` | Optional (required if `episode.model` is present) | Per-frame 3D body poses and generalized coordinates for `model` playback. |
+| `skeleton` | `Skeleton` | Optional | Lightweight 3D stick-figure rig (`parents` + body-origin `poses`) used by the viewer when `episode.model` is absent. |
+| `model` | `Model` | Optional | Same `Model` schema as `episode.model`. In Python, `attach_model()` assigns `run.model` on each `Run` instance, and `episode()` / `save_run()` hoist the shared model to `episode.model` on disk so mesh data is not duplicated across runs A and B. |
+
+> **Browser importer limits**: When loading via the viewer's **Import** button (`policydiff/app.js`), `name`, `source`, and `outcome` must be `1`–`59` characters long, and signal names must be `< 100` characters long.
+
+---
+
+## 5. Frame Row Layout (Generic Format)
+
+Each element of `run.frames` in a generic episode is a flat positional JSON array:
+
+```text
+[reward, state_0, ..., state_{S-1}, action_0, ..., action_{A-1}, image_b64_or_null]
+```
+
+Where `S = len(signals[0])` and `A = len(signals[1])`:
+
+- **Row width**: `S + A + 2` (minimum `4`, since `S >= 1` and `A >= 1`).
+- **Index `0`**: `reward` — finite JSON number (`0.0` if rewards are not recorded).
+- **Indices `1 .. S`**: state / observation signals corresponding positionally to `signals[0][0 .. S-1]` (finite JSON numbers).
+- **Indices `1 + S .. S + A`**: action / command signals corresponding positionally to `signals[1][0 .. A-1]` (finite JSON numbers).
+- **Index `1 + S + A` (last element, `-1`)**: optional per-frame camera image as an ASCII base64-encoded JPEG string (**without** a `data:image/jpeg;base64,` prefix — the viewer prepends that prefix automatically), or `null` when no image is attached.
+
+All numeric entries MUST be finite JSON numbers (booleans and `null` are invalid in numeric slots).
+
+---
+
+## 6. Optional 3D and Counterfactual Sub-Objects
+
+### 6.1 `model` (Compiled 3D Robot Geometry)
+
+Produced by `policydiff.attach_model()` or `policydiff.geometry.bind_recordings()` and normally stored at `episode.model`.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `bodies` | `integer` (`>= 2`) | Yes | Total body count including body `0` (world). |
+| `parents` | `integer[]` (length `bodies`) | Yes | Kinematic tree parent index per body. `parents[0] == 0`, and `0 <= parents[i] < i` for `i >= 1`. |
+| `geoms` | `Geom[]` (non-empty) | Yes | Visual geometry primitives and meshes attached to non-world bodies. |
+| `meshes` | `Record<string, Mesh>` | Yes | Map from string mesh ID (e.g. `"0"`) to triangle mesh data (`{}` if no mesh geoms are used). |
+| `joints` | `Joint[]` | Yes | Scalar (hinge / slide) joints used for joint heatmaps and click-to-inspect (`[]` if none). |
+| `actionUnit` | `string \| null` | Optional | Non-empty unit label enabling executed-action heatmaps (e.g. `"rad"`, `"Nm"`), or `null`. When non-null, every `joint.name` in `joints` MUST appear in `signals[1]`. |
+| `attribution` | `string \| null` | Optional | Optional license/attribution text displayed in the viewer's Episode Data modal. |
+
+**`Geom` object**:
+
+- `body` (`integer`, `1 <= body < bodies`): owning non-world body index.
+- `kind` (`string`): one of `"box"`, `"sphere"`, `"capsule"`, `"cylinder"`, `"ellipsoid"`, `"mesh"`.
+- `size` (`[number, number, number]`): MuJoCo geom dimensions (box half-extents `[hx, hy, hz]`, sphere `[r, *, *]`, capsule/cylinder `[radius, half_length, *]`, ellipsoid `[rx, ry, rz]`, mesh bounding dimensions).
+- `pos` (`[number, number, number]`): local translation `[x, y, z]` in meters relative to `body`.
+- `quat` (`[number, number, number, number]`): local orientation quaternion `[w, x, y, z]` (scalar-first, MuJoCo convention).
+- `color` (`[number, number, number, number]`): sRGB RGBA `[r, g, b, a]` in `[0, 1]`.
+- `mesh` (`string`): key into `model.meshes`. Required if and only if `kind == "mesh"`.
+
+**`Mesh` object**:
+
+- `vertices` (`number[]`, length multiple of 3): flat `[x0, y0, z0, ...]` coordinates in MuJoCo's compiled local mesh frame.
+- `faces` (`integer[]`, length multiple of 3): flat `[i0, i1, i2, ...]` 0-based triangle vertex indices (`0 <= idx` and `3 * idx < len(vertices)`).
+
+**`Joint` object**:
+
+- `name` (`string`, non-empty): scalar joint name.
+- `body` (`integer`, `1 <= body < bodies`): body driven by this joint.
+- `unit` (`"rad" | "m"`): `"rad"` for hinge joints, `"m"` for slide joints.
+- `column` (`integer >= 0`): 0-based index into each frame's `run.motion.qpos[t]` (`column < len(qpos[t])`).
+
+### 6.2 `motion` (Per-Run 3D Kinematics)
+
+Required on every run whenever `episode.model` is present.
+
+- `poses`: array of length `len(frames)`. `poses[t]` has length `model.bodies`; `poses[t][b]` is `[x, y, z, qw, qx, qy, qz]` (world-frame body origin in meters and scalar-first unit quaternion, Z-up, matching MuJoCo `data.xpos` and `data.xquat`).
+- `qpos`: array of length `len(frames)`. `qpos[t]` is the full generalized coordinate vector (finite numbers, length `> max(j.column)` for all `j` in `model.joints`).
+
+### 6.3 `skeleton` (Lightweight 3D Body-Origin Rig)
+
+Produced by `policydiff.adapters.skeleton()`. Rendered by the viewer as an orbitable stick figure when `episode.model` is absent.
+
+- `parents`: array of `B >= 2` integers (`-1 <= parents[i] < i`), where `-1` denotes a root body attached to the world (`model.body_parentid[1:] - 1`).
+- `poses`: array of length `len(frames)`. `poses[t]` has length `B`; `poses[t][b]` is `[x, y, z]` (world-frame body origin in meters, finite numbers).
+
+### 6.4 `alt_actions` (Counterfactual / Same-Input Predictions)
+
+Optional per-run array of length `len(frames)` storing the paired policy's action prediction evaluated on this run's observation at each frame:
+
+- Each entry `alt_actions[t]` is either:
+  - an array of `len(signals[1])` finite numbers ordered identically to `signals[1]`, or
+  - `null` when a prediction is unavailable at frame `t`.
+
+---
+
+## 7. Units, Coordinate, and Naming Conventions
+
+- **Alignment**: Paired runs MUST use identical signal names, signal order, physical units, coordinate frames, time origin (`t = 0` at frame `0`), and fixed sampling interval `dt`. Resample irregular logs externally before saving.
+- **Timestamps**: Frame `i` represents the pre-action state at `t = i * dt` seconds, paired with the action issued at step `i` and the resulting transition reward.
+- **Units in labels**: Include units in signal labels for clarity in charts and tables, e.g. `"Joint 1 (rad)"`, `"Motor 1 (Nm)"`, `"Torso height (m)"`.
+- **3D model binding (`--model` / `bind_recordings()`) and click-to-inspect**:
+  - For scalar hinge and slide joints, name state columns after the exact model joint names (e.g. `"shoulder_pan_joint"`, `"elbow"`), using **radians** for hinges and **meters** for slides.
+  - To enable executed-action heatmaps (`actionUnit`), name action columns after the exact joint names as well and supply a single common unit string (e.g. `"rad"` or `"Nm"`).
+  - For free and ball joints, `policydiff.mjx` names columns `<joint> x (m)`, `<joint> y (m)`, `<joint> z (m)`, `<joint> qw`, `<joint> qx`, `<joint> qy`, `<joint> qz`, and actions `<actuator> action`.
+- **3D coordinate frame**: Right-handed world coordinates with **+Z up**, positions in **meters**, angles in **radians**, and quaternions in scalar-first **`[w, x, y, z]`** order.
+
+---
+
+## 8. Legacy Hopper Format (35-Wide Rows)
+
+The bundled Hopper demo ([`policydiff/episodes.json`](../policydiff/episodes.json)) and `policydiff evaluate` use a specialized Hopper-v4 format identified by the **absence** of the `signals` key on the episode object.
+
+- Episode object fields: `seed` (integer), `dt` (number, `0.008` in Hopper-v4), `runs` (array of 1 or 2 runs), optional `format` (`1`), optional `task` (omitted in bundled data; defaults to `"Hopper"` in display/diff output).
+- Run object fields: `name`, `source`, `outcome`, `score`, `frames`.
+- Each frame row has **exact length 35**:
+
+| Columns | Count | Type | Meaning |
+| --- | --- | --- | --- |
+| `0..5` | 6 | `number` | MuJoCo `qpos`: `[x (m), torso_height_z (m), pitch (rad), hip (rad), knee (rad), ankle (rad)]` |
+| `6..11` | 6 | `number` | MuJoCo `qvel`: `[x_vel (m/s), z_vel (m/s), pitch_rate (rad/s), hip_rate (rad/s), knee_rate (rad/s), ankle_rate (rad/s)]` |
+| `12..14` | 3 | `number` | Executed actions `[hip, knee, ankle]` normalized to `[-1, 1]` |
+| `15..17` | 3 | `number \| null` | Alternate policy's deterministic action predictions `[hip, knee, ankle]` on this frame's observation (`null` disables Same-input mode) |
+| `18..33` | 16 | `number` | 2D world capsule endpoints `[x0, z0, x1, z1]` (m) for 4 links in order: torso (`18..21`), thigh (`22..25`), shin (`26..29`), foot (`30..33`) |
+| `34` | 1 | `number` | Transition reward |
+
+Notes:
+- Hopper-v4 policy observations are derived as `qpos[1:6]` (omitting horizontal position `x`) concatenated with `clip(qvel, -10, 10)` (11 values total).
+- When `policydiff.artifacts.paired()` combines two separate single-run Hopper files, columns `15..17` are cleared to `null` because alternate predictions from independent files cannot be verified as belonging to the paired actor.
+
+New integrations should always emit the **generic format** rather than the legacy Hopper layout.
+
+---
+
+## 9. Minimal Complete Example
+
+```json
+[
+  {
+    "format": 1,
+    "task": "Arm reach",
+    "seed": 42,
+    "dt": 0.02,
+    "signals": [
+      ["Joint 1 (rad)", "Joint 2 (rad)"],
+      ["Motor 1 (Nm)", "Motor 2 (Nm)"]
+    ],
+    "runs": [
+      {
+        "name": "Baseline",
+        "source": "Simulation",
+        "outcome": "Recorded",
+        "score": 1.5,
+        "frames": [
+          [0.5, 0.0, 0.1, 0.2, -0.1, null],
+          [1.0, 0.1, 0.2, 0.15, -0.05, null]
+        ]
+      },
+      {
+        "name": "Candidate",
+        "source": "Hardware",
+        "outcome": "Recorded",
+        "score": 1.8,
+        "frames": [
+          [0.6, 0.0, 0.1, 0.22, -0.11, null],
+          [1.2, 0.12, 0.19, 0.14, -0.04, null]
+        ]
+      }
+    ]
+  }
+]
+```
+
+---
+
+## 10. Validation & Conformance
+
+### Schema vs. runtime validation
+
+`docs/format.schema.json` validates all structural, type, range, and uniqueness constraints expressible in JSON Schema Draft 2020-12 (including `format === 1`, `dt` bounds, unique non-empty signal names, `>= 2` frames, generic frame row structure, 35-wide legacy Hopper rows, `model`/`motion`/`skeleton`/`alt_actions` shapes, and requiring `motion` when `model` is present).
+
+`policydiff.artifacts.validate()` and `policydiff.geometry.check_geometry()` additionally enforce cross-field invariants that depend on runtime lengths or indices:
+
+- Exact generic frame width: `len(row) == len(signals[0]) + len(signals[1]) + 2` with the image/null slot strictly at index `-1`.
+- Non-finite floating-point values (`NaN`, `±Inf`) when loaded from non-strict JSON parsers.
+- Unique `(task, seed)` keys across episodes in a file (`traces()`).
+- Exact length and index consistency for `model`/`motion` (`len(parents) == bodies`, `0 <= parents[i] < i`, `1 <= body < bodies`, `len(motion.poses) == len(motion.qpos) == len(frames)`, `len(motion.poses[t]) == bodies`, `joint.column < len(qpos[t])`).
+- Exact length and tree ordering for `skeleton` (`-1 <= parents[i] < i`, `len(poses) == len(frames)`, `len(poses[t]) == len(parents)`).
+- Exact length and action width for `alt_actions` (`len(alt_actions) == len(frames)` and each non-null entry has length `len(signals[1])`).
+
+### Validating your recordings
+
+```bash
+# Built-in dependency-free validation
+policydiff doctor pair.json
+
+# JSON Schema validation (optional schema extra)
+python -m pip install '.[schema]'
+python -c '
+import json, jsonschema
+from pathlib import Path
+schema = json.loads(Path("docs/format.schema.json").read_text())
+data = json.loads(Path("pair.json").read_text())
+jsonschema.Draft202012Validator(schema).validate(data)
+print("Valid!")
+'
+```
+
+Third-party SDKs and converters can reuse the fixtures in `tests/fixtures/format/valid/` (all must pass) and `tests/fixtures/format/invalid/` (all must fail) as a conformance test suite.

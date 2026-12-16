@@ -1,9 +1,11 @@
-"""Robot description loading: xacro, package:// URIs and Collada meshes."""
+"""Robot description loading: xacro, SDF, package:// and model:// URIs, Collada meshes."""
 
 import importlib.util
+import math
 import os
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest import mock
 
@@ -148,6 +150,575 @@ class ColladaMeshes(unittest.TestCase):
             for q in (0, 1):
                 run.log({"elbow": q}, {"u": 0})
             attach_model(run, path, [[0], [1]])
+            colors = sorted(tuple(g["color"]) for g in run.model["geoms"])
+            self.assertEqual(colors, [(0, 0, 1, 1), (1, 0, 0, 1)])
+
+
+def _floats(text):
+    return [float(x) for x in text.split()]
+
+
+class SdfToUrdf(unittest.TestCase):
+    def assertVecAlmostEqual(self, actual, expected, places=6):
+        self.assertEqual(len(actual), len(expected))
+        for a, b in zip(actual, expected):
+            self.assertAlmostEqual(a, b, places=places)
+
+    def test_links_visuals_materials_inertial_and_plugins(self):
+        from policydiff.description import sdf_to_urdf
+
+        sdf = """<sdf version="1.7">
+<model name="demo_bot">
+  <plugin name="ignored_model_plugin" filename="libfoo.so"/>
+  <link name="base">
+    <plugin name="ignored_link_plugin" filename="libbar.so"/>
+    <inertial>
+      <pose>0.1 0.2 0.3 0 0 0</pose>
+      <mass>2.5</mass>
+      <inertia>
+        <ixx>0.1</ixx><ixy>0.01</ixy><ixz>0</ixz>
+        <iyy>0.2</iyy><iyz>0</iyz><izz>0.3</izz>
+      </inertia>
+    </inertial>
+    <visual name="box_vis">
+      <pose>0 0 0.1 0 0 0</pose>
+      <geometry><box><size>0.2 0.3 0.4</size></box></geometry>
+      <material><diffuse>0.2 0.4 0.6 0.8</diffuse></material>
+    </visual>
+    <visual name="cyl_vis">
+      <geometry><cylinder><radius>0.05</radius><length>0.5</length></cylinder></geometry>
+      <material><diffuse>1 0 0</diffuse></material>
+    </visual>
+    <visual name="sph_vis">
+      <geometry><sphere><radius>0.08</radius></sphere></geometry>
+      <material><ambient>0 1 0 1</ambient></material>
+    </visual>
+    <visual name="mesh_vis">
+      <geometry>
+        <mesh>
+          <uri>model://demo_bot/meshes/part.obj</uri>
+          <scale>2 3 4</scale>
+        </mesh>
+      </geometry>
+    </visual>
+    <visual name="mesh_uniform_scale">
+      <geometry>
+        <mesh>
+          <uri>meshes/other.stl</uri>
+          <scale>0.5</scale>
+        </mesh>
+      </geometry>
+    </visual>
+    <visual name="empty_vis"><geometry><empty/></geometry></visual>
+  </link>
+  <link name="mass_only">
+    <inertial><mass>3.0</mass></inertial>
+  </link>
+  <joint name="base_to_mass_only" type="fixed">
+    <parent>base</parent><child>mass_only</child>
+  </joint>
+</model></sdf>"""
+        robot = ET.fromstring(sdf_to_urdf(sdf))
+        self.assertEqual(robot.tag, "robot")
+        self.assertEqual(robot.get("name"), "demo_bot")
+        self.assertIsNone(robot.find("plugin"))
+
+        base = robot.find("link[@name='base']")
+        inertial = base.find("inertial")
+        self.assertVecAlmostEqual(_floats(inertial.find("origin").get("xyz")), [0.1, 0.2, 0.3])
+        self.assertEqual(inertial.find("mass").get("value"), "2.5")
+        self.assertEqual(inertial.find("inertia").get("ixx"), "0.1")
+        self.assertEqual(inertial.find("inertia").get("ixy"), "0.01")
+        self.assertEqual(inertial.find("inertia").get("izz"), "0.3")
+
+        visuals = {v.get("name"): v for v in base.findall("visual")}
+        self.assertNotIn("empty_vis", visuals)
+        self.assertEqual(visuals["box_vis"].find("geometry/box").get("size"), "0.2 0.3 0.4")
+        self.assertVecAlmostEqual(
+            _floats(visuals["box_vis"].find("material/color").get("rgba")), [0.2, 0.4, 0.6, 0.8]
+        )
+        cyl = visuals["cyl_vis"].find("geometry/cylinder")
+        self.assertEqual((cyl.get("radius"), cyl.get("length")), ("0.05", "0.5"))
+        self.assertVecAlmostEqual(
+            _floats(visuals["cyl_vis"].find("material/color").get("rgba")), [1, 0, 0, 1]
+        )
+        self.assertEqual(visuals["sph_vis"].find("geometry/sphere").get("radius"), "0.08")
+        self.assertVecAlmostEqual(
+            _floats(visuals["sph_vis"].find("material/color").get("rgba")), [0, 1, 0, 1]
+        )
+        mesh = visuals["mesh_vis"].find("geometry/mesh")
+        self.assertEqual(mesh.get("filename"), "model://demo_bot/meshes/part.obj")
+        self.assertEqual(mesh.get("scale"), "2 3 4")
+        self.assertIsNone(visuals["mesh_vis"].find("material"))
+        mesh_u = visuals["mesh_uniform_scale"].find("geometry/mesh")
+        self.assertEqual(mesh_u.get("scale"), "0.5 0.5 0.5")
+
+        # Mass-only inertial receives default inertia so MuJoCo can compile it.
+        mass_only = robot.find("link[@name='mass_only']/inertial")
+        self.assertEqual(mass_only.find("mass").get("value"), "3")
+        self.assertEqual(mass_only.find("inertia").get("ixx"), "1")
+
+    def test_joint_types_limits_and_unsupported(self):
+        from policydiff.description import sdf_to_urdf
+
+        sdf = """<sdf version="1.8">
+<model name="joints_bot">
+  <link name="l0"/><link name="l1"/><link name="l2"/><link name="l3"/>
+  <link name="l4"/><link name="l5"/><link name="l6"/><link name="l7"/>
+  <joint name="j_rev" type="revolute">
+    <parent>l0</parent><child>l1</child>
+    <axis><xyz>0 0 2</xyz><limit><lower>-1.5</lower><upper>1.5</upper><effort>20</effort><velocity>3</velocity></limit></axis>
+  </joint>
+  <joint name="j_rev_inf" type="revolute">
+    <parent>l1</parent><child>l2</child>
+    <axis><xyz>0 1 0</xyz><limit><lower>-inf</lower><upper>inf</upper></limit></axis>
+  </joint>
+  <joint name="j_cont" type="continuous">
+    <parent>l2</parent><child>l3</child>
+    <axis><xyz>1 0 0</xyz></axis>
+  </joint>
+  <joint name="j_pris" type="prismatic">
+    <parent>l3</parent><child>l4</child>
+    <axis><xyz>0 0 1</xyz><limit><lower>0</lower><upper>0.5</upper><effort>-1</effort></limit></axis>
+  </joint>
+  <joint name="j_fix" type="fixed">
+    <parent>l4</parent><child>l5</child>
+  </joint>
+  <joint name="j_ball" type="ball">
+    <parent>l5</parent><child>l6</child>
+  </joint>
+  <joint name="j_uni" type="universal">
+    <parent>l6</parent><child>l7</child>
+    <axis><xyz>1 0 0</xyz><limit><lower>-0.5</lower><upper>0.5</upper></limit></axis>
+    <axis2><xyz>0 1 0</xyz><limit><lower>-0.25</lower><upper>0.25</upper></limit></axis2>
+  </joint>
+</model></sdf>"""
+        robot = ET.fromstring(sdf_to_urdf(sdf))
+        joints = {j.get("name"): j for j in robot.findall("joint")}
+
+        self.assertEqual(joints["j_rev"].get("type"), "revolute")
+        self.assertVecAlmostEqual(_floats(joints["j_rev"].find("axis").get("xyz")), [0, 0, 1])
+        lim = joints["j_rev"].find("limit")
+        self.assertEqual((lim.get("lower"), lim.get("upper"), lim.get("effort"), lim.get("velocity")), ("-1.5", "1.5", "20", "3"))
+
+        self.assertEqual(joints["j_rev_inf"].get("type"), "continuous")
+        self.assertIsNone(joints["j_rev_inf"].find("limit"))
+
+        self.assertEqual(joints["j_cont"].get("type"), "continuous")
+
+        self.assertEqual(joints["j_pris"].get("type"), "prismatic")
+        plim = joints["j_pris"].find("limit")
+        self.assertEqual((plim.get("lower"), plim.get("upper"), plim.get("effort")), ("0", "0.5", "0"))
+
+        self.assertEqual(joints["j_fix"].get("type"), "fixed")
+        self.assertEqual(joints["j_ball"].get("type"), "spherical")
+
+        # Universal joint expands into two chained hinge joints with an intermediate link.
+        self.assertIn("j_uni_1", joints)
+        self.assertIn("j_uni_2", joints)
+        mid = joints["j_uni_1"].find("child").get("link")
+        self.assertEqual(joints["j_uni_2"].find("parent").get("link"), mid)
+        self.assertEqual(joints["j_uni_2"].find("child").get("link"), "l7")
+        self.assertIsNotNone(robot.find(f"link[@name='{mid}']"))
+        self.assertVecAlmostEqual(_floats(joints["j_uni_1"].find("axis").get("xyz")), [1, 0, 0])
+        self.assertVecAlmostEqual(_floats(joints["j_uni_2"].find("axis").get("xyz")), [0, 1, 0])
+
+        # Unsupported joint types fail clearly.
+        for bad_type in ("screw", "gearbox"):
+            bad = f"""<sdf version="1.7"><model name="m">
+<link name="a"/><link name="b"/>
+<joint name="j" type="{bad_type}"><parent>a</parent><child>b</child></joint>
+</model></sdf>"""
+            with self.assertRaisesRegex(ValueError, f"Unsupported SDF joint type '{bad_type}'"):
+                sdf_to_urdf(bad)
+
+    def test_pose_semantics_relative_to_and_axis_frames(self):
+        from policydiff.description import sdf_to_urdf
+
+        # Default SDF joint pose is relative to the child link frame.
+        # base is at z=1; arm is at z=1.5 rotated 90 deg around Z;
+        # joint is at (0, 0, -0.5) relative to arm -> model z=1.0, yaw=pi/2.
+        # In URDF: base visual shifts to (0, 0, 1); joint origin is at (0, 0, 1, yaw=pi/2);
+        # arm visual shifts to (0, 0, +0.5) relative to joint frame!
+        sdf = f"""<sdf version="1.8">
+<model name="pose_bot">
+  <frame name="mount" attached_to="base"><pose>0 0 0.2 0 0 0</pose></frame>
+  <link name="base">
+    <pose>0 0 1 0 0 0</pose>
+    <visual name="v_base"><geometry><box><size>0.1 0.1 0.1</size></box></geometry></visual>
+  </link>
+  <link name="arm">
+    <pose degrees="true">0 0 1.5 0 0 90</pose>
+    <visual name="v_arm"><geometry><box><size>0.1 0.1 0.1</size></box></geometry></visual>
+    <visual name="v_from_frame">
+      <pose relative_to="mount">0 0 0 0 0 0</pose>
+      <geometry><sphere><radius>0.02</radius></sphere></geometry>
+    </visual>
+  </link>
+  <joint name="shoulder" type="revolute">
+    <parent>base</parent><child>arm</child>
+    <pose>0 0 -0.5 0 0 0</pose>
+    <axis>
+      <xyz expressed_in="__model__">1 0 0</xyz>
+      <limit><lower>-1</lower><upper>1</upper></limit>
+    </axis>
+  </joint>
+  <link name="wrist">
+    <pose relative_to="elbow">0 0 0 0 0 0</pose>
+    <visual name="v_wrist"><geometry><sphere><radius>0.03</radius></sphere></geometry></visual>
+  </link>
+  <joint name="elbow" type="continuous">
+    <pose relative_to="arm" rotation_format="quat_xyzw">0.4 0 0 0 0 0 1</pose>
+    <parent>arm</parent><child>wrist</child>
+    <axis><xyz>0 0 1</xyz></axis>
+  </joint>
+</model></sdf>"""
+        robot = ET.fromstring(sdf_to_urdf(sdf))
+
+        base_vis = robot.find("link[@name='base']/visual[@name='v_base']/origin")
+        self.assertVecAlmostEqual(_floats(base_vis.get("xyz")), [0, 0, 1])
+        self.assertVecAlmostEqual(_floats(base_vis.get("rpy")), [0, 0, 0])
+
+        shoulder = robot.find("joint[@name='shoulder']")
+        self.assertVecAlmostEqual(_floats(shoulder.find("origin").get("xyz")), [0, 0, 1])
+        self.assertVecAlmostEqual(_floats(shoulder.find("origin").get("rpy")), [0, 0, math.pi / 2])
+        # Model +X expressed in a frame rotated +90 deg around Z is -Y!
+        self.assertVecAlmostEqual(_floats(shoulder.find("axis").get("xyz")), [0, -1, 0])
+
+        arm_vis = robot.find("link[@name='arm']/visual[@name='v_arm']/origin")
+        self.assertVecAlmostEqual(_floats(arm_vis.get("xyz")), [0, 0, 0.5])
+        self.assertVecAlmostEqual(_floats(arm_vis.get("rpy")), [0, 0, 0])
+
+        # mount is at model (0, 0, 1.2); relative to arm URDF frame (0, 0, 1.0, yaw=pi/2) -> (0, 0, 0.2, yaw=-pi/2)
+        mount_vis = robot.find("link[@name='arm']/visual[@name='v_from_frame']/origin")
+        self.assertVecAlmostEqual(_floats(mount_vis.get("xyz")), [0, 0, 0.2])
+        self.assertVecAlmostEqual(_floats(mount_vis.get("rpy")), [0, 0, -math.pi / 2])
+
+        # elbow is at arm + (0.4, 0, 0); arm URDF frame is at arm + (0, 0, -0.5) with same orientation -> (0.4, 0, 0.5)
+        elbow = robot.find("joint[@name='elbow']")
+        self.assertVecAlmostEqual(_floats(elbow.find("origin").get("xyz")), [0.4, 0, 0.5])
+        self.assertVecAlmostEqual(_floats(elbow.find("origin").get("rpy")), [0, 0, 0])
+
+        # SDF 1.5/1.6 use_parent_model_frame transforms axis from model frame into joint frame.
+        legacy = f"""<sdf version="1.6"><model name="legacy">
+<link name="base"/><link name="arm"><pose>0 0 0 0 0 {math.pi / 2}</pose></link>
+<joint name="j" type="revolute"><parent>base</parent><child>arm</child>
+<axis><xyz>0 1 0</xyz><use_parent_model_frame>true</use_parent_model_frame></axis>
+</joint></model></sdf>"""
+        legacy_robot = ET.fromstring(sdf_to_urdf(legacy))
+        # Model +Y expressed in a frame rotated +90 deg around Z is +X.
+        self.assertVecAlmostEqual(
+            _floats(legacy_robot.find("joint[@name='j']/axis").get("xyz")), [1, 0, 0]
+        )
+
+    def test_world_parent_and_multiple_roots(self):
+        from policydiff.description import sdf_to_urdf
+
+        world_parent_sdf = """<sdf version="1.7"><model name="anchored">
+<link name="base"><pose>0 0 0.5 0 0 0</pose></link>
+<joint name="anchor" type="fixed"><parent>world</parent><child>base</child></joint>
+</model></sdf>"""
+        robot = ET.fromstring(sdf_to_urdf(world_parent_sdf))
+        self.assertIsNotNone(robot.find("link[@name='world']"))
+        anchor = robot.find("joint[@name='anchor']")
+        self.assertEqual(anchor.find("parent").get("link"), "world")
+        self.assertVecAlmostEqual(_floats(anchor.find("origin").get("xyz")), [0, 0, 0.5])
+
+        multi_root_sdf = """<sdf version="1.7"><model name="two_roots">
+<link name="a"><pose>1 0 0 0 0 0</pose></link>
+<link name="b"><pose>0 2 0 0 0 0</pose></link>
+</model></sdf>"""
+        robot2 = ET.fromstring(sdf_to_urdf(multi_root_sdf))
+        self.assertIsNotNone(robot2.find("link[@name='__sdf_root__']"))
+        joints = {j.find("child").get("link"): j for j in robot2.findall("joint")}
+        self.assertVecAlmostEqual(_floats(joints["a"].find("origin").get("xyz")), [1, 0, 0])
+        self.assertVecAlmostEqual(_floats(joints["b"].find("origin").get("xyz")), [0, 2, 0])
+
+    def test_world_rejection_and_errors(self):
+        from policydiff.description import sdf_to_urdf
+
+        world_only = """<sdf version="1.7"><world name="empty">
+<model name="m"><link name="a"/></model>
+</world></sdf>"""
+        with self.assertRaisesRegex(ValueError, "world"):
+            sdf_to_urdf(world_only)
+
+        with self.assertRaisesRegex(ValueError, "<model>"):
+            sdf_to_urdf("<sdf version='1.7'/>")
+
+        with self.assertRaisesRegex(ValueError, "<sdf>"):
+            sdf_to_urdf("<robot name='r'/>")
+
+        with self.assertRaisesRegex(ValueError, "single <model>"):
+            sdf_to_urdf("<sdf><model name='a'><link name='x'/></model><model name='b'><link name='y'/></model></sdf>")
+
+        with self.assertRaisesRegex(ValueError, "no <link>"):
+            sdf_to_urdf("<sdf><model name='empty'/></sdf>")
+
+        cycle_sdf = """<sdf><model name="c">
+<link name="a"/><link name="b"/>
+<joint name="j1" type="fixed"><parent>a</parent><child>b</child></joint>
+<joint name="j2" type="fixed"><parent>b</parent><child>a</child></joint>
+</model></sdf>"""
+        with self.assertRaisesRegex(ValueError, "cycle"):
+            sdf_to_urdf(cycle_sdf)
+
+        bad_geom = """<sdf><model name="g"><link name="a">
+<visual><geometry><plane><normal>0 0 1</normal></plane></geometry></visual>
+</link></model></sdf>"""
+        with self.assertRaisesRegex(ValueError, "Unsupported SDF geometry"):
+            sdf_to_urdf(bad_geom)
+
+    def test_path_and_element_inputs(self):
+        from policydiff.description import sdf_to_urdf
+
+        xml = "<sdf version='1.7'><model name='p'><link name='base'/></model></sdf>"
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "bot.sdf"
+            path.write_text(xml)
+            from_path = ET.fromstring(sdf_to_urdf(path))
+            from_elem = ET.fromstring(sdf_to_urdf(ET.fromstring(xml)))
+            self.assertEqual(from_path.get("name"), "p")
+            self.assertEqual(from_elem.get("name"), "p")
+
+
+class ModelUriResolution(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.model_dir = self.root / "models" / "my_bot"
+        (self.model_dir / "meshes").mkdir(parents=True)
+        (self.model_dir / "model.config").write_text(
+            "<model><name>my_bot</name><sdf version='1.7'>model.sdf</sdf></model>"
+        )
+        self.mesh = self.model_dir / "meshes" / "arm.obj"
+        self.mesh.write_text(OBJ)
+        self.sdf_file = self.model_dir / "model.sdf"
+        self.sdf_file.write_text("<sdf version='1.7'><model name='my_bot'><link name='base'/></model></sdf>")
+
+    def test_local_model_config_and_sibling(self):
+        from policydiff.description import PackageResolver, resolve_uri
+
+        resolver = PackageResolver(self.sdf_file)
+        resolved = resolve_uri("model://my_bot/meshes/arm.obj", self.sdf_file.parent, resolver)
+        self.assertEqual(resolved, self.mesh.resolve())
+
+        # Folder-name match even when model.config <name> is a human display name.
+        sibling = self.root / "models" / "gripper_v2"
+        (sibling / "meshes").mkdir(parents=True)
+        (sibling / "model.config").write_text("<model><name>Two-Finger Gripper</name></model>")
+        tip = sibling / "meshes" / "tip.obj"
+        tip.write_text(OBJ)
+        resolved_sib = resolve_uri("model://gripper_v2/meshes/tip.obj", self.sdf_file.parent, resolver)
+        self.assertEqual(resolved_sib, tip.resolve())
+
+    def test_explicit_packages_and_gazebo_env_vars(self):
+        from policydiff.description import PackageResolver, resolve_uri
+
+        elsewhere = self.root / "elsewhere" / "robot.sdf"
+        elsewhere.parent.mkdir()
+        elsewhere.write_text("<sdf version='1.7'><model name='x'><link name='a'/></model></sdf>")
+
+        clean_env = {
+            "GZ_SIM_RESOURCE_PATH": "",
+            "IGN_GAZEBO_RESOURCE_PATH": "",
+            "GAZEBO_MODEL_PATH": "",
+        }
+        with mock.patch.dict(os.environ, clean_env):
+            resolver = PackageResolver(elsewhere)
+            with self.assertRaisesRegex(ValueError, "GZ_SIM_RESOURCE_PATH"):
+                resolve_uri("model://my_bot/meshes/arm.obj", elsewhere.parent, resolver)
+
+            explicit_resolver = PackageResolver(elsewhere, {"my_bot": self.model_dir})
+            self.assertEqual(
+                resolve_uri("model://my_bot/meshes/arm.obj", elsewhere.parent, explicit_resolver),
+                self.mesh.resolve(),
+            )
+
+        for var in ("GZ_SIM_RESOURCE_PATH", "IGN_GAZEBO_RESOURCE_PATH", "GAZEBO_MODEL_PATH"):
+            env = dict(clean_env)
+            env[var] = str(self.root / "models")
+            with mock.patch.dict(os.environ, env):
+                resolver = PackageResolver(elsewhere)
+                self.assertEqual(
+                    resolve_uri("model://my_bot/meshes/arm.obj", elsewhere.parent, resolver),
+                    self.mesh.resolve(),
+                )
+
+        # Missing file inside an existing model reports Mesh not found.
+        with mock.patch.dict(os.environ, {**clean_env, "GZ_SIM_RESOURCE_PATH": str(self.root / "models")}):
+            resolver = PackageResolver(elsewhere)
+            with self.assertRaisesRegex(ValueError, "Mesh not found"):
+                resolve_uri("model://my_bot/meshes/missing.obj", elsewhere.parent, resolver)
+
+
+@unittest.skipUnless(HAS["mujoco"], "requires the sim extra")
+class SdfModels(unittest.TestCase):
+    def test_compile_joints_poses_and_fk(self):
+        import mujoco as mj
+        import numpy as np
+
+        from policydiff import load_model
+
+        sdf = """<sdf version="1.7">
+<model name="kinematic_arm">
+  <plugin name="ignored" filename="libsim.so"/>
+  <link name="base">
+    <pose>0 0 0.5 0 0 0</pose>
+    <visual name="v_base">
+      <geometry><box><size>0.2 0.2 0.2</size></box></geometry>
+      <material><diffuse>0.2 0.3 0.4 1</diffuse></material>
+    </visual>
+  </link>
+  <link name="upper">
+    <pose>0 0 1.0 0 0 0</pose>
+    <visual name="v_upper">
+      <geometry><cylinder><radius>0.04</radius><length>0.6</length></cylinder></geometry>
+      <material><diffuse>0.8 0.1 0.1 1</diffuse></material>
+    </visual>
+  </link>
+  <link name="slider">
+    <pose>0 0 1.4 0 0 0</pose>
+    <visual name="v_slider">
+      <geometry><sphere><radius>0.05</radius></sphere></geometry>
+    </visual>
+  </link>
+  <link name="wrist">
+    <pose>0 0 1.6 0 0 0</pose>
+    <visual name="v_wrist"><geometry><box><size>0.05 0.05 0.05</size></box></geometry></visual>
+  </link>
+  <link name="gimbal">
+    <pose>0 0 1.8 0 0 0</pose>
+    <visual name="v_gimbal"><geometry><box><size>0.05 0.05 0.05</size></box></geometry></visual>
+  </link>
+  <joint name="shoulder" type="revolute">
+    <parent>base</parent><child>upper</child>
+    <pose>0 0 -0.3 0 0 0</pose>
+    <axis><xyz>0 1 0</xyz><limit><lower>-1.5</lower><upper>1.5</upper></limit></axis>
+  </joint>
+  <joint name="ext" type="prismatic">
+    <parent>upper</parent><child>slider</child>
+    <axis><xyz>0 0 1</xyz><limit><lower>0</lower><upper>0.3</upper></limit></axis>
+  </joint>
+  <joint name="ball_j" type="ball">
+    <parent>slider</parent><child>wrist</child>
+  </joint>
+  <joint name="uni_j" type="universal">
+    <parent>wrist</parent><child>gimbal</child>
+    <axis><xyz>1 0 0</xyz></axis>
+    <axis2><xyz>0 1 0</xyz></axis2>
+  </joint>
+</model></sdf>"""
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "arm.sdf"
+            path.write_text(sdf)
+            model = load_model(path)
+
+        # 1 hinge (shoulder) + 1 slide (ext) + 1 ball (nq=4) + 2 universal hinges -> nq = 8
+        self.assertEqual(model.nq, 8)
+        data = mj.MjData(model)
+        mj.mj_forward(model, data)
+
+        # Verify world geom centers at qpos = 0 match the SDF link poses!
+        geom_z = sorted(round(float(p[2]), 4) for p in data.geom_xpos)
+        self.assertEqual(geom_z, [0.5, 1.0, 1.4, 1.6, 1.8])
+
+        # Rotating shoulder (+pi/2 around +Y) pivots around z=0.7 (upper at z=1.0, offset -0.3).
+        # Upper center (0, 0, 1.0) is +0.3 above pivot -> rotates to (+0.3, 0, 0.7)!
+        data.qpos[0] = math.pi / 2
+        mj.mj_forward(model, data)
+        upper_body = model.body("upper").id
+        upper_geom = [i for i in range(model.ngeom) if model.geom_bodyid[i] == upper_body][0]
+        np.testing.assert_allclose(data.geom_xpos[upper_geom], [0.3, 0.0, 0.7], atol=1e-6)
+
+    def test_model_uri_mesh_and_attach_model(self):
+        from policydiff import Run, attach_model, load_model
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            model_dir = root / "models" / "sdf_arm"
+            (model_dir / "meshes").mkdir(parents=True)
+            (model_dir / "model.config").write_text(
+                "<model><name>sdf_arm</name><sdf version='1.7'>model.sdf</sdf></model>"
+            )
+            (model_dir / "meshes" / "link.obj").write_text(OBJ)
+            sdf_path = model_dir / "model.sdf"
+            sdf_path.write_text("""<sdf version="1.7">
+<model name="sdf_arm">
+  <link name="base">
+    <visual><geometry><box><size>0.1 0.1 0.1</size></box></geometry></visual>
+  </link>
+  <link name="arm">
+    <pose>0 0 0.5 0 0 0</pose>
+    <visual>
+      <geometry>
+        <mesh>
+          <uri>model://sdf_arm/meshes/link.obj</uri>
+          <scale>2 2 2</scale>
+        </mesh>
+      </geometry>
+      <material><diffuse>0.1 0.5 0.9 1</diffuse></material>
+    </visual>
+  </link>
+  <joint name="elbow" type="continuous">
+    <parent>base</parent><child>arm</child>
+    <axis><xyz>0 0 1</xyz></axis>
+  </joint>
+</model></sdf>""")
+
+            model = load_model(sdf_path)
+            self.assertEqual(model.nmesh, 1)
+            self.assertEqual(model.joint(0).name, "elbow")
+
+            # Also test attach_model with explicit packages dict from outside the model folder.
+            copy_sdf = root / "standalone.sdf"
+            copy_sdf.write_text(sdf_path.read_text())
+            run = Run("A")
+            for q in (0.0, 0.5):
+                run.log({"elbow": q}, {"u": 0.0})
+            attach_model(run, copy_sdf, [[0.0], [0.5]], packages={"sdf_arm": model_dir})
+            self.assertEqual(len(run.model["meshes"]), 1)
+            self.assertEqual([j["name"] for j in run.model["joints"]], ["elbow"])
+            self.assertAlmostEqual(run.motion["poses"][0][2][2], 0.5, places=6)
+
+            # xacro_args are rejected on .sdf files, and world-only .sdf files fail cleanly.
+            with self.assertRaisesRegex(ValueError, "xacro"):
+                load_model(sdf_path, xacro_args={"a": 1})
+            world_sdf = root / "scene.sdf"
+            world_sdf.write_text("<sdf version='1.7'><world name='w'/></sdf>")
+            with self.assertRaisesRegex(ValueError, "world"):
+                load_model(world_sdf)
+
+    @unittest.skipUnless(
+        HAS["trimesh"] and HAS["collada"], "requires the urdf extra"
+    )
+    def test_sdf_collada_mesh(self):
+        from policydiff import Run, attach_model
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            model_dir = root / "dae_bot"
+            (model_dir / "meshes").mkdir(parents=True)
+            (model_dir / "model.config").write_text("<model><name>dae_bot</name></model>")
+            (model_dir / "meshes" / "part.dae").write_text(collada(0.001, "Y_UP"))
+            sdf_path = model_dir / "model.sdf"
+            sdf_path.write_text("""<sdf version="1.7">
+<model name="dae_bot">
+  <link name="base"/>
+  <link name="arm">
+    <pose>0 0 0.5 0 0 0</pose>
+    <visual><geometry><mesh><uri>model://dae_bot/meshes/part.dae</uri></mesh></geometry></visual>
+  </link>
+  <joint name="elbow" type="continuous">
+    <parent>base</parent><child>arm</child>
+    <axis><xyz>0 0 1</xyz></axis>
+  </joint>
+</model></sdf>""")
+            run = Run("A")
+            for q in (0.0, 1.0):
+                run.log({"elbow": q}, {"u": 0.0})
+            attach_model(run, sdf_path, [[0.0], [1.0]])
             colors = sorted(tuple(g["color"]) for g in run.model["geoms"])
             self.assertEqual(colors, [(0, 0, 1, 1), (1, 0, 0, 1)])
 

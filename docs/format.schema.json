@@ -1,0 +1,520 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/adammong/policydiff/blob/main/docs/format.schema.json",
+  "title": "PolicyDiff Recording Format (v1)",
+  "description": "JSON Schema (Draft 2020-12) for PolicyDiff episode recording files. Supports a single episode object or a non-empty list of episodes in either the generic format or the legacy 35-wide Hopper format.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/episode"
+    },
+    {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/episode"
+      }
+    }
+  ],
+  "$defs": {
+    "episode": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/genericEpisode"
+        },
+        {
+          "$ref": "#/$defs/legacyHopperEpisode"
+        }
+      ]
+    },
+    "formatVersion": {
+      "type": "integer",
+      "const": 1,
+      "description": "Recording format version. Optional for backward compatibility; omission is equivalent to version 1."
+    },
+    "dt": {
+      "type": "number",
+      "minimum": 0.00001,
+      "maximum": 60,
+      "description": "Fixed sampling interval between consecutive frames, in seconds."
+    },
+    "signalGroup": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "vec3": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "number"
+      }
+    },
+    "vec4": {
+      "type": "array",
+      "minItems": 4,
+      "maxItems": 4,
+      "items": {
+        "type": "number"
+      }
+    },
+    "vec7": {
+      "type": "array",
+      "minItems": 7,
+      "maxItems": 7,
+      "items": {
+        "type": "number"
+      }
+    },
+    "mesh": {
+      "type": "object",
+      "required": ["vertices", "faces"],
+      "additionalProperties": false,
+      "properties": {
+        "vertices": {
+          "type": "array",
+          "description": "Flat [x0, y0, z0, ...] vertex coordinates in MuJoCo's compiled local mesh frame (length is a multiple of 3).",
+          "items": {
+            "type": "number"
+          }
+        },
+        "faces": {
+          "type": "array",
+          "description": "Flat [i0, i1, i2, ...] 0-based triangle vertex indices (length is a multiple of 3).",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "geom": {
+      "type": "object",
+      "required": ["body", "kind", "size", "pos", "quat", "color"],
+      "additionalProperties": false,
+      "properties": {
+        "body": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Non-world body index (1 <= body < model.bodies)."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["box", "sphere", "capsule", "cylinder", "ellipsoid", "mesh"]
+        },
+        "size": {
+          "$ref": "#/$defs/vec3",
+          "description": "MuJoCo geometry dimensions."
+        },
+        "pos": {
+          "$ref": "#/$defs/vec3",
+          "description": "Local position [x, y, z] in meters relative to the owning body."
+        },
+        "quat": {
+          "$ref": "#/$defs/vec4",
+          "description": "Local orientation quaternion [w, x, y, z] (scalar-first)."
+        },
+        "color": {
+          "$ref": "#/$defs/vec4",
+          "description": "sRGB RGBA color [r, g, b, a]."
+        },
+        "mesh": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Mesh key in model.meshes. Required when kind is 'mesh'."
+        }
+      },
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "mesh"
+          }
+        }
+      },
+      "then": {
+        "required": ["mesh"]
+      },
+      "else": {
+        "not": {
+          "required": ["mesh"]
+        }
+      }
+    },
+    "joint": {
+      "type": "object",
+      "required": ["name", "body", "unit", "column"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "body": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Body index driven by this scalar joint (1 <= body < model.bodies)."
+        },
+        "unit": {
+          "type": "string",
+          "enum": ["rad", "m"]
+        },
+        "column": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "0-based index into each frame's motion.qpos vector."
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "description": "Compiled 3D robot geometry and scalar joint metadata for WebGL playback and joint heatmaps.",
+      "required": ["bodies", "parents", "geoms", "meshes", "joints"],
+      "additionalProperties": false,
+      "properties": {
+        "bodies": {
+          "type": "integer",
+          "minimum": 2,
+          "description": "Total body count including body 0 (world)."
+        },
+        "parents": {
+          "type": "array",
+          "minItems": 2,
+          "description": "Parent body index per body; parents[0] == 0 and 0 <= parents[i] < i for i >= 1.",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "geoms": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/geom"
+          }
+        },
+        "meshes": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/mesh"
+          }
+        },
+        "joints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/joint"
+          }
+        },
+        "actionUnit": {
+          "type": ["string", "null"],
+          "minLength": 1,
+          "description": "Common unit string for executed-action heatmaps, or null when disabled."
+        },
+        "attribution": {
+          "type": ["string", "null"],
+          "description": "Optional license or attribution text for embedded robot geometry."
+        }
+      }
+    },
+    "motion": {
+      "type": "object",
+      "description": "Per-frame forward kinematics poses and generalized coordinates matching model.",
+      "required": ["poses", "qpos"],
+      "additionalProperties": false,
+      "properties": {
+        "poses": {
+          "type": "array",
+          "minItems": 2,
+          "description": "One entry per frame; each entry lists [x, y, z, qw, qx, qy, qz] for every body.",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "$ref": "#/$defs/vec7"
+            }
+          }
+        },
+        "qpos": {
+          "type": "array",
+          "minItems": 2,
+          "description": "One generalized coordinate vector per frame.",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "skeleton": {
+      "type": "object",
+      "description": "Lightweight 3D body-origin rig for stick-figure playback without meshes.",
+      "required": ["parents", "poses"],
+      "additionalProperties": false,
+      "properties": {
+        "parents": {
+          "type": "array",
+          "minItems": 2,
+          "description": "0-based parent index per moving body, or -1 for root bodies attached to the world.",
+          "items": {
+            "type": "integer",
+            "minimum": -1
+          }
+        },
+        "poses": {
+          "type": "array",
+          "minItems": 2,
+          "description": "One array of world-frame [x, y, z] body origins per frame.",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "items": {
+              "$ref": "#/$defs/vec3"
+            }
+          }
+        }
+      }
+    },
+    "altActions": {
+      "type": "array",
+      "minItems": 2,
+      "description": "Optional per-frame counterfactual action predictions from the paired policy on this run's observations, matching signals[1] in order, or null when unavailable for a frame.",
+      "items": {
+        "oneOf": [
+          {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "number"
+            }
+          },
+          {
+            "type": "null"
+          }
+        ]
+      }
+    },
+    "genericFrame": {
+      "type": "array",
+      "description": "Positional frame row [reward, *state, *action, image_b64|null] with length len(signals[0]) + len(signals[1]) + 2.",
+      "minItems": 4,
+      "prefixItems": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "number"
+        }
+      ],
+      "items": {
+        "type": ["number", "string", "null"]
+      },
+      "contains": {
+        "type": ["string", "null"]
+      },
+      "minContains": 1,
+      "maxContains": 1
+    },
+    "genericRun": {
+      "type": "object",
+      "required": ["name", "source", "outcome", "score", "frames"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "score": {
+          "type": "number"
+        },
+        "frames": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "$ref": "#/$defs/genericFrame"
+          }
+        },
+        "alt_actions": {
+          "$ref": "#/$defs/altActions"
+        },
+        "motion": {
+          "$ref": "#/$defs/motion"
+        },
+        "skeleton": {
+          "$ref": "#/$defs/skeleton"
+        },
+        "model": {
+          "$ref": "#/$defs/model"
+        }
+      }
+    },
+    "genericEpisode": {
+      "type": "object",
+      "required": ["task", "signals", "seed", "dt", "runs"],
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/formatVersion"
+        },
+        "task": {
+          "type": "string"
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "dt": {
+          "$ref": "#/$defs/dt"
+        },
+        "signals": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "$ref": "#/$defs/signalGroup"
+            },
+            {
+              "$ref": "#/$defs/signalGroup"
+            }
+          ],
+          "items": false
+        },
+        "runs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/$defs/genericRun"
+          }
+        },
+        "model": {
+          "$ref": "#/$defs/model"
+        }
+      },
+      "if": {
+        "required": ["model"]
+      },
+      "then": {
+        "properties": {
+          "runs": {
+            "items": {
+              "required": ["motion"]
+            }
+          }
+        }
+      }
+    },
+    "legacyHopperFrame": {
+      "type": "array",
+      "description": "Legacy 35-wide Hopper-v4 frame row: qpos[0..5], qvel[6..11], actions[12..14], alt_actions[15..17] (or null), 4 capsule endpoints[18..33], reward[34].",
+      "minItems": 35,
+      "maxItems": 35,
+      "prefixItems": [
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": ["number", "null"] },
+        { "type": ["number", "null"] },
+        { "type": ["number", "null"] },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" },
+        { "type": "number" }
+      ],
+      "items": false
+    },
+    "legacyHopperRun": {
+      "type": "object",
+      "required": ["name", "source", "outcome", "score", "frames"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "outcome": {
+          "type": "string"
+        },
+        "score": {
+          "type": "number"
+        },
+        "frames": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "$ref": "#/$defs/legacyHopperFrame"
+          }
+        }
+      }
+    },
+    "legacyHopperEpisode": {
+      "type": "object",
+      "required": ["seed", "dt", "runs"],
+      "not": {
+        "required": ["signals"]
+      },
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "$ref": "#/$defs/formatVersion"
+        },
+        "task": {
+          "type": "string"
+        },
+        "seed": {
+          "type": "integer"
+        },
+        "dt": {
+          "$ref": "#/$defs/dt"
+        },
+        "runs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {
+            "$ref": "#/$defs/legacyHopperRun"
+          }
+        }
+      }
+    }
+  }
+}
