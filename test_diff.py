@@ -5,12 +5,14 @@ import io
 import json
 import math
 import unittest
+import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from policydiff import Run, save, save_run
-from policydiff.artifacts import _unwrap_state_dict, config_diff, weights
+from policydiff import Run, record_gym, save, save_run
+from policydiff.adapters import TorchScriptRunner, torchscript_runner
+from policydiff.artifacts import _unwrap_state_dict, config_diff, is_torchscript, weights
 from policydiff.cli import main
 
 
@@ -336,6 +338,159 @@ class UnwrapStateDictTests(unittest.TestCase):
             _unwrap_state_dict(["not", "a", "dict"])
 
 
+def _write_fake_zip(path, entries):
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, data in entries.items():
+            archive.writestr(name, data)
+
+
+class TorchScriptSafetyTests(unittest.TestCase):
+    setUp, call = DiffCLI.setUp, DiffCLI.call
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "numpy required")
+    def test_missing_jit_loader(self):
+        from types import SimpleNamespace
+
+        path = self.root / "policy.pt"
+        _write_fake_zip(path, {"policy/constants.pkl": b""})
+        with patch.dict("sys.modules", {"torch": SimpleNamespace(jit=SimpleNamespace())}):
+            for load in (weights, torchscript_runner):
+                with self.assertRaisesRegex(ValueError, r"policydiff\[torchscript\]"):
+                    load(path, allow_torchscript=True)
+
+    def test_is_torchscript_detection(self):
+        with_code = self.root / "with_code.pt"
+        _write_fake_zip(with_code, {"policy/code/__torch__/model.py": b"pass"})
+        self.assertTrue(is_torchscript(with_code))
+
+        root_code = self.root / "root_code.pt"
+        _write_fake_zip(root_code, {"code/model.py": b"pass"})
+        self.assertTrue(is_torchscript(root_code))
+
+        with_constants = self.root / "with_constants.pt"
+        _write_fake_zip(with_constants, {"policy/constants.pkl": b""})
+        self.assertTrue(is_torchscript(with_constants))
+
+        root_constants = self.root / "root_constants.pt"
+        _write_fake_zip(root_constants, {"constants.pkl": b""})
+        self.assertTrue(is_torchscript(root_constants))
+
+        state_dict_zip = self.root / "state_dict.pt"
+        _write_fake_zip(
+            state_dict_zip,
+            {"archive/data.pkl": b"", "archive/data/0": b"", "archive/version": b"3"},
+        )
+        self.assertFalse(is_torchscript(state_dict_zip))
+
+        sb3_zip = self.root / "sb3.zip"
+        _write_fake_zip(sb3_zip, {"policy.pth": b"", "data": b"{}"})
+        self.assertFalse(is_torchscript(sb3_zip))
+
+        plain = self.root / "plain.pt"
+        plain.write_bytes(b"not a zip archive")
+        self.assertFalse(is_torchscript(plain))
+        self.assertFalse(is_torchscript(self.root))
+        self.assertFalse(is_torchscript(self.root / "missing.pt"))
+
+    def test_refuse_torchscript_without_opt_in(self):
+        a = self.root / "a.pt"
+        b = self.root / "b.pt"
+        _write_fake_zip(a, {"policy/code/__torch__/m.py": b"", "policy/constants.pkl": b""})
+        _write_fake_zip(b, {"policy/code/__torch__/m.py": b"", "policy/constants.pkl": b""})
+
+        with self.assertRaisesRegex(ValueError, r"TorchScript.*--allow-torchscript"):
+            weights(a)
+
+        self.call("diff", a, b, "--weights", code=2)
+
+        doc = self.call("doctor", a, code=1)
+        self.assertTrue(
+            any("TorchScript" in err and "--allow-torchscript" in err for err in doc["errors"])
+        )
+
+        with self.assertRaisesRegex(ValueError, r"TorchScript.*allow_torchscript=True"):
+            TorchScriptRunner(a)
+        with self.assertRaisesRegex(ValueError, r"TorchScript.*allow_torchscript=True"):
+            torchscript_runner(a)
+
+
+def _export_feedforward(path, scale=1.0, *, mode="script", nan=False, empty_buf=False, complex_buf=False):
+    import torch
+    import torch.nn as nn
+
+    class FeedforwardPolicy(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(3, 2)
+            with torch.no_grad():
+                self.fc.weight.copy_(
+                    torch.tensor([[1.0, 0.0, 0.0], [0.0, 2.0, -1.0]]) * scale
+                )
+                self.fc.bias.copy_(torch.tensor([0.5, -0.25]) * scale)
+                if nan:
+                    self.fc.bias[0] = float("nan")
+            if empty_buf:
+                self.register_buffer("empty_buf", torch.empty(0))
+            if complex_buf:
+                self.register_buffer("complex_buf", torch.tensor([1.0 + 2.0j]))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc(x)
+
+    module = FeedforwardPolicy().eval()
+    if mode == "trace":
+        exported = torch.jit.trace(module, torch.zeros(1, 3))
+    else:
+        exported = torch.jit.script(module)
+    exported.save(str(path))
+    return module
+
+
+def _export_recurrent(path, *, reset_name="reset"):
+    import torch
+    import torch.nn as nn
+
+    if reset_name == "reset":
+        class RecurrentPolicy(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.rnn = nn.GRU(3, 4)
+                self.head = nn.Linear(4, 2)
+                self.register_buffer("hidden_state", torch.zeros(1, 1, 4))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                out, h = self.rnn(x.unsqueeze(0), self.hidden_state)
+                self.hidden_state = h.detach()
+                return self.head(out.squeeze(0))
+
+            @torch.jit.export
+            def reset(self):
+                self.hidden_state.zero_()
+
+        module = RecurrentPolicy().eval()
+    else:
+        class LeggedGymRecurrentPolicy(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.rnn = nn.GRU(3, 4)
+                self.head = nn.Linear(4, 2)
+                self.register_buffer("hidden_state", torch.zeros(1, 1, 4))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                out, h = self.rnn(x.unsqueeze(0), self.hidden_state)
+                self.hidden_state = h.detach()
+                return self.head(out.squeeze(0))
+
+            @torch.jit.export
+            def reset_memory(self):
+                self.hidden_state.zero_()
+
+        module = LeggedGymRecurrentPolicy().eval()
+
+    torch.jit.script(module).save(str(path))
+    return module
+
+
 @unittest.skipUnless(
     importlib.util.find_spec("torch") and importlib.util.find_spec("numpy"),
     "weights extra",
@@ -441,3 +596,185 @@ class RlGamesCheckpointTests(unittest.TestCase):
         pkl.write_bytes(b"\x80\x04\x95\x00\x00\x00\x00\x00\x00\x00\x00}.")
         with self.assertRaisesRegex(ValueError, "pickle"):
             weights(pkl)
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("torch") and importlib.util.find_spec("numpy"),
+    "weights extra",
+)
+class TorchScriptTests(unittest.TestCase):
+    setUp, call = DiffCLI.setUp, DiffCLI.call
+
+    def test_weights_and_cli_diff(self):
+        import numpy as np
+        import torch
+
+        a = self.root / "a.pt"
+        b = self.root / "b.pt"
+        traced = self.root / "traced.pt"
+        sd = self.root / "sd.pt"
+
+        mod_a = _export_feedforward(a, scale=1.0, mode="script")
+        _export_feedforward(b, scale=2.0, mode="script")
+        _export_feedforward(traced, scale=1.0, mode="trace")
+        torch.save(mod_a.state_dict(), sd)
+
+        self.assertTrue(is_torchscript(a))
+        self.assertTrue(is_torchscript(traced))
+        self.assertFalse(is_torchscript(sd))
+
+        # Refused without opt-in
+        with self.assertRaisesRegex(ValueError, "TorchScript"):
+            weights(a)
+        self.call("diff", a, b, "--weights", code=2)
+        self.call("doctor", a, code=1)
+
+        # Extracted as float64 numpy arrays with opt-in
+        tensors_a = weights(a, allow_torchscript=True)
+        self.assertEqual(set(tensors_a), {"fc.weight", "fc.bias"})
+        for arr in tensors_a.values():
+            self.assertEqual(arr.dtype, np.float64)
+
+        tensors_traced = weights(traced, allow_torchscript=True)
+        self.assertEqual(set(tensors_traced), {"fc.weight", "fc.bias"})
+        np.testing.assert_allclose(tensors_traced["fc.weight"], tensors_a["fc.weight"])
+
+        # CLI diff --weights --allow-torchscript
+        diff_ab = self.call("diff", a, b, "--weights", "--allow-torchscript")
+        rows = {r["layer"]: r for r in diff_ab["weights"]}
+        self.assertEqual(set(rows), {"fc.weight", "fc.bias"})
+        self.assertEqual(rows["fc.weight"]["status"], "changed")
+        self.assertAlmostEqual(rows["fc.weight"]["cosine"], 1.0)
+        self.assertAlmostEqual(rows["fc.weight"]["relative"], 1.0)
+
+        # Identical TorchScript vs state_dict checkpoint
+        diff_sd = self.call("diff", a, sd, "--weights", "--allow-torchscript")
+        self.assertTrue(all(r["status"] == "equal" for r in diff_sd["weights"]))
+
+        # Doctor passes with --allow-torchscript
+        doc = self.call("doctor", a, "--allow-torchscript")
+        self.assertEqual(doc["errors"], [])
+        self.assertTrue(any("2 finite tensors" in c for c in doc["checks"]))
+
+    def test_weights_validation_checks(self):
+        import torch
+        import torch.nn as nn
+
+        nan_pt = self.root / "nan.pt"
+        _export_feedforward(nan_pt, nan=True)
+        with self.assertRaisesRegex(ValueError, "non-finite"):
+            weights(nan_pt, allow_torchscript=True)
+        self.call("doctor", nan_pt, "--allow-torchscript", code=1)
+
+        empty_buf_pt = self.root / "empty_buf.pt"
+        _export_feedforward(empty_buf_pt, empty_buf=True)
+        with self.assertRaisesRegex(ValueError, "Empty"):
+            weights(empty_buf_pt, allow_torchscript=True)
+
+        complex_pt = self.root / "complex.pt"
+        _export_feedforward(complex_pt, complex_buf=True)
+        tensors = weights(complex_pt, allow_torchscript=True)
+        self.assertNotIn("complex_buf", tensors)
+        self.assertEqual(set(tensors), {"fc.weight", "fc.bias"})
+
+        class NoTensors(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x + 1.0
+
+        empty_mod_pt = self.root / "empty_mod.pt"
+        torch.jit.script(NoTensors()).save(str(empty_mod_pt))
+        with self.assertRaisesRegex(ValueError, "No tensors found"):
+            weights(empty_mod_pt, allow_torchscript=True)
+
+    def test_feedforward_runner_and_record_gym(self):
+        import numpy as np
+        import torch
+
+        script_pt = self.root / "ff_script.pt"
+        trace_pt = self.root / "ff_trace.pt"
+        ref = _export_feedforward(script_pt, scale=1.0, mode="script")
+        _export_feedforward(trace_pt, scale=1.0, mode="trace")
+
+        for path in (script_pt, trace_pt):
+            runner = torchscript_runner(path, allow_torchscript=True)
+            self.assertIsInstance(runner, TorchScriptRunner)
+            runner.reset()  # Safe no-op on feedforward modules
+
+            obs_1d = np.array([1.0, 0.5, -0.5], dtype=np.float64)
+            expected = ref(torch.tensor([[1.0, 0.5, -0.5]])).detach().squeeze(0).numpy()
+            np.testing.assert_allclose(runner.predict(obs_1d), expected, rtol=1e-6)
+            np.testing.assert_allclose(runner(obs_1d), expected, rtol=1e-6)
+
+            obs_2d = np.array([[1.0, 0.5, -0.5], [0.0, 1.0, 2.0]], dtype=np.float64)
+            expected_2d = ref(torch.tensor(obs_2d, dtype=torch.float32)).detach().numpy()
+            np.testing.assert_allclose(runner.predict(obs_2d), expected_2d, rtol=1e-6)
+
+        class FakeEnv:
+            def __init__(self):
+                self.step_idx = 0
+
+            def reset(self, seed):
+                self.step_idx = 0
+                return np.array([float(seed), 0.5, -0.5], dtype=np.float64), {}
+
+            def step(self, action):
+                self.step_idx += 1
+                obs = np.array([action[0], action[1], float(self.step_idx)], dtype=np.float64)
+                return obs, 1.0, self.step_idx == 3, False, {}
+
+        runner = torchscript_runner(script_pt, allow_torchscript=True)
+        run = record_gym(FakeEnv(), runner, "ts-ff", seed=2, steps=10)
+        self.assertEqual(len(run.frames), 3)
+        self.assertEqual(
+            run.schema,
+            [["Observation 0", "Observation 1", "Observation 2"], ["Action 0", "Action 1"]],
+        )
+        expected_first = runner.predict([2.0, 0.5, -0.5])
+        np.testing.assert_allclose(run.frames[0][4:6], expected_first, rtol=1e-6)
+
+    def test_recurrent_runner_and_record_gym(self):
+        import numpy as np
+        import torch
+
+        torch.manual_seed(0)
+        for reset_name in ("reset", "reset_memory"):
+            rec_pt = self.root / f"rec_{reset_name}.pt"
+            _export_recurrent(rec_pt, reset_name=reset_name)
+
+            runner = torchscript_runner(rec_pt, allow_torchscript=True)
+            obs = np.array([0.5, -0.25, 1.0], dtype=np.float64)
+            y1 = runner(obs)
+            y2 = runner(obs)
+            self.assertFalse(np.allclose(y1, y2))
+
+            runner.reset()
+            y3 = runner(obs)
+            np.testing.assert_allclose(y3, y1, rtol=1e-6)
+
+            class FakeRecurrentEnv:
+                def __init__(self):
+                    self.t = 0
+
+                def reset(self, seed):
+                    self.t = 0
+                    return np.array([0.1 * seed, 0.2, -0.3], dtype=np.float64), {}
+
+                def step(self, action):
+                    self.t += 1
+                    nxt = np.array([float(action[0]), float(action[1]), 0.1 * self.t])
+                    return nxt, 0.5, self.t == 4, False, {}
+
+            runner.reset()
+            run_a = record_gym(FakeRecurrentEnv(), runner, "rec-a", seed=5, steps=10)
+            runner.reset()
+            run_b = record_gym(FakeRecurrentEnv(), runner, "rec-b", seed=5, steps=10)
+            self.assertEqual(len(run_a.frames), 4)
+            self.assertEqual(run_a.frames, run_b.frames)
+
+    def test_runner_rejects_non_torchscript_archive(self):
+        import torch
+
+        sd_pt = self.root / "plain_sd.pt"
+        torch.save({"w": torch.ones(2, 2)}, sd_pt)
+        with self.assertRaisesRegex(ValueError, "Cannot load TorchScript"):
+            torchscript_runner(sd_pt, allow_torchscript=True)
