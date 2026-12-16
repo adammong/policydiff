@@ -37,6 +37,7 @@ Issues = "https://github.com/adammong/policydiff/issues"
 Documentation = "https://github.com/adammong/policydiff#readme"
 
 [project.optional-dependencies]
+torchscript = ["torch>=2.6,<2.16", "numpy"]
 weights = ["torch>=2.6", "numpy", "safetensors"]
 onnx = ["onnx>=1.16", "onnxruntime>=1.17", "numpy"]
 vla = ["lerobot[smolvla,libero]>=0.7.1; python_version >= '3.12'", "pillow"]
