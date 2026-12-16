@@ -185,34 +185,59 @@ def check_geometry(ep):
     m = ep.get("model")
     if m is None:
         return
-    n = m["bodies"]
-    if not isinstance(n, int) or n < 2 or len(m["parents"]) != n or not m["geoms"]:
+    if not isinstance(m, dict):
         raise ValueError("Invalid model layout")
-    for i, b in enumerate(m["parents"]):
+    n = m.get("bodies")
+    parents = m.get("parents")
+    geoms = m.get("geoms")
+    joints = m.get("joints")
+    if (
+        type(n) is not int
+        or n < 2
+        or not isinstance(parents, list)
+        or len(parents) != n
+        or not isinstance(geoms, list)
+        or not geoms
+        or not isinstance(joints, list)
+    ):
+        raise ValueError("Invalid model layout")
+    for i, b in enumerate(parents):
         if type(b) != int or not 0 <= b < max(i, 1):
             raise ValueError("Invalid body hierarchy")
-    for part in m["geoms"] + m["joints"]:
-        if type(part["body"]) != int or not 0 < part["body"] < n:
+    for part in geoms + joints:
+        if not isinstance(part, dict) or type(part.get("body")) != int or not 0 < part["body"] < n:
             raise ValueError("Invalid body index")
-    for joint in m["joints"]:
+    for joint in joints:
         if (
-            joint["unit"] not in ("rad", "m")
-            or type(joint["column"]) != int
+            joint.get("unit") not in ("rad", "m")
+            or type(joint.get("column")) != int
             or joint["column"] < 0
         ):
             raise ValueError("Invalid joint descriptor")
     for r in ep["runs"]:
-        motion = r["motion"]
+        motion = r.get("motion") if isinstance(r, dict) else None
+        if (
+            not isinstance(motion, dict)
+            or not isinstance(motion.get("poses"), list)
+            or not isinstance(motion.get("qpos"), list)
+            or not isinstance(r.get("frames"), list)
+        ):
+            raise ValueError("Missing run motion for model")
         if len(motion["poses"]) != len(r["frames"]) or len(motion["qpos"]) != len(
             r["frames"]
         ):
             raise ValueError("Number of poses differs from frame count")
         for pose, q in zip(motion["poses"], motion["qpos"]):
-            if len(pose) != n or any(
-                len(p) != 7 or not all(map(isfinite, p)) for p in pose
+            if not isinstance(pose, list) or len(pose) != n or any(
+                not isinstance(p, list)
+                or len(p) != 7
+                or not all(type(c) in (int, float) and isfinite(c) for c in p)
+                for p in pose
             ):
                 raise ValueError("Invalid body pose")
-            if not all(map(isfinite, q)) or any(
-                j["column"] >= len(q) for j in m["joints"]
+            if (
+                not isinstance(q, list)
+                or not all(type(c) in (int, float) and isfinite(c) for c in q)
+                or any(j["column"] >= len(q) for j in joints)
             ):
                 raise ValueError("Invalid joint position vector")

@@ -8,6 +8,7 @@ from math import isfinite
 from pathlib import Path
 
 from .jax_checkpoints import is_orbax, is_pickle
+from .recorder import FORMAT_VERSION
 
 WEIGHTS = {".pt", ".pth", ".safetensors", ".npz", ".zip", ".onnx", ".msgpack"}
 DEMO = Path(__file__).with_name("episodes.json")
@@ -89,16 +90,38 @@ def discover(source, wanted):
     return {kind: path}
 
 
+def _is_finite_number(value):
+    return type(value) in (int, float) and isfinite(value)
+
+
+def check_format(ep):
+    if not isinstance(ep, dict):
+        raise ValueError("Expected episode object")
+    if "format" in ep:
+        fmt = ep["format"]
+        if type(fmt) is not int or fmt != FORMAT_VERSION:
+            raise ValueError(
+                f"Unsupported recording format version {fmt!r}; expected {FORMAT_VERSION}"
+            )
+
+
 def validate(ep):
     from .geometry import check_geometry
-    check_geometry(ep)
-    if not isinstance(ep["seed"], int) or not 0.00001 <= ep["dt"] <= 60:
+
+    check_format(ep)
+    dt = ep.get("dt")
+    if type(ep.get("seed")) is not int or not _is_finite_number(dt) or not 0.00001 <= dt <= 60:
         raise ValueError("Expected integer seed and valid sampling interval")
+    runs = ep.get("runs")
+    if not isinstance(runs, list) or not runs:
+        raise ValueError("Expected a nonempty runs list")
+    check_geometry(ep)
     generic = "signals" in ep
     if generic:
         groups = ep["signals"]
         if (
             not isinstance(ep.get("task"), str)
+            or not isinstance(groups, list)
             or len(groups) != 2
             or any(
                 not isinstance(g, list)
@@ -110,14 +133,23 @@ def validate(ep):
         ):
             raise ValueError("Expected task and two groups of unique signal names")
         width = sum(map(len, groups)) + 2
+        action_dim = len(groups[1])
     else:
         width = 35
-    for run in ep["runs"]:
-        if not all(isinstance(run[key], str) for key in ("name", "source", "outcome")):
+        action_dim = 3
+    for run in runs:
+        if not isinstance(run, dict):
+            raise ValueError("Expected run object")
+        if not all(isinstance(run.get(key), str) for key in ("name", "source", "outcome")):
             raise ValueError("Run metadata must be text")
-        if not isfinite(run["score"]) or len(run["frames"]) < 2:
+        frames = run.get("frames")
+        if (
+            not _is_finite_number(run.get("score"))
+            or not isinstance(frames, list)
+            or len(frames) < 2
+        ):
             raise ValueError("Expected finite score and at least two frames")
-        for i, row in enumerate(run["frames"]):
+        for i, row in enumerate(frames):
             if not isinstance(row, list) or len(row) != width:
                 raise ValueError(f"Frame {i} expected {width} entries")
             if generic and row[-1] is not None and not isinstance(row[-1], str):
@@ -125,10 +157,48 @@ def validate(ep):
             for j, v in enumerate(row[:-1] if generic else row):
                 if not generic and 15 <= j < 18 and v is None:
                     continue
-                if not isinstance(v, (float, int)) or not isfinite(v):
+                if not _is_finite_number(v):
                     raise ValueError(
                         f"Non-finite or invalid value at frame {i}, column {j}"
                     )
+        if "skeleton" in run and run["skeleton"] is not None:
+            skel = run["skeleton"]
+            if not isinstance(skel, dict):
+                raise ValueError("Invalid skeleton")
+            parents = skel.get("parents")
+            poses = skel.get("poses")
+            if (
+                not isinstance(parents, list)
+                or len(parents) < 2
+                or any(type(p) is not int or not -1 <= p < i for i, p in enumerate(parents))
+                or not isinstance(poses, list)
+                or len(poses) != len(frames)
+                or any(
+                    not isinstance(frame_poses, list)
+                    or len(frame_poses) != len(parents)
+                    or any(
+                        not isinstance(pt, list)
+                        or len(pt) != 3
+                        or not all(_is_finite_number(c) for c in pt)
+                        for pt in frame_poses
+                    )
+                    for frame_poses in poses
+                )
+            ):
+                raise ValueError("Invalid skeleton")
+        if "alt_actions" in run and run["alt_actions"] is not None:
+            alt = run["alt_actions"]
+            if not isinstance(alt, list) or len(alt) != len(frames):
+                raise ValueError("Expected alt_actions with one entry per frame")
+            for i, entry in enumerate(alt):
+                if entry is None:
+                    continue
+                if (
+                    not isinstance(entry, list)
+                    or len(entry) != action_dim
+                    or not all(_is_finite_number(v) for v in entry)
+                ):
+                    raise ValueError(f"Invalid alt_actions entry at frame {i}")
 
 
 def traces(path, count):
