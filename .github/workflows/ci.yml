@@ -39,7 +39,7 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install with optional extras
         run: |
-          python -m pip install '.[sim,onnx,yaml,analysis,logs,urdf,jax,mjx,hdf5]' mujoco-mjx==3.3.7
+          python -m pip install '.[sim,onnx,yaml,analysis,logs,urdf,jax,mjx,schema,hdf5]' mujoco-mjx==3.3.7
           if [ "${{ matrix.torch }}" = "true" ]; then
             python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu '.[weights,sb3]'
           fi
@@ -95,8 +95,9 @@ jobs:
           python-version: "3.12"
       - name: Build wheel and sdist
         run: |
-          python -m pip install build
+          python -m pip install build twine
           python -m build
+          twine check dist/*
       - name: Install the wheel outside the checkout
         run: |
           python -m venv /tmp/wheel-env
