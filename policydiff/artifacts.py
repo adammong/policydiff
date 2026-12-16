@@ -1058,6 +1058,80 @@ def paired(paths):
     return pairs
 
 
+_STATE_DICT_KEYS = ("state_dict", "model_state_dict", "model")
+_NORM_STAT_KEYS = ("running_mean_std", "value_mean_std", "obs_rms")
+_IGNORED_STATE_KEYS = frozenset(
+    {
+        "optimizer",
+        "optimizer_state_dict",
+        "optimizer_states",
+        "optim",
+        "lr_scheduler",
+        "scheduler",
+        "scaler",
+        "grad_scaler",
+        "env_state",
+    }
+)
+_METADATA_TYPES = (
+    type(None),
+    bool,
+    int,
+    float,
+    complex,
+    str,
+    bytes,
+    list,
+    tuple,
+    set,
+)
+
+
+def _flatten_tensors(mapping, out, prefix="", is_tensor=None, skip=()):
+    """Flatten nested tensor dicts into dotted keys without clobbering flat keys."""
+    nested = []
+    for k, v in mapping.items():
+        if k in skip:
+            continue
+        part = str(k)
+        key = f"{prefix}.{part}" if prefix and part else (prefix or part)
+        if isinstance(v, dict):
+            nested.append((key, v))
+        elif is_tensor(v):
+            out.setdefault(key, v)
+    for key, sub in nested:
+        _flatten_tensors(sub, out, prefix=key, is_tensor=is_tensor)
+
+
+def _unwrap_state_dict(raw, is_tensor=None):
+    """Extract a flat {dotted_name: tensor} dict from a PyTorch checkpoint mapping.
+
+    Unwraps standard ``state_dict`` / ``model_state_dict`` containers as well as
+    ``rl_games`` checkpoints storing weights under ``model`` alongside optimizer
+    state and metadata. Nested normalization statistics (``running_mean_std``,
+    ``value_mean_std``, ``obs_rms``) and nested tensor dicts inside the model
+    are flattened into dotted keys without clobbering existing flat keys.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("Expected tensor state dictionary")
+    if is_tensor is None:
+        is_tensor = lambda v: not isinstance(v, _METADATA_TYPES)
+    body = raw
+    unwrapped = False
+    for key in _STATE_DICT_KEYS:
+        if isinstance(raw.get(key), dict):
+            body = raw[key]
+            unwrapped = True
+            break
+    out = {}
+    _flatten_tensors(body, out, is_tensor=is_tensor, skip=_IGNORED_STATE_KEYS)
+    if unwrapped:
+        for key in _NORM_STAT_KEYS:
+            if isinstance(raw.get(key), dict):
+                _flatten_tensors(raw[key], out, prefix=key, is_tensor=is_tensor)
+    return out
+
+
 def weights(path):
     from . import jax_checkpoints as jc
 
@@ -1092,17 +1166,10 @@ def weights(path):
                 with zipfile.ZipFile(path) as archive:
                     stream = io.BytesIO(archive.read("policy.pth"))
             raw = torch.load(stream, map_location="cpu", weights_only=True)
-            for key in ("state_dict", "model_state_dict"):
-                if isinstance(raw, dict) and key in raw:
-                    raw = raw[key]
-                    break
-            if not isinstance(raw, dict):
-                raise ValueError("Expected tensor state dictionary")
-            raw = {
-                k: v.detach().double().numpy()
-                for k, v in raw.items()
-                if torch.is_tensor(v) and not v.is_complex()
-            }
+            raw = _unwrap_state_dict(
+                raw, is_tensor=lambda v: torch.is_tensor(v) and not v.is_complex()
+            )
+            raw = {k: v.detach().double().numpy() for k, v in raw.items()}
     except ImportError as exc:
         raise ValueError("Install the weights extra for this format") from exc
     except (
