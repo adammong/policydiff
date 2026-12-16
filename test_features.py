@@ -1,24 +1,21 @@
-import gzip
-import json
 import contextlib
+import copy
+import gzip
 import importlib.metadata
 import importlib.util
 import io
-import gzip
 import json
-import policydiff
-from policydiff import render_site
-from policydiff.cli import read
 import re
 import subprocess
 import sys
-import copy
-import json
+
+import policydiff
+from policydiff import render_site
+from policydiff.cli import read
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-
 from policydiff.adapters import (
     _ADAPTERS,
     Adapter,
@@ -26,15 +23,19 @@ from policydiff.adapters import (
     FieldMapping,
     MissingExtraError,
     UnitSpec,
+    csv_log,
     detect_adapter,
     get_adapter,
     lerobot,
     list_adapters,
     load_mapping,
+    parquet_log,
     register_adapter,
+    resample_samples,
     ros2_mcap,
     sb3,
     skeleton,
+    tabular,
     tracking,
 )
 from policydiff.artifacts import DEMO, validate
@@ -1241,3 +1242,376 @@ class Ros2McapAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(mapped.frames[2][2], 2.2)
         self.assertAlmostEqual(mapped.frames[2][3], -1.0)
         self.assertAlmostEqual(mapped.frames[2][4], 10.0)
+
+
+class TabularAdapterTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def _run_cli(self, *args, code=0):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch("sys.argv", ["policydiff", *map(str, args)]),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            try:
+                status = main()
+            except SystemExit as exc:
+                status = exc.code
+        self.assertEqual(status, code, f"stdout={stdout.getvalue()!r} stderr={stderr.getvalue()!r}")
+        return stdout.getvalue(), stderr.getvalue()
+
+    def test_csv_fixture_globs_episode_seed(self):
+        csv_path = FIXTURES / "tabular_sample.csv"
+        episodes = tabular(
+            csv_path,
+            time="t",
+            state="q_*",
+            action="cmd_*",
+            reward="reward",
+            episode="episode",
+            seed="seed",
+            name="RobotA",
+        )
+        self.assertEqual(len(episodes), 2)
+
+        run0, dt0 = episodes[0]
+        run1, dt1 = episodes[1]
+        self.assertAlmostEqual(dt0, 0.05)
+        self.assertAlmostEqual(dt1, 0.05)
+        self.assertEqual(run0.name, "RobotA")
+        self.assertEqual(run0.schema, [["q_hip", "q_knee"], ["cmd_hip", "cmd_knee"]])
+        self.assertEqual(run0.episode, "0")
+        self.assertEqual(run0.seed, 7)
+        self.assertEqual(run1.episode, "1")
+        self.assertEqual(run1.seed, 42)
+        self.assertEqual(len(run0.frames), 5)
+        self.assertAlmostEqual(run0.frames[2][0], 1.4)
+        self.assertAlmostEqual(run0.frames[2][1], 0.20)
+        self.assertAlmostEqual(run0.frames[2][3], 0.25)
+        self.assertFalse(run0.resampled)
+
+    def test_csv_column_order_dedup_and_unsorted_rows(self):
+        csv_path = self.root / "single.csv"
+        csv_path.write_text(
+            "t,q_0,q_1,u_0,seed\n"
+            "0.2,2.0,20.0,-1.0,11\n"
+            "0.0,0.0,0.0,1.0,11\n"
+            "0.1,1.0,10.0,0.0,11\n",
+            encoding="utf-8",
+        )
+        run, dt = csv_log(
+            csv_path,
+            time="t",
+            state="q_1,q_*,q_0",
+            action=["u_0"],
+            seed="seed",
+        )
+        self.assertAlmostEqual(dt, 0.1)
+        self.assertEqual(run.name, "single")
+        self.assertEqual(run.seed, 11)
+        self.assertEqual(run.schema, [["q_1", "q_0"], ["u_0"]])
+        self.assertEqual([f[1] for f in run.frames], [0.0, 10.0, 20.0])
+        self.assertEqual([f[2] for f in run.frames], [0.0, 1.0, 2.0])
+        self.assertEqual([f[3] for f in run.frames], [1.0, 0.0, -1.0])
+        self.assertEqual([f[0] for f in run.frames], [0.0, 0.0, 0.0])
+
+    def test_tsv_delimiter(self):
+        tsv_path = self.root / "log.tsv"
+        tsv_path.write_text(
+            "time\tq_a\tcmd_a\n"
+            "0.0\t1.0\t0.5\n"
+            "0.1\t2.0\t0.25\n",
+            encoding="utf-8",
+        )
+        run, dt = tabular(tsv_path, time="time", state="q_*", action="cmd_*")
+        self.assertAlmostEqual(dt, 0.1)
+        self.assertEqual(len(run.frames), 2)
+
+    def test_resample_samples_linear_state_and_zoh_action(self):
+        times = [0.0, 0.1, 0.4]
+        states = [[0.0, 10.0], [1.0, 20.0], [4.0, 50.0]]
+        actions = [[1.0], [2.0], [3.0]]
+        rewards = [0.0, 1.0, 4.0]
+
+        grid, out_s, out_a, out_r = resample_samples(
+            times, states, actions, dt=0.1, rewards=rewards
+        )
+        self.assertEqual(len(grid), 5)
+        for got, exp in zip(grid, [0.0, 0.1, 0.2, 0.3, 0.4]):
+            self.assertAlmostEqual(got, exp)
+        for got, exp in zip(out_s, [[0.0, 10.0], [1.0, 20.0], [2.0, 30.0], [3.0, 40.0], [4.0, 50.0]]):
+            self.assertAlmostEqual(got[0], exp[0])
+            self.assertAlmostEqual(got[1], exp[1])
+        # Actions use zero-order hold: 1.0 at t=0.0, 2.0 at t=0.1..0.3, 3.0 at t=0.4
+        self.assertEqual([a[0] for a in out_a], [1.0, 2.0, 2.0, 2.0, 3.0])
+        for got, exp in zip(out_r, [0.0, 1.0, 2.0, 3.0, 4.0]):
+            self.assertAlmostEqual(got, exp)
+
+        # Dict inputs and rewards=None
+        _, dict_s, dict_a, none_r = resample_samples(
+            [0.0, 0.2],
+            [{"q": 0.0}, {"q": 2.0}],
+            [{"u": 5.0}, {"u": 9.0}],
+            dt=0.1,
+            action_method="linear",
+            method="zoh",
+        )
+        self.assertIsNone(none_r)
+        self.assertEqual(dict_s, [{"q": 0.0}, {"q": 0.0}, {"q": 2.0}])
+        self.assertAlmostEqual(dict_a[1]["u"], 7.0)
+
+    def test_csv_irregular_timestamps_and_resampling(self):
+        csv_path = self.root / "irregular.csv"
+        csv_path.write_text(
+            "t,q_0,cmd_0,r\n"
+            "0.00,0.0,1.0,0.0\n"
+            "0.05,0.5,2.0,0.5\n"
+            "0.10,1.0,3.0,1.0\n"
+            "0.25,2.5,4.0,2.5\n"
+            "0.30,3.0,5.0,3.0\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "irregular"):
+            csv_log(csv_path, time="t", state="q_*", action="cmd_*", reward="r")
+
+        # resample_irregular=True picks median delta (0.05)
+        run_auto, dt_auto = csv_log(
+            csv_path,
+            time="t",
+            state="q_*",
+            action="cmd_*",
+            reward="r",
+            resample_irregular=True,
+        )
+        self.assertAlmostEqual(dt_auto, 0.05)
+        self.assertTrue(run_auto.resampled)
+        self.assertEqual(len(run_auto.frames), 7)  # 0.00 .. 0.30 step 0.05
+        # At t=0.15 (index 3): state linearly interpolated to 1.5, action ZOH held at 3.0
+        self.assertAlmostEqual(run_auto.frames[3][1], 1.5)
+        self.assertAlmostEqual(run_auto.frames[3][2], 3.0)
+        self.assertAlmostEqual(run_auto.frames[3][0], 1.5)
+
+        # Explicit dt resamples to requested interval
+        run_dt, dt_explicit = csv_log(
+            csv_path, time="t", state="q_*", action="cmd_*", reward="r", dt=0.1
+        )
+        self.assertAlmostEqual(dt_explicit, 0.1)
+        self.assertTrue(run_dt.resampled)
+        self.assertEqual(len(run_dt.frames), 4)  # 0.0, 0.1, 0.2, 0.3
+        self.assertAlmostEqual(run_dt.frames[2][1], 2.0)
+        self.assertAlmostEqual(run_dt.frames[2][2], 3.0)
+
+    def test_tabular_error_cases(self):
+        csv_path = FIXTURES / "tabular_sample.csv"
+        with self.assertRaisesRegex(ValueError, "missing_\\*"):
+            csv_log(csv_path, time="t", state="missing_*", action="cmd_*")
+        with self.assertRaisesRegex(ValueError, "Time column"):
+            csv_log(csv_path, time="nope", state="q_*", action="cmd_*")
+        with self.assertRaisesRegex(ValueError, "Reward column"):
+            csv_log(csv_path, time="t", state="q_*", action="cmd_*", reward="missing")
+        with self.assertRaisesRegex(ValueError, "Episode column"):
+            csv_log(csv_path, time="t", state="q_*", action="cmd_*", episode="missing")
+        with self.assertRaisesRegex(ValueError, "Seed column"):
+            csv_log(csv_path, time="t", state="q_*", action="cmd_*", seed="missing")
+        with self.assertRaisesRegex(ValueError, "Unsupported tabular file extension"):
+            tabular(self.root / "bad.txt", time="t", state="q", action="u")
+
+        # Conflicting seeds within a single episode
+        bad_seed = self.root / "bad_seed.csv"
+        bad_seed.write_text("t,q,u,s\n0.0,1,2,7\n0.1,2,3,8\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Conflicting seed"):
+            csv_log(bad_seed, time="t", state="q", action="u", seed="s")
+
+        # Duplicate timestamps
+        dup_t = self.root / "dup_t.csv"
+        dup_t.write_text("t,q,u\n0.0,1,2\n0.0,2,3\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "strictly increasing"):
+            csv_log(dup_t, time="t", state="q", action="u", resample_irregular=True)
+
+        # Non-finite value
+        nan_csv = self.root / "nan.csv"
+        nan_csv.write_text("t,q,u\n0.0,nan,1\n0.1,2,1\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Non-finite"):
+            csv_log(nan_csv, time="t", state="q", action="u")
+
+        # Non-integer seed
+        float_seed = self.root / "float_seed.csv"
+        float_seed.write_text("t,q,u,s\n0.0,1,2,3.5\n0.1,2,3,3.5\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Expected integer seed"):
+            csv_log(float_seed, time="t", state="q", action="u", seed="s")
+
+        # Resample validation errors
+        with self.assertRaises(ValueError):
+            resample_samples([0.0, 0.1], [[1.0], [2.0]], [[0.0], [0.0]], dt=-0.1)
+        with self.assertRaises(ValueError):
+            resample_samples([0.0, 0.05], [[1.0], [2.0]], [[0.0], [0.0]], dt=0.1)
+        with self.assertRaises(ValueError):
+            resample_samples([0.0, 0.1], [[1.0], [2.0]], [[0.0], [0.0]], dt=0.1, method="cubic")
+
+    def test_parquet_missing_dependency_hint(self):
+        pq_path = FIXTURES / "tabular_sample.parquet"
+        with patch.dict(sys.modules, {"pyarrow": None, "pyarrow.parquet": None}):
+            with self.assertRaisesRegex(ImportError, r"pip install 'policydiff\[logs\]'"):
+                parquet_log(pq_path, time="t", state="q_*", action="cmd_*")
+
+    def test_cli_tabular_single_and_paired_and_diff(self):
+        csv_a = FIXTURES / "tabular_sample.csv"
+        csv_b = self.root / "candidate.csv"
+        csv_b.write_text(
+            "t,episode,seed,q_hip,q_knee,cmd_hip,cmd_knee,reward\n"
+            "0.00,0,7,0.00,0.12,0.45,-0.20,1.0\n"
+            "0.05,0,7,0.11,0.16,0.45,-0.20,1.3\n"
+            "0.10,0,7,0.22,0.27,0.20,-0.10,1.5\n"
+            "0.15,0,7,0.31,0.31,0.20,-0.10,1.7\n"
+            "0.20,0,7,0.42,0.36,0.00,0.00,1.9\n"
+            "0.00,1,42,0.05,0.01,0.35,0.10,0.5\n"
+            "0.05,1,42,0.16,0.06,0.35,0.10,0.6\n"
+            "0.10,1,42,0.26,0.16,0.15,0.05,0.8\n"
+            "0.15,1,42,0.36,0.21,0.15,0.05,1.0\n"
+            "0.20,1,42,0.46,0.26,0.00,0.00,1.2\n",
+            encoding="utf-8",
+        )
+
+        # Single-run multi-episode conversion (flags before positionals)
+        out_single = self.root / "single.json"
+        self._run_cli(
+            "tabular",
+            "--time", "t",
+            "--state", "q_*",
+            "--action", "cmd_hip",
+            "--action", "cmd_knee",
+            "--reward", "reward",
+            "--episode", "episode",
+            "--seed", "seed",
+            "--task", "Walk",
+            csv_a,
+            out_single,
+        )
+        single_data = json.loads(out_single.read_text(encoding="utf-8"))
+        self.assertEqual(len(single_data), 2)
+        self.assertEqual([ep["seed"] for ep in single_data], [7, 42])
+        self.assertEqual(single_data[0]["task"], "Walk")
+        self.assertEqual(single_data[0]["signals"], [["q_hip", "q_knee"], ["cmd_hip", "cmd_knee"]])
+
+        # Doctor accepts the generated single-run trace
+        doc_out, _ = self._run_cli("doctor", out_single, "--json")
+        self.assertEqual(json.loads(doc_out)["errors"], [])
+
+        # Paired two-file conversion using -o/--output and --dt
+        out_pair = self.root / "pair.json"
+        self._run_cli(
+            "tabular",
+            csv_a,
+            csv_b,
+            "-o", out_pair,
+            "--time", "t",
+            "--state", "q_*",
+            "--action", "cmd_*",
+            "--reward", "reward",
+            "--episode", "episode",
+            "--seed", "seed",
+            "--dt", "0.05",
+            "--name", "Baseline",
+            "--name", "Candidate",
+        )
+        pair_data = json.loads(out_pair.read_text(encoding="utf-8"))
+        self.assertEqual(len(pair_data), 2)
+        self.assertEqual(pair_data[0]["runs"][0]["name"], "Baseline")
+        self.assertEqual(pair_data[0]["runs"][1]["name"], "Candidate")
+
+        # Diff accepts the paired JSON cleanly
+        diff_out, _ = self._run_cli("diff", out_pair, "--actions", "--observations", "--json")
+        diff_json = json.loads(diff_out)
+        self.assertEqual(len(diff_json["episodes"]), 2)
+        self.assertEqual([ep["seed"] for ep in diff_json["episodes"]], [7, 42])
+
+        # Irregular CSV via CLI --resample-irregular
+        irreg = self.root / "irreg_cli.csv"
+        irreg.write_text("t,q,u\n0.0,0,1\n0.05,1,2\n0.20,4,3\n0.25,5,4\n", encoding="utf-8")
+        irreg_out = self.root / "irreg.json"
+        self._run_cli("tabular", irreg, irreg_out, "--time", "t", "--state", "q", "--action", "u", code=2)
+        self._run_cli(
+            "tabular",
+            irreg,
+            irreg_out,
+            "--time", "t",
+            "--state", "q",
+            "--action", "u",
+            "--resample-irregular",
+        )
+        irreg_data = json.loads(irreg_out.read_text(encoding="utf-8"))
+        self.assertEqual(len(irreg_data[0]["runs"][0]["frames"]), 6)
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "logs extra")
+    def test_parquet_fixture_and_cli(self):
+        csv_eps = tabular(
+            FIXTURES / "tabular_sample.csv",
+            time="t",
+            state="q_*",
+            action="cmd_*",
+            reward="reward",
+            episode="episode",
+            seed="seed",
+            name="Same",
+        )
+        pq_eps = parquet_log(
+            FIXTURES / "tabular_sample.parquet",
+            time="t",
+            state="q_*",
+            action="cmd_*",
+            reward="reward",
+            episode="episode",
+            seed="seed",
+            name="Same",
+        )
+        self.assertEqual(len(pq_eps), len(csv_eps))
+        for (rc, dtc), (rp, dtp) in zip(csv_eps, pq_eps):
+            self.assertAlmostEqual(dtp, dtc)
+            self.assertEqual(rp.schema, rc.schema)
+            self.assertEqual(rp.seed, rc.seed)
+            self.assertEqual(rp.frames, rc.frames)
+
+        # CLI pairing CSV and Parquet directly
+        pair_out = self.root / "cross_pair.json"
+        self._run_cli(
+            "tabular",
+            FIXTURES / "tabular_sample.csv",
+            FIXTURES / "tabular_sample.parquet",
+            pair_out,
+            "--time", "t",
+            "--state", "q_*",
+            "--action", "cmd_*",
+            "--reward", "reward",
+            "--episode", "episode",
+            "--seed", "seed",
+        )
+        diff_out, _ = self._run_cli("diff", pair_out, "--actions", "--observations", "--json")
+        for ep in json.loads(diff_out)["episodes"]:
+            self.assertAlmostEqual(ep["delta"], 0.0)
+            self.assertAlmostEqual(ep["actions"][0]["mae"], 0.0)
+            self.assertAlmostEqual(ep["observations"][0]["mae"], 0.0)
+
+        # Parquet irregular resampling and null validation
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        irreg_pq = self.root / "irreg.parquet"
+        pq.write_table(
+            pa.table({"t": [0.0, 0.1, 0.4], "q_0": [0.0, 1.0, 4.0], "cmd_0": [10.0, 20.0, 30.0]}),
+            irreg_pq,
+        )
+        run_r, dt_r = tabular(irreg_pq, time="t", state="q_*", action="cmd_*", dt=0.1)
+        self.assertAlmostEqual(dt_r, 0.1)
+        self.assertTrue(run_r.resampled)
+        self.assertEqual([f[1] for f in run_r.frames], [0.0, 1.0, 2.0, 3.0, 4.0])
+        self.assertEqual([f[2] for f in run_r.frames], [10.0, 20.0, 20.0, 20.0, 30.0])
+
+        null_pq = self.root / "nulls.parquet"
+        pq.write_table(pa.table({"t": [0.0, 0.1], "q_0": [1.0, None], "cmd_0": [0.0, 0.0]}), null_pq)
+        with self.assertRaisesRegex(ValueError, "Invalid numeric value"):
+            parquet_log(null_pq, time="t", state="q_*", action="cmd_*")

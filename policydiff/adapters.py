@@ -919,3 +919,6 @@ def tracking(a, b, signal, dt, max_shift=20):
     return dict(
         lag_seconds=lag * dt, rmse=rmse(0), aligned_rmse=rmse(lag), samples=length
     )
+
+
+from .tabular import csv_log, parquet_log, resample_samples, tabular  # noqa: E402, F401

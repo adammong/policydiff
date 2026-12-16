@@ -195,6 +195,37 @@ Choose **Import**, drop a `.json` or `.json.gz` file onto the viewer, or open `?
 
 Writing recordings from another language or custom logger? See the [recording format specification](docs/format.md) and its [JSON Schema](docs/format.schema.json) (with conformance fixtures under `tests/fixtures/format/`).
 
+### CSV and Parquet logs
+
+Convert generic CSV/TSV logs with zero extra dependencies, or Parquet logs with `python -m pip install '.[logs]'`. Map columns by exact name, comma-separated list, or `fnmatch` glob (`q_*`, `cmd_*`):
+
+```bash
+policydiff tabular run_a.csv run_b.csv pair.json \
+    --time t --state 'q_*' --action 'cmd_*' --reward reward \
+    --episode episode --seed seed --dt 0.02
+policydiff tabular run_a.parquet run_a.json \
+    --time t --state q_hip,q_knee --action 'cmd_*' --resample-irregular
+```
+
+- **Grouping and pairing**. Pass one input plus an output JSON (or `-o/--output`) to write a single-run trace for `policydiff diff run_a.json run_b.json`, or pass two inputs plus an output JSON to write a paired file directly. `--episode` groups rows into separate episodes and `--seed` attaches each episode's integer seed.
+- **Irregular timestamps**. Without `--dt` or `--resample-irregular`, timestamps must be regular (checked by `interval()`). Passing `--dt` resamples onto that exact uniform step; `--resample-irregular` resamples irregular logs onto their median step. Continuous state and reward signals use linear interpolation while action commands use zero-order hold.
+- **Python API**. Import `tabular`, `csv_log`, `parquet_log`, and `resample_samples` from `policydiff.adapters`:
+
+```python
+from policydiff.adapters import csv_log, parquet_log, tabular
+
+run, dt = csv_log("run.csv", time="t", state="q_*", action="cmd_*", dt=0.02)
+episodes = parquet_log(
+    "rollouts.parquet",
+    time="t",
+    state="q_*",
+    action="cmd_*",
+    reward="reward",
+    episode="episode",
+    seed="seed",
+)
+```
+
 ## Compare VLAs and other LeRobot policies in simulation
 
 Requires **Python 3.12+**: the `vla` extra installs `lerobot` only on Python 3.12 or later (on Python 3.10 and 3.11, `pip install '.[vla]'` skips `lerobot` and `policydiff vla` exits with an error).
