@@ -184,6 +184,8 @@ Choose **Import** and select pair.json. Supply at least two frames per run. Use 
 
 ## Compare VLAs and other LeRobot policies in simulation
 
+Requires **Python 3.12+**: the `vla` extra installs `lerobot` only on Python 3.12 or later (on Python 3.10 and 3.11, `pip install '.[vla]'` skips `lerobot` and `policydiff vla` exits with an error).
+
 ```bash
 python -m pip install '.[vla]'          # Python 3.12+
 python -m pip install hf-libero          # macOS only; LeRobot installs it on Linux
