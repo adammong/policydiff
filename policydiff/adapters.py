@@ -1,5 +1,12 @@
 """Optional adapters. All paired runs must share signal definitions and sampling interval."""
-from .recorder import Run, record_gym
+from .recorder import (
+    BatchedRecorder,
+    Run,
+    _tolist,
+    pair_runs,
+    record_gym,
+    record_vector_gym,
+)
 
 
 def vector(prefix, values):
@@ -12,6 +19,48 @@ def isaac_sample(run, env, actions, index=0, reward=0, robot='robot'):
     q = obj.data.joint_pos[index].detach().cpu().tolist()
     run.log(dict(zip(obj.joint_names, q, strict=True)),
             vector('Action', actions[index].detach().cpu().tolist()), reward)
+
+
+def isaac_batch_sample(
+    recorder,
+    env,
+    actions,
+    rewards=None,
+    dones=None,
+    robot='robot',
+    *,
+    truncated=None,
+    indices=None,
+):
+    """Log all (or selected) Isaac Lab environments into a BatchedRecorder."""
+    obj = env.unwrapped.scene[robot]
+    joint_names = list(obj.joint_names)
+    q_rows = _tolist(obj.data.joint_pos)
+    act_rows = _tolist(actions)
+    rew_rows = _tolist(rewards) if rewards is not None else None
+    done_rows = _tolist(dones) if dones is not None else None
+    trunc_rows = _tolist(truncated) if truncated is not None else None
+
+    if indices is not None:
+        selected = list(indices)
+        q_rows = [q_rows[i] for i in selected]
+        act_rows = [act_rows[i] for i in selected]
+        if rew_rows is not None:
+            rew_rows = [rew_rows[i] for i in selected]
+        if done_rows is not None:
+            done_rows = [done_rows[i] for i in selected]
+        if trunc_rows is not None:
+            trunc_rows = [trunc_rows[i] for i in selected]
+
+    states = [dict(zip(joint_names, row, strict=True)) for row in q_rows]
+    recorder.log(
+        states,
+        act_rows,
+        rewards=rew_rows,
+        dones=done_rows,
+        truncated=trunc_rows,
+    )
+    return recorder
 
 
 def lerobot(path, episode, name, source='Hardware'):

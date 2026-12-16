@@ -1,9 +1,118 @@
 """Framework-independent, fixed-rate episode recorder for PolicyDiff."""
 
 import base64
+from collections.abc import Mapping
 import json
+import operator
 from pathlib import Path
 from .geometry import model_fields
+
+
+def _validate_seed(seed):
+    if isinstance(seed, bool):
+        raise ValueError("Seeds must be integers")
+    try:
+        return operator.index(seed)
+    except TypeError as exc:
+        raise ValueError("Seeds must be integers") from exc
+
+
+def _validate_seeds(seeds):
+    result = [_validate_seed(seed) for seed in seeds]
+    if not result or len(set(result)) != len(result):
+        raise ValueError("Supply at least one unique integer seed")
+    return tuple(result)
+
+
+def _validate_names(names, label):
+    result = list(names)
+    if (
+        not result
+        or len(set(result)) != len(result)
+        or not all(isinstance(name, str) and name for name in result)
+    ):
+        raise ValueError(f"{label} names must be unique non-empty strings")
+    return result
+
+
+def _tolist(values):
+    if hasattr(values, "detach"):
+        values = values.detach()
+    if hasattr(values, "cpu"):
+        values = values.cpu()
+    if hasattr(values, "tolist"):
+        return values.tolist()
+    return values
+
+
+def _flatten(value):
+    if isinstance(value, (list, tuple)):
+        out = []
+        for item in value:
+            out.extend(_flatten(item))
+        return out
+    return [float(value)]
+
+
+def _as_batch(values, num_envs, label):
+    raw = _tolist(values)
+    if isinstance(raw, (str, bytes, dict)):
+        raise ValueError(f"Expected a batch of {num_envs} {label} entries")
+    if not isinstance(raw, (list, tuple)):
+        try:
+            raw = list(raw)
+        except TypeError as exc:
+            raise ValueError(f"Expected a batch of {num_envs} {label} entries") from exc
+    if len(raw) != num_envs:
+        raise ValueError(f"Expected {num_envs} {label} entries, got {len(raw)}")
+    return raw
+
+
+def _as_scalars(values, num_envs, label):
+    rows = _as_batch(values, num_envs, label)
+    out = []
+    for row in rows:
+        item = _tolist(row)
+        if isinstance(item, (list, tuple)):
+            if len(item) != 1:
+                raise ValueError(f"Expected scalar {label} per environment")
+            item = item[0]
+        out.append(float(item))
+    return out
+
+
+def _as_flags(values, num_envs, label):
+    rows = _as_batch(values, num_envs, label)
+    out = []
+    for row in rows:
+        item = _tolist(row)
+        if isinstance(item, (list, tuple)):
+            if len(item) != 1:
+                raise ValueError(f"Expected scalar {label} flag per environment")
+            item = item[0]
+        out.append(bool(item))
+    return out
+
+
+def _batch_dict_rows(mapping, num_envs, label):
+    if not mapping:
+        raise ValueError(f"Include {label} signals")
+    keys = sorted(mapping)
+    columns = {key: _as_batch(mapping[key], num_envs, f"{label}[{key}]") for key in keys}
+    rows = []
+    auto_names = None
+    for index in range(num_envs):
+        flat = []
+        names = []
+        for key in keys:
+            part = _flatten(_tolist(columns[key][index]))
+            flat.extend(part)
+            if auto_names is None:
+                names.extend(f"{key} {i}" for i in range(len(part)))
+        if auto_names is None:
+            auto_names = names
+        rows.append(flat)
+    return rows, auto_names
 
 
 class Run:
@@ -42,6 +151,148 @@ class Run:
         )
 
 
+class BatchedRecorder:
+    """Record a batch of parallel environments into one Run per seed.
+
+    Each environment index freezes upon its first done or truncated step so
+    post-reset frames from vectorized autoreset do not contaminate that run.
+    """
+
+    def __init__(
+        self,
+        name,
+        seeds,
+        source="Simulation",
+        state_names=None,
+        action_names=None,
+    ):
+        self.name = name
+        self.source = source
+        self.seeds = _validate_seeds(seeds)
+        self.num_envs = len(self.seeds)
+        self.state_names = (
+            _validate_names(state_names, "State") if state_names is not None else None
+        )
+        self.action_names = (
+            _validate_names(action_names, "Action") if action_names is not None else None
+        )
+        self.runs = {}
+        self.outcomes = {}
+        for seed in self.seeds:
+            run = Run(name, source)
+            run.outcome = "Recorded"
+            self.runs[seed] = run
+            self.outcomes[seed] = "Recorded"
+        self._frozen = [False] * self.num_envs
+
+    @property
+    def done(self):
+        return tuple(self._frozen)
+
+    @property
+    def all_done(self):
+        return all(self._frozen)
+
+    @property
+    def active(self):
+        return sum(not flag for flag in self._frozen)
+
+    def _format_row(self, row, attr, prefix, auto_names=None):
+        names = getattr(self, attr)
+        raw = _tolist(row)
+        if isinstance(raw, dict):
+            if not raw:
+                raise ValueError(f"Include {prefix.lower()} signals")
+            keys = list(raw)
+            if names is None:
+                setattr(self, attr, _validate_names(keys, prefix))
+            elif keys != names:
+                raise ValueError(f"{prefix} signal names do not match schema")
+            return raw
+        values = _flatten(raw)
+        if not values:
+            raise ValueError(f"Include {prefix.lower()} signals")
+        if names is None:
+            names = auto_names if auto_names is not None else [
+                f"{prefix} {i}" for i in range(len(values))
+            ]
+            setattr(self, attr, _validate_names(names, prefix))
+        elif len(values) != len(names):
+            raise ValueError(
+                f"Expected {len(names)} {prefix.lower()} values, got {len(values)}"
+            )
+        return dict(zip(names, values))
+
+    def log(
+        self,
+        states,
+        actions,
+        rewards=None,
+        dones=None,
+        truncated=None,
+        *,
+        done=None,
+        terminated=None,
+        jpegs=None,
+    ):
+        """Log one batched step across all still-active environments."""
+        masks = [m for m in (dones, done, terminated) if m is not None]
+        if len(masks) > 1:
+            raise ValueError("Pass at most one of dones, done, or terminated")
+        term_mask = masks[0] if masks else None
+
+        state_auto = None
+        if isinstance(states, Mapping):
+            state_rows, state_auto = _batch_dict_rows(states, self.num_envs, "state")
+        else:
+            state_rows = _as_batch(states, self.num_envs, "state")
+
+        action_auto = None
+        if isinstance(actions, Mapping):
+            action_rows, action_auto = _batch_dict_rows(actions, self.num_envs, "action")
+        else:
+            action_rows = _as_batch(actions, self.num_envs, "action")
+
+        reward_rows = (
+            [0.0] * self.num_envs
+            if rewards is None
+            else _as_scalars(rewards, self.num_envs, "reward")
+        )
+        term_rows = (
+            [False] * self.num_envs
+            if term_mask is None
+            else _as_flags(term_mask, self.num_envs, "done")
+        )
+        trunc_rows = (
+            [False] * self.num_envs
+            if truncated is None
+            else _as_flags(truncated, self.num_envs, "truncated")
+        )
+        jpeg_rows = (
+            [None] * self.num_envs
+            if jpegs is None
+            else _as_batch(jpegs, self.num_envs, "jpeg")
+        )
+
+        for index, seed in enumerate(self.seeds):
+            if self._frozen[index]:
+                continue
+            state = self._format_row(state_rows[index], "state_names", "State", state_auto)
+            action = self._format_row(
+                action_rows[index], "action_names", "Action", action_auto
+            )
+            run = self.runs[seed]
+            run.log(state, action, reward_rows[index], jpeg=jpeg_rows[index])
+            if term_rows[index]:
+                self._frozen[index] = True
+                self.outcomes[seed] = "Terminated"
+                run.outcome = "Terminated"
+            elif trunc_rows[index]:
+                self._frozen[index] = True
+                self.outcomes[seed] = "Time limit"
+                run.outcome = "Time limit"
+
+
 def episode(a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorded")):
     """Build one paired episode for save_episodes."""
     if a.schema != b.schema or min(len(a.frames), len(b.frames)) < 2 or dt <= 0:
@@ -56,6 +307,109 @@ def episode(a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorded")
         runs=[a.data(outcomes[0]), b.data(outcomes[1])],
         **model_fields(a, b),
     )
+
+
+def _coerce_runs(runs):
+    if isinstance(runs, BatchedRecorder):
+        return dict(runs.runs)
+    items = runs.items() if isinstance(runs, Mapping) else runs
+    result = {}
+    for entry in items:
+        if isinstance(entry, (str, bytes)):
+            raise ValueError("Expected {seed: Run} mapping or (seed, Run) pairs")
+        try:
+            seed, run = entry
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "Expected {seed: Run} mapping or (seed, Run) pairs"
+            ) from exc
+        seed = _validate_seed(seed)
+        if seed in result:
+            raise ValueError(f"Duplicate seed {seed}")
+        if not isinstance(run, Run):
+            raise ValueError(f"Expected Run for seed {seed}")
+        result[seed] = run
+    if not result:
+        raise ValueError("Supply at least one run on each side")
+    return result
+
+
+def _resolve_outcomes(ordered_seeds, map_a, map_b, outcomes):
+    if outcomes is None:
+        return {
+            seed: (
+                getattr(map_a[seed], "outcome", "Recorded"),
+                getattr(map_b[seed], "outcome", "Recorded"),
+            )
+            for seed in ordered_seeds
+        }
+    if isinstance(outcomes, Mapping):
+        normalized = {_validate_seed(k): v for k, v in outcomes.items()}
+        resolved = {}
+        for seed in ordered_seeds:
+            if seed not in normalized:
+                raise ValueError(f"Missing outcomes for seed {seed}")
+            pair = normalized[seed]
+            if (
+                not isinstance(pair, (tuple, list))
+                or len(pair) != 2
+                or not all(isinstance(item, str) for item in pair)
+            ):
+                raise ValueError(f"Expected (outcome_a, outcome_b) strings for seed {seed}")
+            resolved[seed] = (pair[0], pair[1])
+        return resolved
+    if isinstance(outcomes, (tuple, list)) and len(outcomes) == 2:
+        left, right = outcomes
+        if isinstance(left, Mapping) and isinstance(right, Mapping):
+            left_map = {_validate_seed(k): v for k, v in left.items()}
+            right_map = {_validate_seed(k): v for k, v in right.items()}
+            resolved = {}
+            for seed in ordered_seeds:
+                if seed not in left_map or seed not in right_map:
+                    raise ValueError(f"Missing outcomes for seed {seed}")
+                if not isinstance(left_map[seed], str) or not isinstance(
+                    right_map[seed], str
+                ):
+                    raise ValueError(f"Expected string outcomes for seed {seed}")
+                resolved[seed] = (left_map[seed], right_map[seed])
+            return resolved
+        if isinstance(left, str) and isinstance(right, str):
+            return {seed: (left, right) for seed in ordered_seeds}
+    raise ValueError(
+        "outcomes must be None, (outcome_a, outcome_b), "
+        "({seed: outcome}, {seed: outcome}), or {seed: (outcome_a, outcome_b)}"
+    )
+
+
+def pair_runs(runs_a, runs_b, *, dt, task="Robot", outcomes=None):
+    """Pair two {seed: Run} dicts or (seed, Run) lists in sorted seed order."""
+    map_a = _coerce_runs(runs_a)
+    map_b = _coerce_runs(runs_b)
+    if map_a.keys() != map_b.keys():
+        only_a = sorted(map_a.keys() - map_b.keys())
+        only_b = sorted(map_b.keys() - map_a.keys())
+        raise ValueError(
+            f"Mismatched seeds between runs (only in A: {only_a}, only in B: {only_b})"
+        )
+    ordered_seeds = sorted(map_a)
+    resolved = _resolve_outcomes(ordered_seeds, map_a, map_b, outcomes)
+    episodes = []
+    expected_schema = None
+    for seed in ordered_seeds:
+        ep = episode(
+            map_a[seed],
+            map_b[seed],
+            dt=dt,
+            seed=seed,
+            task=task,
+            outcomes=resolved[seed],
+        )
+        if expected_schema is None:
+            expected_schema = ep["signals"]
+        elif ep["signals"] != expected_schema:
+            raise ValueError(f"Signal schema differs at seed {seed}")
+        episodes.append(ep)
+    return episodes
 
 
 def save(path, a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorded")):
@@ -86,6 +440,58 @@ def record_gym(env, predict, name, seed, steps=1000):
             break
         obs = nxt
     return run
+
+
+def record_vector_gym(
+    env,
+    predict,
+    name,
+    seeds,
+    steps=1000,
+    *,
+    source="Simulation",
+    state_names=None,
+    action_names=None,
+):
+    """Record a Gymnasium VectorEnv, freezing each environment on first completion.
+
+    Runs ``env.reset(seed=list(seeds))`` and calls batched ``predict(obs)`` on
+    each step. Works with Gymnasium 1.x autoreset modes by ignoring post-reset
+    frames once an environment index reports terminated or truncated. Returns
+    ``{seed: Run}`` where each Run carries its ``outcome`` attribute
+    (``"Terminated"``, ``"Time limit"``, or ``"Recorded"``).
+    """
+    validated_seeds = _validate_seeds(seeds)
+    num_envs = getattr(env, "num_envs", None)
+    if num_envs is not None and len(validated_seeds) != int(num_envs):
+        raise ValueError(
+            f"Expected {int(num_envs)} seeds for vector env, got {len(validated_seeds)}"
+        )
+    if steps < 0:
+        raise ValueError("steps must be non-negative")
+
+    obs, _ = env.reset(seed=list(validated_seeds))
+    resolved_state_names = state_names
+    if resolved_state_names is None and not isinstance(obs, Mapping):
+        rows = _as_batch(obs, len(validated_seeds), "observation")
+        first = _flatten(_tolist(rows[0]))
+        resolved_state_names = [f"Observation {i}" for i in range(len(first))]
+
+    recorder = BatchedRecorder(
+        name,
+        validated_seeds,
+        source=source,
+        state_names=resolved_state_names,
+        action_names=action_names,
+    )
+    for _ in range(steps):
+        if recorder.all_done:
+            break
+        actions = predict(obs)
+        nxt, rewards, terminated, truncated, _ = env.step(actions)
+        recorder.log(obs, actions, rewards, terminated=terminated, truncated=truncated)
+        obs = nxt
+    return recorder.runs
 
 
 def save_run(path, run, *, dt, seed=0, task="Robot", outcome="Recorded"):
