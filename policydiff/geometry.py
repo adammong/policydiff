@@ -1,30 +1,10 @@
 """Offline model export. Mesh vertices stay in MuJoCo's compiled local frame."""
 
-from pathlib import Path
-import xml.etree.ElementTree as ET
 
+def _load(path, packages=None, xacro_args=None):
+    from .description import load_model
 
-def _load(path):
-    import mujoco as mj
-
-    path = Path(path).resolve()
-    if path.suffix.lower() != ".urdf":
-        return mj.MjModel.from_xml_path(str(path))
-    # The URDF importer otherwise drops visual geometry and fuses fixed links.
-    robot = ET.parse(path).getroot()
-    options = robot.find("mujoco")
-    if options is None:
-        options = ET.SubElement(robot, "mujoco")
-    compiler = options.find("compiler")
-    if compiler is None:
-        compiler = ET.SubElement(options, "compiler")
-    compiler.attrib.update(
-        discardvisual="false",
-        fusestatic="false",
-        strippath="false",
-        meshdir=str(path.parent / compiler.get("meshdir", ".")),
-    )
-    return mj.MjModel.from_xml_string(ET.tostring(robot, encoding="unicode"))
+    return load_model(path, packages=packages, xacro_args=xacro_args)
 
 
 def _mesh(model, mesh):
@@ -42,17 +22,31 @@ def _mesh(model, mesh):
 
 
 def attach_model(
-    run, model_path, qpos, *, groups=None, attribution=None, action_unit=None
+    run,
+    model_path,
+    qpos,
+    *,
+    groups=None,
+    attribution=None,
+    action_unit=None,
+    packages=None,
+    xacro_args=None,
 ):
     """Attach geometry and FK for one recording. Supply one full qpos per sample.
 
-    Pass a compiled MjModel or a local MJCF/URDF file. By default, prefer
-    visual-only geoms per body. An explicit group list overrides this filter.
+    Pass a compiled MjModel or a local MJCF, URDF or xacro file. ``packages``
+    maps ROS package names to directories for package:// mesh URIs and
+    ``xacro_args`` sets xacro arguments. By default, prefer visual-only geoms
+    per body. An explicit group list overrides this filter.
     """
     import mujoco as mj
     import numpy as np
 
-    m = model_path if isinstance(model_path, mj.MjModel) else _load(model_path)
+    m = (
+        model_path
+        if isinstance(model_path, mj.MjModel)
+        else _load(model_path, packages, xacro_args)
+    )
     rows = np.asarray(qpos, dtype=float)
     if rows.shape != (len(run.frames), m.nq) or not np.isfinite(rows).all():
         raise ValueError(
@@ -103,14 +97,15 @@ def attach_model(
         raise ValueError("No supported body geometry found")
     joints = []
     for j in range(m.njnt):
-        kind = m.jnt_type[j]
-        if kind not in (mj.mjtJoint.mjJNT_HINGE, mj.mjtJoint.mjJNT_SLIDE):
+        # Compare ints: newer MuJoCo enums do not match NumPy integers in tuples.
+        kind = int(m.jnt_type[j])
+        if kind not in (int(mj.mjtJoint.mjJNT_HINGE), int(mj.mjtJoint.mjJNT_SLIDE)):
             continue
         joints.append(
             dict(
                 name=m.joint(j).name or f"Joint {j}",
                 body=int(m.jnt_bodyid[j]),
-                unit="rad" if kind == mj.mjtJoint.mjJNT_HINGE else "m",
+                unit="rad" if kind == int(mj.mjtJoint.mjJNT_HINGE) else "m",
                 column=int(m.jnt_qposadr[j]),
             )
         )
@@ -150,14 +145,16 @@ def model_fields(*runs):
     return {"model": model} if model else {}
 
 
-def bind_recordings(episodes, path, *, action_unit=None):
+def bind_recordings(episodes, path, *, action_unit=None, packages=None, xacro_args=None):
     """Bind generic trace columns by name for models with scalar joints only."""
     import mujoco as mj
     from types import SimpleNamespace
 
-    model = _load(path)
+    model = (
+        path if isinstance(path, mj.MjModel) else _load(path, packages, xacro_args)
+    )
     if not model.njnt or any(
-        k not in (mj.mjtJoint.mjJNT_HINGE, mj.mjtJoint.mjJNT_SLIDE)
+        int(k) not in (int(mj.mjtJoint.mjJNT_HINGE), int(mj.mjtJoint.mjJNT_SLIDE))
         for k in model.jnt_type
     ):
         raise ValueError("Use attach_model with full qpos for free or ball joints")

@@ -42,12 +42,13 @@ class Run:
         )
 
 
-def save(path, a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorded")):
+def episode(a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorded")):
+    """Build one paired episode for save_episodes."""
     if a.schema != b.schema or min(len(a.frames), len(b.frames)) < 2 or dt <= 0:
         raise ValueError(
             "Supply at least two samples per run with matching schemas and a positive dt"
         )
-    episode = dict(
+    return dict(
         task=task,
         signals=a.schema,
         seed=seed,
@@ -55,7 +56,18 @@ def save(path, a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorde
         runs=[a.data(outcomes[0]), b.data(outcomes[1])],
         **model_fields(a, b),
     )
-    Path(path).write_text(json.dumps([episode], allow_nan=False))
+
+
+def save(path, a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorded")):
+    save_episodes(path, [episode(a, b, dt=dt, seed=seed, task=task, outcomes=outcomes)])
+
+
+def save_episodes(path, episodes):
+    """Write several paired episodes, for example one per seed, to one file."""
+    keys = [(e["task"], e["seed"]) for e in episodes]
+    if not episodes or len(set(keys)) != len(keys):
+        raise ValueError("Supply at least one episode and unique task and seed pairs")
+    Path(path).write_text(json.dumps(list(episodes), allow_nan=False))
 
 
 def record_gym(env, predict, name, seed, steps=1000):

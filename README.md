@@ -60,7 +60,24 @@ attach_model(b, "robot.xml", qpos_b)
 save("pair.json", a, b, dt=0.02, task="Reach")
 ```
 
-The exporter accepts local MuJoCo-compatible URDF, MJCF or a compiled MjModel. Resolve mesh references locally first. It embeds triangle geometry, primitive shapes, colors and body transforms. Visual-only geometry is preferred per body. Pass `groups=[2]` for models that use group 2 for visuals. Free and ball joints animate but have no scalar heat strip. World scenery, textures, deformable objects and physics simulation in the browser are outside this viewer. Exports include robot geometry, so check permissions before sharing.
+The exporter accepts local URDF, xacro, MJCF or a compiled MjModel. It embeds triangle geometry, primitive shapes, colors and body transforms. Visual-only geometry is preferred per body. Pass `groups=[2]` for models that use group 2 for visuals. Free and ball joints animate but have no scalar heat strip. World scenery, textures, deformable objects and physics simulation in the browser are outside this viewer. Exports include robot geometry, so check permissions before sharing.
+
+#### ROS descriptions: xacro, package:// and Collada meshes
+
+Install `python -m pip install '.[sim,urdf]'` to load robot descriptions straight from a ROS package, without a ROS install.
+
+```bash
+policydiff serve pair.json --model ur_description/urdf/ur.urdf.xacro \
+    --xacro-arg ur_type:=ur5e --xacro-arg name:=ur
+policydiff serve pair.json --model robot.urdf --package my_robot=~/ws/src/my_robot
+```
+
+- **xacro**. Files ending in `.xacro` are expanded first. Pass arguments with repeated `--xacro-arg name:=value`, or `xacro_args={"ur_type": "ur5e"}` in Python. `$(find pkg)` uses the same package lookup as mesh URIs.
+- **Mesh URIs**. `package://pkg/...` resolves from `--package pkg=DIR` (`packages={"pkg": DIR}` in Python), then a `package.xml` named `pkg` in a folder above the description or next to one of those folders, then `ROS_PACKAGE_PATH`, then `AMENT_PREFIX_PATH/share/pkg`. `file://` URIs and absolute paths load as given. Remote URLs are rejected.
+- **Collada and other formats**. MuJoCo reads STL, OBJ and MSH directly. Other meshes, including `.dae`, are converted to OBJ with trimesh while loading. Collada files are scaled by their `<unit meter>` and rotated from their `<up_axis>` (Y up by default) to Z up, matching RViz. A Collada visual with several materials becomes one part per color, so a UR arm keeps its blue caps. An explicit URDF `<material>` wins over embedded colors when the mesh has a single color. Textures are not carried over.
+- **Inertia**. Only kinematics are used. Links without `<inertial>` get a tiny placeholder mass so visual-only descriptions compile. Set `boundmass` or `boundinertia` in a `<mujoco><compiler>` block to override.
+
+Use `policydiff.load_model(path, packages=..., xacro_args=...)` to get the MjModel once and pass it to `attach_model` for every run.
 
 ## Compare policies
 
@@ -96,7 +113,7 @@ Supply one paired recording or two single-run recordings. To save one side, call
 
 Directory discovery looks at the top level for one recording (trace.json, episodes.json or results.json), one configuration (config, params or args with JSON or YAML extension) and one checkpoint. Specify a section or explicit files to resolve ambiguity. Config paths use JSON Pointer syntax. Lists are compared as whole values. Reports may include private settings, so review them before sharing.
 
-Weight comparisons support NumPy NPZ, Safetensors, PyTorch tensor dictionaries (.pt or .pth), SB3 ZIP archives containing policy.pth, and ONNX models. Only compare trusted files. PyTorch uses weights_only mode. L2 distance, baseline-relative distance and cosine similarity apply to identically named and shaped tensors. A zero denominator gives null. Matching names alone cannot establish shared training lineage.
+Weight comparisons support NumPy NPZ, Safetensors, PyTorch tensor dictionaries (.pt or .pth), SB3 ZIP archives containing policy.pth, ONNX models, Flax msgpack files and Orbax checkpoint folders (see JAX checkpoints below). Only compare trusted files. PyTorch uses weights_only mode. L2 distance, baseline-relative distance and cosine similarity apply to identically named and shaped tensors. A zero denominator gives null. Matching names alone cannot establish shared training lineage.
 
 Doctor validates trace structure and finite values, checks supplied top-level control_hz, action_dim, observation_dim, joint_names and units where available, and scans checkpoint tensors. The URDF check assumes one command per movable non-mimic joint in document order. Omit this check for custom mappings. A pass covers the supplied metadata only. It cannot establish hardware readiness or infer preprocessing from weights.
 
@@ -112,6 +129,20 @@ policydiff doctor policy_dir --deployment deployment.json
 Two ONNX models get an **Interface** section in addition to weights. It compares input and output tensor names, dtypes and shapes by position, opset versions, the producer, and every metadata property. Metadata values that hold JSON are compared key by key, so a changed `contract/rate_hz` shows up on its own line. Use `--interface` to skip tensor statistics. Weights cover graph initializers and Constant node values, which include gains baked into wrapper policies. Scalars and empty tensors are kept when numeric. Doctor lists the model's inputs and outputs and reports when `observation_dim` or `action_dim` disagrees with the last axis of a single input or output. The graph is parsed and never executed.
 
 Matching shapes do not guarantee matching meaning. Two policies with the same 61-wide input can still read a slot differently, which only shows up if the exporter wrote that into metadata.
+
+### JAX checkpoints
+
+```bash
+python -m pip install '.[jax]'
+policydiff diff params_a.msgpack params_b.msgpack
+policydiff diff run_a/checkpoints/000000500000 run_b/checkpoints/000000500000
+```
+
+- **Flax msgpack** files from `flax.serialization.to_bytes` are decoded without Flax or JAX. Chunked large arrays and bfloat16 tensors are supported. bfloat16 values compare as float32.
+- **Orbax** checkpoint folders are restored on the CPU as NumPy arrays. Pass one step folder, or a run folder that holds exactly one step.
+- **Brax and MuJoCo Playground** checkpoints store (normalizer, policy, value) parameters. When the folder has `ppo_network_config.json` (or the SAC and BC equivalents), tensors are named `normalizer/...`, `policy/params/hidden_0/kernel` and so on, and the network config is diffed as the configuration. Otherwise tuple positions are numbered.
+- Tensor names join PyTree keys with `/`. Python scalars such as step counters are skipped.
+- **Pickles are refused**. Brax `save_params` and many training scripts write raw pickles, which can run code when loaded. Files ending in `.pkl` or `.pickle`, and extensionless files that start with a pickle header, fail with a message. Re-save them as msgpack or Orbax first.
 
 ### Behavioral tests
 
@@ -182,14 +213,49 @@ policydiff serve skeleton.json
 ```
 
 - **MuJoCo**. Drag either 3D view in the skeleton example to orbit both. `policydiff.adapters.skeleton(run, model_path, qpos)` takes MJCF or MuJoCo-compatible URDF and one full qpos vector per frame in the compiled model order. It draws body origins and parent links, centered on the first body. Fixed links may be fused by MuJoCo. This view omits meshes. The original Hopper overlay and same-input mode use the specialized demo format.
+- **MuJoCo Playground and MJX**. See [MuJoCo Playground and MJX](#mujoco-playground-and-mjx) below.
 - **Gymnasium and Stable-Baselines3**. Install `python -m pip install '.[sb3]'`. Use `from policydiff.adapters import sb3` then `a = sb3('baseline.zip', 'ppo', env, 'Baseline', seed=42)`. Repeat for B and call save with the environment control interval. Only load trusted checkpoints. Supports PPO, SAC and TD3 for flat Box observations and actions with deterministic predictions. Supply the same preprocessing and wrappers used during training. For other actors use `policydiff.record_gym(env, predict, name, seed)`.
 - **LeRobot and ROS 2**. Install `python -m pip install '.[logs]'`. Use `from policydiff.adapters import lerobot, ros2_mcap`. Call `a, dt = lerobot('part.parquet', 0, 'A')` on a single shard with timestamp, episode_index, observation.state and action columns. Or call `a, dt = ros2_mcap('a.mcap', 'A')` for CDR JointState data on /joint_states with position and effort arrays. Effort is a measured signal displayed in Actions, not a command. Neither adapter decodes videos. Use two matching runs and verify intervals and time origins before saving. Irregular logs need external resampling.
 - **Isaac Lab**. Call `policydiff.adapters.isaac_sample(run, env, actions, index=0)` before stepping a batched scene with a robot articulation. This hook expects joint_names and joint_pos. It has not been verified on an Isaac installation.
 - **Sim-to-real**. Use `policydiff.adapters.tracking(a, b, 'Joint 1 (rad)', dt, max_shift=20)` on aligned runs to estimate B's lag in seconds and compare raw and shifted RMSE. This searches whole-sample shifts on a fixed interior window. Periodic signals can have ambiguous matches. The estimate alone does not identify the cause of a delay.
 
+## MuJoCo Playground and MJX
+
+Compare two Brax checkpoints in any [MuJoCo Playground](https://github.com/google-deepmind/mujoco_playground) environment. Playground needs MuJoCo 3.6 or later, so install it in a separate environment from the `sim` extra, which pins MuJoCo 3.3.7 for the bundled Hopper demo.
+
+```bash
+python -m pip install '.[playground,jax]'
+policydiff playground Go1JoystickFlatTerrain \
+    walk_v1/checkpoints/000100000000 walk_v2/checkpoints/000100000000 pair.json \
+    --seeds 0 1 2 --steps 500
+policydiff serve pair.json
+policydiff diff walk_v1/checkpoints/000100000000 walk_v2/checkpoints/000100000000
+```
+
+- **Pairing**. Each seed gives both policies the same reset key, so they start from the same initial state and draw the same policy noise. Rollouts for all seeds run in one batch with `jax.vmap` and `jax.lax.scan`, then split into one episode per seed.
+- **Signals**. State columns are the qpos entries, named after their joints. Hinge and slide joints use the exact joint name, so the 3D joint heatmap and click-to-inspect work. Free joints add `name x (m)`, `y`, `z` and a quaternion `qw..qz`, and ball joints add the quaternion. Actions are named `<actuator> action` and hold the raw policy output, which Playground envs usually scale before applying. `--observations` also records the observation vector (each key of a dict observation, sorted).
+- **Episodes** end after the first step that reports `done`, marked *Terminated*, or after `--steps` (default: the env's `episode_length`), marked *Time limit*. The save interval is `env.dt`.
+- **3D**. The env's `mj_model` geometry is attached, including meshes. Use `--no-model` to skip it, for example when the scene has geometry the viewer does not draw.
+- **Checkpoints** are step folders written by Brax training, with Orbax parameters and `ppo_network_config.json` (`--algo sac` for SAC). They load through Brax's own `load_policy`, with a workaround for Brax 0.14 failing on its default null kernel initializers. Only load checkpoints you trust.
+
+In Python, any `policy(obs, key)` that returns an action, or an (action, extras) tuple, works:
+
+```python
+from mujoco_playground import registry
+from policydiff.mjx import compare_playground, load_brax_policy, playground
+
+env = registry.load("CartpoleSwingup")
+a = load_brax_policy("run_a/checkpoints/000005000000")
+b = lambda obs, key: jax.numpy.zeros(env.action_size)
+compare_playground(env, a, b, "pair.json", seeds=[0, 1], names=("PPO", "Zero"))
+runs = playground(env, a, "PPO", seeds=range(8))   # one Run per seed
+```
+
+MJX must be the same release as MuJoCo, so with the `sim` extra install `'.[sim,mjx]' mujoco-mjx==3.3.7`. For a plain MJX model without Playground, `policydiff.mjx.mjx_rollout(mj_model, policy, name, seeds, steps=..., substeps=...)` calls `policy(mjx_data, key)` for the control vector, starts from keyframe 0 (or qpos0), records reward as zero and uses `mj_model.opt.timestep * substeps` as the interval. `compare_playground` accepts any object with `reset(key)`, `step(state, action)`, `mj_model` and `dt`, and a state with `data`, `obs`, `reward` and `done`.
+
 ## Development
 
-Run `python -m unittest test_recorder test_features test_diff test_geometry`. Optional integration tests skip when dependencies are absent. Run `python test_report_browser.py` for report navigation. Run `python test_browser.py` and `python test_mesh_browser.py` with Playwright and Chromium installed while serving the default demo on port 8765. Build a wheel with `python -m pip wheel . --no-deps -w dist`.
+Run `python -m unittest test_recorder test_features test_diff test_geometry test_vla test_description test_jax test_mjx`. Optional integration tests skip when dependencies are absent. Run `python test_report_browser.py` for report navigation. Run `python test_browser.py` and `python test_mesh_browser.py` with Playwright and Chromium installed while serving the default demo on port 8765. Build a wheel with `python -m pip wheel . --no-deps -w dist`.
 
 The bundled data was generated with Gymnasium 1.2.2, NumPy 2.5.5 and MuJoCo 3.3.7. The evaluate command downloads the two public archives in SOURCES.md unless sac.zip and td3.zip exist locally. It verifies their hashes and reads specific raw actor tensors into NumPy. Each actor uses two ReLU layers and a tanh output. SAC uses the deterministic mean. No pickle is executed by this command.
 
