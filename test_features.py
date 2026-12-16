@@ -17,6 +17,7 @@ import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from policydiff.adapters import (
@@ -33,9 +34,18 @@ from policydiff.adapters import (
     load_mapping,
     register_adapter,
     ros2_mcap,
+    ros2_mcap_topics,
     sb3,
     skeleton,
     tracking,
+)
+from policydiff.ros_topics import (
+    TopicSpec,
+    extract_message,
+    merge_topic_streams,
+    normalize_msg_type,
+    parse_field_spec,
+    parse_mapping,
 )
 from policydiff.artifacts import DEMO, validate
 from unittest import mock
@@ -1241,3 +1251,659 @@ class Ros2McapAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(mapped.frames[2][2], 2.2)
         self.assertAlmostEqual(mapped.frames[2][3], -1.0)
         self.assertAlmostEqual(mapped.frames[2][4], 10.0)
+
+
+def _ns_odom(px=1.0, py=2.0, pz=3.0, qx=0.0, qy=0.0, qz=0.0, qw=1.0,
+             lx=0.5, ly=0.0, lz=0.0, ax=0.0, ay=0.0, az=0.1):
+    return SimpleNamespace(
+        pose=SimpleNamespace(
+            pose=SimpleNamespace(
+                position=SimpleNamespace(x=px, y=py, z=pz),
+                orientation=SimpleNamespace(x=qx, y=qy, z=qz, w=qw),
+            )
+        ),
+        twist=SimpleNamespace(
+            twist=SimpleNamespace(
+                linear=SimpleNamespace(x=lx, y=ly, z=lz),
+                angular=SimpleNamespace(x=ax, y=ay, z=az),
+            )
+        ),
+    )
+
+
+def _ns_tf(*entries):
+    return SimpleNamespace(
+        transforms=[
+            SimpleNamespace(
+                child_frame_id=cid,
+                transform=SimpleNamespace(
+                    translation=SimpleNamespace(x=tx, y=ty, z=tz),
+                    rotation=SimpleNamespace(x=rx, y=ry, z=rz, w=rw),
+                ),
+            )
+            for cid, (tx, ty, tz), (rx, ry, rz, rw) in entries
+        ]
+    )
+
+
+def _ns_wrench(fx=1.0, fy=2.0, fz=9.8, tx=0.1, ty=0.2, tz=0.3, stamped=True):
+    w = SimpleNamespace(
+        force=SimpleNamespace(x=fx, y=fy, z=fz),
+        torque=SimpleNamespace(x=tx, y=ty, z=tz),
+    )
+    return SimpleNamespace(wrench=w) if stamped else w
+
+
+class RosTopicsUnitTests(unittest.TestCase):
+    """Dependency-free tests for ROS message extractors, specs and stream merging."""
+
+    def test_normalize_msg_type(self):
+        self.assertEqual(
+            normalize_msg_type('sensor_msgs/JointState'),
+            'sensor_msgs/msg/JointState',
+        )
+        self.assertEqual(
+            normalize_msg_type('JointTrajectory'),
+            'trajectory_msgs/msg/JointTrajectory',
+        )
+        self.assertEqual(
+            normalize_msg_type('geometry_msgs/msg/WrenchStamped'),
+            'geometry_msgs/msg/WrenchStamped',
+        )
+        with self.assertRaises(ValueError):
+            normalize_msg_type('   ')
+
+    def test_parse_field_spec_and_mappings(self):
+        self.assertEqual(
+            parse_field_spec('/joint_states:position'),
+            TopicSpec(topic='/joint_states', field='position'),
+        )
+        self.assertEqual(
+            parse_field_spec(' /odom '),
+            TopicSpec(topic='/odom', field=None),
+        )
+        for bad in ('', '  ', ':position', '/joint_states:'):
+            with self.assertRaises(ValueError):
+                parse_field_spec(bad)
+
+        # List of mixed strings and structured dicts
+        specs = parse_mapping([
+            '/joint_states:position',
+            {'topic': '/cmd', 'field': 'data', 'names': ['hip', 'knee']},
+        ])
+        self.assertEqual(len(specs), 2)
+        self.assertEqual(specs[1].names, ('hip', 'knee'))
+
+        # Topic-keyed mapping dict
+        by_topic = parse_mapping({
+            '/joint_states': ['position', 'velocity'],
+            '/odom': 'pose.position',
+            '/wrench': {'field': 'force', 'prefix': 'ft'},
+        })
+        self.assertEqual(
+            [(s.topic, s.field, s.prefix) for s in by_topic],
+            [
+                ('/joint_states', 'position', None),
+                ('/joint_states', 'velocity', None),
+                ('/odom', 'pose.position', None),
+                ('/wrench', 'force', 'ft'),
+            ],
+        )
+
+        # Prefix-keyed mapping dict
+        by_prefix = parse_mapping({
+            'base': '/odom:pose.position',
+            'ft': {'topic': '/wrench', 'field': 'force'},
+        })
+        self.assertEqual(
+            [(s.topic, s.field, s.prefix) for s in by_prefix],
+            [
+                ('/odom', 'pose.position', 'base'),
+                ('/wrench', 'force', 'ft'),
+            ],
+        )
+
+        for bad_mapping in ([], {}, {'topic': '/cmd', 'unknown': 1}, {'topic': '/cmd', 'point_index': -1}):
+            with self.assertRaises(ValueError):
+                parse_mapping(bad_mapping)
+
+    def test_extract_joint_state(self):
+        msg = SimpleNamespace(
+            name=['elbow', 'arm'],
+            position=[1.5, 0.5],
+            velocity=[0.2, -0.1],
+            effort=[3.0, 2.0],
+        )
+        self.assertEqual(
+            extract_message(msg, 'sensor_msgs/msg/JointState', field='position'),
+            {'arm': 0.5, 'elbow': 1.5},
+        )
+        self.assertEqual(
+            extract_message(msg, 'sensor_msgs/JointState', field='velocity'),
+            {'arm velocity': -0.1, 'elbow velocity': 0.2},
+        )
+        self.assertEqual(
+            extract_message(msg, 'JointState', field='effort', prefix='left'),
+            {'left.arm effort': 2.0, 'left.elbow effort': 3.0},
+        )
+        # Default extracts all populated fields in deterministic sorted joint order
+        all_vals = extract_message(msg, 'sensor_msgs/msg/JointState')
+        self.assertEqual(
+            list(all_vals),
+            ['arm', 'elbow', 'arm velocity', 'elbow velocity', 'arm effort', 'elbow effort'],
+        )
+        # Joint filter preserves requested order
+        self.assertEqual(
+            list(extract_message(msg, 'JointState', field='position', joints=('elbow',))),
+            ['elbow'],
+        )
+        # Partial schema without velocity works
+        partial = SimpleNamespace(name=['arm'], position=[1.0], effort=[0.5])
+        self.assertEqual(
+            extract_message(partial, 'JointState'),
+            {'arm': 1.0, 'arm effort': 0.5},
+        )
+        with self.assertRaises(ValueError):
+            extract_message(partial, 'JointState', field='velocity')
+        with self.assertRaises(ValueError):
+            extract_message(SimpleNamespace(name=['a', 'a'], position=[1, 2]), 'JointState', field='position')
+
+    def test_extract_joint_trajectory(self):
+        pt0 = SimpleNamespace(
+            positions=[0.4, 0.8],
+            velocities=[0.1, 0.2],
+            effort=[1.0, 2.0],
+            accelerations=[0.01, 0.02],
+        )
+        pt1 = SimpleNamespace(
+            positions=[0.9, 1.2],
+            velocities=[],
+            efforts=[1.5, 2.5],
+        )
+        msg = SimpleNamespace(joint_names=['b', 'a'], points=[pt0, pt1])
+        self.assertEqual(
+            extract_message(msg, 'trajectory_msgs/msg/JointTrajectory', field='positions'),
+            {'a': 0.8, 'b': 0.4},
+        )
+        self.assertEqual(
+            extract_message(msg, 'JointTrajectory', field='points[0].velocities'),
+            {'a velocity': 0.2, 'b velocity': 0.1},
+        )
+        self.assertEqual(
+            extract_message(msg, 'JointTrajectory', field='efforts'),
+            {'a effort': 2.0, 'b effort': 1.0},
+        )
+        self.assertEqual(
+            extract_message(msg, 'JointTrajectory', field='points[1].positions'),
+            {'a': 1.2, 'b': 0.9},
+        )
+        # Supports plural 'efforts' attribute on point as well as standard 'effort'
+        self.assertEqual(
+            extract_message(msg, 'JointTrajectory', field='points[1].efforts'),
+            {'a effort': 2.5, 'b effort': 1.5},
+        )
+        self.assertEqual(
+            extract_message(msg, 'JointTrajectory', field='accelerations'),
+            {'a acceleration': 0.02, 'b acceleration': 0.01},
+        )
+        with self.assertRaises(ValueError):
+            extract_message(SimpleNamespace(joint_names=['a'], points=[]), 'JointTrajectory')
+        with self.assertRaises(ValueError):
+            extract_message(msg, 'JointTrajectory', field='points[5].positions')
+
+    def test_extract_multi_array(self):
+        msg64 = SimpleNamespace(data=[1.0, 2.5, -3.0])
+        msg32 = SimpleNamespace(data=[0.25, 0.5])
+        self.assertEqual(
+            extract_message(msg64, 'std_msgs/msg/Float64MultiArray', topic='/cmd', field='data'),
+            {'cmd[0]': 1.0, 'cmd[1]': 2.5, 'cmd[2]': -3.0},
+        )
+        self.assertEqual(
+            extract_message(msg32, 'std_msgs/msg/Float32MultiArray', prefix='torque'),
+            {'torque[0]': 0.25, 'torque[1]': 0.5},
+        )
+        self.assertEqual(
+            extract_message(msg64, 'Float64MultiArray', field='data[1:3]', topic='/cmd'),
+            {'cmd[1]': 2.5, 'cmd[2]': -3.0},
+        )
+        self.assertEqual(
+            extract_message(msg64, 'Float64MultiArray', field='data[2]', prefix='act'),
+            {'act[2]': -3.0},
+        )
+        self.assertEqual(
+            extract_message(msg32, 'Float32MultiArray', names=('hip', 'knee')),
+            {'hip': 0.25, 'knee': 0.5},
+        )
+        with self.assertRaises(ValueError):
+            extract_message(SimpleNamespace(data=[]), 'Float64MultiArray')
+        with self.assertRaises(ValueError):
+            extract_message(msg32, 'Float32MultiArray', names=('only_one',))
+
+    def test_extract_odometry(self):
+        msg = _ns_odom(px=1, py=2, pz=3, qx=0.1, qy=0.2, qz=0.3, qw=0.9,
+                       lx=0.4, ly=0.5, lz=0.6, ax=0.7, ay=0.8, az=0.9)
+        full = extract_message(msg, 'nav_msgs/msg/Odometry', topic='/odom')
+        self.assertEqual(len(full), 13)
+        self.assertEqual(full['odom.pose.position.x'], 1.0)
+        self.assertEqual(full['odom.pose.orientation.w'], 0.9)
+        self.assertEqual(full['odom.twist.angular.z'], 0.9)
+
+        self.assertEqual(
+            extract_message(msg, 'nav_msgs/Odometry', field='pose.position', topic='/odom'),
+            {'odom.pose.position.x': 1.0, 'odom.pose.position.y': 2.0, 'odom.pose.position.z': 3.0},
+        )
+        self.assertEqual(
+            extract_message(msg, 'Odometry', field='pose.pose.position.z', prefix=''),
+            {'pose.position.z': 3.0},
+        )
+        self.assertEqual(
+            extract_message(msg, 'Odometry', field='twist.twist.linear', prefix='base'),
+            {'base.twist.linear.x': 0.4, 'base.twist.linear.y': 0.5, 'base.twist.linear.z': 0.6},
+        )
+        with self.assertRaises(ValueError):
+            extract_message(msg, 'Odometry', field='pose.invalid')
+
+    def test_extract_tf_message(self):
+        msg = _ns_tf(
+            ('ee_link', (0.1, 0.2, 0.3), (0.0, 0.0, 0.0, 1.0)),
+            ('/base_link', (1.0, 2.0, 3.0), (0.0, 0.0, 0.707, 0.707)),
+        )
+        all_tf = extract_message(msg, 'tf2_msgs/msg/TFMessage')
+        self.assertEqual(len(all_tf), 14)
+        self.assertEqual(list(all_tf)[:3], [
+            'base_link.translation.x',
+            'base_link.translation.y',
+            'base_link.translation.z',
+        ])
+        self.assertEqual(
+            extract_message(msg, 'TFMessage', field='ee_link.translation'),
+            {'ee_link.translation.x': 0.1, 'ee_link.translation.y': 0.2, 'ee_link.translation.z': 0.3},
+        )
+        self.assertEqual(
+            extract_message(msg, 'TFMessage', field='ee_link.rotation.w', prefix='tf'),
+            {'tf.ee_link.rotation.w': 1.0},
+        )
+        self.assertEqual(
+            extract_message(msg, 'TFMessage', field='translation', frames=('ee_link',)),
+            {'ee_link.translation.x': 0.1, 'ee_link.translation.y': 0.2, 'ee_link.translation.z': 0.3},
+        )
+        with self.assertRaises(ValueError):
+            extract_message(msg, 'TFMessage', field='ee_link.bogus')
+        dup = _ns_tf(
+            ('ee_link', (0, 0, 0), (0, 0, 0, 1)),
+            ('ee_link', (1, 0, 0), (0, 0, 0, 1)),
+        )
+        with self.assertRaises(ValueError):
+            extract_message(dup, 'TFMessage')
+
+    def test_extract_wrench(self):
+        stamped = _ns_wrench(fx=1, fy=2, fz=9.8, tx=0.1, ty=0.2, tz=0.3, stamped=True)
+        raw = _ns_wrench(fx=4, fy=5, fz=6, tx=0.4, ty=0.5, tz=0.6, stamped=False)
+        self.assertEqual(
+            extract_message(stamped, 'geometry_msgs/msg/WrenchStamped', field='force', topic='/wrench'),
+            {'wrench.force.x': 1.0, 'wrench.force.y': 2.0, 'wrench.force.z': 9.8},
+        )
+        self.assertEqual(
+            extract_message(stamped, 'WrenchStamped', field='wrench.torque.z', prefix='ft'),
+            {'ft.torque.z': 0.3},
+        )
+        self.assertEqual(
+            extract_message(raw, 'geometry_msgs/msg/Wrench', prefix=''),
+            {
+                'force.x': 4.0, 'force.y': 5.0, 'force.z': 6.0,
+                'torque.x': 0.4, 'torque.y': 0.5, 'torque.z': 0.6,
+            },
+        )
+        with self.assertRaises(ValueError):
+            extract_message(raw, 'Wrench', field='pressure')
+        with self.assertRaises(ValueError):
+            extract_message(raw, 'std_msgs/msg/String')
+
+    def test_merge_streams_reference_clock_and_rate_hz(self):
+        ms = 10**6
+        events = [
+            # /joint_states at 10 Hz (0, 100, 200, 300, 400 ms)
+            (0 * ms, '/joint_states', 'JointState', SimpleNamespace(name=['j1'], position=[0.0], velocity=[], effort=[])),
+            # /cmd arrives late at 50 ms, then 250 ms (held across ticks)
+            (50 * ms, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[1.0])),
+            # Split /tf frames arriving separately
+            (50 * ms, '/tf', 'TFMessage', _ns_tf(('base', (0.0, 0.0, 0.0), (0, 0, 0, 1)))),
+            (100 * ms, '/joint_states', 'JointState', SimpleNamespace(name=['j1'], position=[1.0], velocity=[], effort=[])),
+            (100 * ms, '/tf', 'TFMessage', _ns_tf(('ee', (0.1, 0.0, 0.0), (0, 0, 0, 1)))),
+            (200 * ms, '/joint_states', 'JointState', SimpleNamespace(name=['j1'], position=[2.0], velocity=[], effort=[])),
+            (250 * ms, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[2.0])),
+            (300 * ms, '/joint_states', 'JointState', SimpleNamespace(name=['j1'], position=[3.0], velocity=[], effort=[])),
+            (300 * ms, '/tf', 'TFMessage', _ns_tf(('ee', (0.3, 0.0, 0.0), (0, 0, 0, 1)))),
+            (400 * ms, '/joint_states', 'JointState', SimpleNamespace(name=['j1'], position=[4.0], velocity=[], effort=[])),
+        ]
+        # Reference clock mode: warms up until t=100ms when all specs (including both TF frames) exist
+        run, dt = merge_topic_streams(
+            events,
+            state=['/joint_states:position', '/tf:translation'],
+            action='/cmd:data',
+            name='Sync',
+        )
+        self.assertAlmostEqual(dt, 0.1)
+        self.assertEqual(len(run.frames), 4)
+        self.assertEqual(
+            run.schema,
+            [
+                [
+                    'j1',
+                    'base.translation.x', 'base.translation.y', 'base.translation.z',
+                    'ee.translation.x', 'ee.translation.y', 'ee.translation.z',
+                ],
+                ['cmd[0]'],
+            ],
+        )
+        # t=100ms: j1=1.0, ee.x=0.1, cmd=1.0
+        self.assertEqual(run.frames[0][1], 1.0)
+        self.assertEqual(run.frames[0][5], 0.1)
+        self.assertEqual(run.frames[0][8], 1.0)
+        # t=200ms: j1=2.0, ee.x held at 0.1, cmd held at 1.0
+        self.assertEqual(run.frames[1][1], 2.0)
+        self.assertEqual(run.frames[1][5], 0.1)
+        self.assertEqual(run.frames[1][8], 1.0)
+        # t=300ms: j1=3.0, ee.x updated to 0.3, cmd updated to 2.0
+        self.assertEqual(run.frames[2][1], 3.0)
+        self.assertEqual(run.frames[2][5], 0.3)
+        self.assertEqual(run.frames[2][8], 2.0)
+
+        # Explicit rate_hz=20Hz (dt=0.05s) on irregular timestamps
+        irregular = [
+            (0 * ms, '/joint_states', 'JointState', SimpleNamespace(name=['j1'], position=[0.0], velocity=[], effort=[])),
+            (0 * ms, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[1.0])),
+            (30 * ms, '/joint_states', 'JointState', SimpleNamespace(name=['j1'], position=[0.3], velocity=[], effort=[])),
+            (120 * ms, '/joint_states', 'JointState', SimpleNamespace(name=['j1'], position=[1.2], velocity=[], effort=[])),
+            (120 * ms, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[2.0])),
+            (150 * ms, '/joint_states', 'JointState', SimpleNamespace(name=['j1'], position=[1.5], velocity=[], effort=[])),
+        ]
+        # Without rate_hz, irregular timestamps raise ValueError
+        with self.assertRaises(ValueError):
+            merge_topic_streams(irregular, state='/joint_states:position', action='/cmd:data')
+        r_fixed, dt_fixed = merge_topic_streams(
+            irregular, state='/joint_states:position', action='/cmd:data', rate_hz=20
+        )
+        self.assertAlmostEqual(dt_fixed, 0.05)
+        # Ticks at 0, 50, 100, 150 ms -> 4 samples with latest-value hold
+        self.assertEqual([f[1] for f in r_fixed.frames], [0.0, 0.3, 0.3, 1.5])
+        self.assertEqual([f[2] for f in r_fixed.frames], [1.0, 1.0, 1.0, 2.0])
+
+        # Duplicate signal collision fails clearly
+        with self.assertRaises(ValueError):
+            merge_topic_streams(
+                events,
+                state=['/joint_states:position', '/joint_states:position'],
+                action='/cmd:data',
+            )
+        # Passing only one of state/action to ros2_mcap fails before importing mcap_ros2
+        with self.assertRaises(ValueError):
+            ros2_mcap('unused.mcap', 'A', state='/joint_states:position')
+
+
+class RosMcapIntegrationTests(unittest.TestCase):
+    """Real MCAP multi-topic integration tests (requires logs extra)."""
+
+    _JOINT_STATE_DEF = (
+        'string[] name\nfloat64[] position\nfloat64[] velocity\nfloat64[] effort\n'
+    )
+    _JOINT_TRAJ_DEF = (
+        'string[] joint_names\n'
+        'trajectory_msgs/JointTrajectoryPoint[] points\n'
+        '================================================================================\n'
+        'MSG: trajectory_msgs/JointTrajectoryPoint\n'
+        'float64[] positions\n'
+        'float64[] velocities\n'
+        'float64[] accelerations\n'
+        'float64[] effort\n'
+    )
+    _FLOAT64_MA_DEF = 'float64[] data\n'
+    _FLOAT32_MA_DEF = 'float32[] data\n'
+    _ODOM_DEF = (
+        'string child_frame_id\n'
+        'geometry_msgs/PoseWithCovariance pose\n'
+        'geometry_msgs/TwistWithCovariance twist\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/PoseWithCovariance\n'
+        'geometry_msgs/Pose pose\n'
+        'float64[36] covariance\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/Pose\n'
+        'geometry_msgs/Point position\n'
+        'geometry_msgs/Quaternion orientation\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/Point\n'
+        'float64 x\nfloat64 y\nfloat64 z\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/Quaternion\n'
+        'float64 x\nfloat64 y\nfloat64 z\nfloat64 w\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/TwistWithCovariance\n'
+        'geometry_msgs/Twist twist\n'
+        'float64[36] covariance\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/Twist\n'
+        'geometry_msgs/Vector3 linear\n'
+        'geometry_msgs/Vector3 angular\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/Vector3\n'
+        'float64 x\nfloat64 y\nfloat64 z\n'
+    )
+    _TF_DEF = (
+        'geometry_msgs/TransformStamped[] transforms\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/TransformStamped\n'
+        'string child_frame_id\n'
+        'geometry_msgs/Transform transform\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/Transform\n'
+        'geometry_msgs/Vector3 translation\n'
+        'geometry_msgs/Quaternion rotation\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/Vector3\n'
+        'float64 x\nfloat64 y\nfloat64 z\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/Quaternion\n'
+        'float64 x\nfloat64 y\nfloat64 z\nfloat64 w\n'
+    )
+    _WRENCH_STAMPED_DEF = (
+        'geometry_msgs/Wrench wrench\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/Wrench\n'
+        'geometry_msgs/Vector3 force\n'
+        'geometry_msgs/Vector3 torque\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/Vector3\n'
+        'float64 x\nfloat64 y\nfloat64 z\n'
+    )
+    _WRENCH_DEF = (
+        'geometry_msgs/Vector3 force\n'
+        'geometry_msgs/Vector3 torque\n'
+        '================================================================================\n'
+        'MSG: geometry_msgs/Vector3\n'
+        'float64 x\nfloat64 y\nfloat64 z\n'
+    )
+
+    def _write_multitopic_mcap(self, path, offset=0.0):
+        from mcap_ros2.writer import Writer
+
+        with Writer(str(path)) as w:
+            s_js = w.register_msgdef('sensor_msgs/msg/JointState', self._JOINT_STATE_DEF)
+            s_jt = w.register_msgdef('trajectory_msgs/msg/JointTrajectory', self._JOINT_TRAJ_DEF)
+            s_ma64 = w.register_msgdef('std_msgs/msg/Float64MultiArray', self._FLOAT64_MA_DEF)
+            s_ma32 = w.register_msgdef('std_msgs/msg/Float32MultiArray', self._FLOAT32_MA_DEF)
+            s_od = w.register_msgdef('nav_msgs/msg/Odometry', self._ODOM_DEF)
+            s_tf = w.register_msgdef('tf2_msgs/msg/TFMessage', self._TF_DEF)
+            s_ws = w.register_msgdef('geometry_msgs/msg/WrenchStamped', self._WRENCH_STAMPED_DEF)
+            s_wr = w.register_msgdef('geometry_msgs/msg/Wrench', self._WRENCH_DEF)
+
+            for i in range(6):
+                t = 10**8 * (i + 1)  # 10 Hz
+                w.write_message(
+                    '/joint_states',
+                    s_js,
+                    {
+                        'name': ['elbow', 'arm'],
+                        'position': [0.5 * i + offset, 0.1 * i],
+                        'velocity': [0.05 * i, 0.01 * i],
+                        'effort': [1.0 + i, 2.0 + i],
+                    },
+                    log_time=t,
+                )
+                w.write_message(
+                    '/odom',
+                    s_od,
+                    {
+                        'child_frame_id': 'base_link',
+                        'pose': {
+                            'pose': {
+                                'position': {'x': float(i), 'y': 0.5 * i, 'z': 0.0},
+                                'orientation': {'x': 0.0, 'y': 0.0, 'z': 0.0, 'w': 1.0},
+                            },
+                            'covariance': [0.0] * 36,
+                        },
+                        'twist': {
+                            'twist': {
+                                'linear': {'x': 1.0, 'y': 0.0, 'z': 0.0},
+                                'angular': {'x': 0.0, 'y': 0.0, 'z': 0.2 * i},
+                            },
+                            'covariance': [0.0] * 36,
+                        },
+                    },
+                    log_time=t,
+                )
+                w.write_message(
+                    '/wrench',
+                    s_ws,
+                    {
+                        'wrench': {
+                            'force': {'x': 0.0, 'y': 0.0, 'z': 9.8 + i},
+                            'torque': {'x': 0.1 * i, 'y': 0.0, 'z': 0.0},
+                        }
+                    },
+                    log_time=t,
+                )
+                w.write_message(
+                    '/raw_wrench',
+                    s_wr,
+                    {
+                        'force': {'x': float(i), 'y': 0.0, 'z': 0.0},
+                        'torque': {'x': 0.0, 'y': 0.0, 'z': 0.0},
+                    },
+                    log_time=t,
+                )
+                # Publish /tf and commands at half rate (every other tick) to test latest-value hold
+                if i % 2 == 0:
+                    w.write_message(
+                        '/tf',
+                        s_tf,
+                        {
+                            'transforms': [
+                                {
+                                    'child_frame_id': 'ee_link',
+                                    'transform': {
+                                        'translation': {'x': 0.1 * i, 'y': 0.2, 'z': 0.3},
+                                        'rotation': {'x': 0.0, 'y': 0.0, 'z': 0.0, 'w': 1.0},
+                                    },
+                                }
+                            ]
+                        },
+                        log_time=t,
+                    )
+                    w.write_message(
+                        '/joint_trajectory',
+                        s_jt,
+                        {
+                            'joint_names': ['elbow', 'arm'],
+                            'points': [
+                                {
+                                    'positions': [0.5 * i + 0.1, 0.1 * i + 0.1],
+                                    'velocities': [0.0, 0.0],
+                                    'accelerations': [],
+                                    'effort': [0.5, 0.5],
+                                }
+                            ],
+                        },
+                        log_time=t,
+                    )
+                    w.write_message('/cmd', s_ma64, {'data': [float(i), -float(i)]}, log_time=t)
+                    w.write_message('/aux_cmd', s_ma32, {'data': [0.5 * i]}, log_time=t)
+
+    @unittest.skipUnless(importlib.util.find_spec('mcap_ros2'), 'logs extra')
+    def test_multitopic_mcap_all_supported_types(self):
+        with TemporaryDirectory() as tmp:
+            mcap_a = Path(tmp) / 'a.mcap'
+            mcap_b = Path(tmp) / 'b.mcap'
+            out_json = Path(tmp) / 'pair.json'
+            self._write_multitopic_mcap(mcap_a, offset=0.0)
+            self._write_multitopic_mcap(mcap_b, offset=0.2)
+
+            state_map = [
+                '/joint_states:position',
+                '/odom:pose.position',
+                '/tf:ee_link.translation',
+                '/wrench:force',
+                {'topic': '/raw_wrench', 'field': 'force.x', 'prefix': 'raw'},
+            ]
+            action_map = [
+                '/joint_trajectory:positions',
+                '/cmd:data',
+                {'topic': '/aux_cmd', 'field': 'data', 'names': ['gripper']},
+            ]
+
+            run_a, dt_a = ros2_mcap_topics(mcap_a, 'A', state=state_map, action=action_map)
+            run_b, dt_b = ros2_mcap(mcap_b, 'B', state=state_map, action=action_map)
+
+            self.assertAlmostEqual(dt_a, 0.1)
+            self.assertAlmostEqual(dt_b, 0.1)
+            self.assertEqual(len(run_a.frames), 6)
+            self.assertEqual(run_a.schema, run_b.schema)
+            self.assertEqual(
+                run_a.schema,
+                [
+                    [
+                        'arm', 'elbow',
+                        'odom.pose.position.x', 'odom.pose.position.y', 'odom.pose.position.z',
+                        'ee_link.translation.x', 'ee_link.translation.y', 'ee_link.translation.z',
+                        'wrench.force.x', 'wrench.force.y', 'wrench.force.z',
+                        'raw.force.x',
+                    ],
+                    ['arm', 'elbow', 'cmd[0]', 'cmd[1]', 'gripper'],
+                ],
+            )
+            # Tick i=1 holds i=0 values from half-rate /tf, /joint_trajectory, /cmd, /aux_cmd
+            state_len = len(run_a.schema[0])
+            self.assertAlmostEqual(run_a.frames[1][1 + 1], 0.5)  # elbow at i=1
+            self.assertAlmostEqual(run_a.frames[1][1 + 5], 0.0)  # ee_link.translation.x held from i=0
+            self.assertAlmostEqual(run_a.frames[1][1 + state_len + 2], 0.0)  # cmd[0] held from i=0
+            # Tick i=2 picks up updated i=2 values
+            self.assertAlmostEqual(run_a.frames[2][1 + 5], 0.2)
+            self.assertAlmostEqual(run_a.frames[2][1 + state_len + 2], 2.0)
+            self.assertAlmostEqual(run_a.frames[2][1 + state_len + 4], 1.0)
+
+            # Explicit clock_topic selects the half-rate /cmd clock (5 Hz -> 3 frames)
+            by_cmd, dt_cmd = ros2_mcap_topics(
+                mcap_a,
+                'CmdClock',
+                state='/joint_states:position',
+                action='/cmd:data',
+                clock_topic='/cmd',
+            )
+            self.assertAlmostEqual(dt_cmd, 0.2)
+            self.assertEqual(len(by_cmd.frames), 3)
+
+            # Fixed-rate resampling via rate_hz works on MCAP too
+            resampled, dt_res = ros2_mcap_topics(
+                mcap_a,
+                'Resampled',
+                state={'/odom': 'pose.position', '/wrench': 'torque'},
+                action={'cmd': '/cmd:data'},
+                rate_hz=20,
+            )
+            self.assertAlmostEqual(dt_res, 0.05)
+            # 0.1s..0.6s at 20 Hz -> 11 frames
+            self.assertEqual(len(resampled.frames), 11)
+
+            # Backwards-compatible save() works on the resulting paired runs
+            save(out_json, run_a, run_b, dt=dt_a, task='ROS Multi-Topic')
+            self.assertTrue(out_json.is_file())

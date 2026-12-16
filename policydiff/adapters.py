@@ -15,6 +15,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from .artifacts import validate
 from .recorder import Run, record_gym
+from .ros_topics import ros2_mcap_topics
 
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 _PARQUET_MAGIC = b"PAR1"
@@ -855,8 +856,54 @@ def lerobot(path, episode, name, source="Hardware", *, mapping=None):
     )
 
 
-def ros2_mcap(path, name, topic="/joint_states", source="Hardware", *, mapping=None):
-    """Read CDR JointState packets with effort measurements, using MCAP log time."""
+def ros2_mcap(
+    path,
+    name,
+    topic="/joint_states",
+    source="Hardware",
+    *,
+    mapping=None,
+    state=None,
+    action=None,
+    rate_hz=None,
+    clock_topic=None,
+):
+    """Read ROS 2 MCAP logs using MCAP log time.
+
+    By default, reads CDR JointState packets with effort measurements on
+    ``topic`` via the registered ``ros2_mcap`` adapter (optionally applying a
+    :class:`FieldMapping`). Supply ``state`` and ``action`` topic/field
+    mappings to read arbitrary supported ROS 2 topics onto a synchronized
+    clock.
+    """
+    if state is not None or action is not None:
+        if mapping is not None:
+            raise ValueError("Pass either 'mapping' or 'state'/'action', not both")
+        if state is None or action is None:
+            raise ValueError("Specify both state and action mappings")
+        return ros2_mcap_topics(
+            path,
+            name,
+            state=state,
+            action=action,
+            source=source,
+            rate_hz=rate_hz,
+            clock_topic=clock_topic,
+        )
+    if rate_hz is not None or clock_topic is not None:
+        if mapping is not None:
+            raise ValueError(
+                "Pass 'state' and 'action' when using rate_hz or clock_topic"
+            )
+        return ros2_mcap_topics(
+            path,
+            name,
+            state=f"{topic}:position",
+            action=f"{topic}:effort",
+            source=source,
+            rate_hz=rate_hz,
+            clock_topic=clock_topic,
+        )
     return get_adapter("ros2_mcap").load(
         path,
         EpisodeRef(id=topic, name=name, source=source, meta={"topic": topic}),
