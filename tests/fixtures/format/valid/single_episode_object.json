@@ -1,0 +1,22 @@
+{
+  "format": 1,
+  "task": "Single Run",
+  "signals": [
+    ["q"],
+    ["u"]
+  ],
+  "seed": 7,
+  "dt": 0.01,
+  "runs": [
+    {
+      "name": "Solo",
+      "source": "Hardware",
+      "outcome": "Time limit",
+      "score": 2.0,
+      "frames": [
+        [1.0, 0.0, 0.5, null],
+        [1.0, 0.2, 0.4, null]
+      ]
+    }
+  ]
+}

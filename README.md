@@ -6,34 +6,43 @@ Compare paired robot recordings locally. The default demo includes six seeded SA
 
 Watch SAC and TD3 hop side by side on seed 42. **Peak Δ** jumps to the largest gap in torso height. **Overlay** shows where the robots diverge, and **Same input** compares the actions both policies predict from SAC’s observations.
 
-[![PolicyDiff replay comparing SAC and TD3 in MuJoCo Hopper](demo.gif)](demo.mp4)
+[![PolicyDiff replay comparing SAC and TD3 in MuJoCo Hopper](https://raw.githubusercontent.com/adammong/policydiff/main/demo.gif)](https://raw.githubusercontent.com/adammong/policydiff/main/demo.mp4)
 
-[Watch the full 17-second demo (MP4)](demo.mp4)
+[Watch the full 17-second demo (MP4)](https://raw.githubusercontent.com/adammong/policydiff/main/demo.mp4)
 
 ## Install and launch
 
-From the source checkout, run these commands in a virtual environment.
+Once published on PyPI, run it directly or install it as an isolated CLI tool:
+
+```bash
+uvx policydiff
+pipx install policydiff
+```
+
+From a source checkout, run these commands in a virtual environment.
 
 ```bash
 python -m pip install .
 policydiff
 ```
 
-Alternatively install the wheel with `python -m pip install policydiff-0.5.0-py3-none-any.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
+Alternatively install a built wheel with `python -m pip install policydiff-*.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
 
 ```bash
 policydiff serve pair.json --no-browser --port 8765
 policydiff export comparison.html --file pair.json
+policydiff export comparison.html --file pair.json --no-demos
+policydiff export-site site_dir pair.json
 policydiff check pair.json --tolerance 5
 ```
 
-Exports embed both the demo and the requested data. Keep exports private when recordings are sensitive. The check command prints paired B minus A returns and duration differences. It exits 1 if any B return drops more than the tolerance in absolute reward units, 0 on pass and 2 for an input error. The demo has one lower return at seed 7. This is a screening threshold, not a significance test. Logs without rewards default to zero and cannot establish a reward regression.
+Exports embed both the demos and the requested data by default; pass `--no-demos` to omit the bundled demos, or use `export-site` to write split static assets with lazy-loaded `arm.json.gz`. Keep exports private when recordings are sensitive. The check command prints paired B minus A returns and duration differences. It exits 1 if any B return drops more than the tolerance in absolute reward units, 0 on pass and 2 for an input error. The demo has one lower return at seed 7. This is a screening threshold, not a significance test. Logs without rewards default to zero and cannot establish a reward regression.
 
 ## 3D playback and joint heatmaps
 
-[![UR5e arm replay with per-joint differences and aligned heatmap strips](arm-preview.jpg)](arm-demo.mp4)
+[![UR5e arm replay with per-joint differences and aligned heatmap strips](https://raw.githubusercontent.com/adammong/policydiff/main/arm-preview.jpg)](https://raw.githubusercontent.com/adammong/policydiff/main/arm-demo.mp4)
 
-[Watch the arm walkthrough](arm-demo.mp4) or run `policydiff serve --arm`. Switch between Hopper and UR5e in the viewer. Both demos run offline in the base install. The UR5e example compares a nominal controller with a scripted 180 ms delay in MuJoCo. Hopper uses the trained SAC and TD3 checkpoints.
+[Watch the arm walkthrough](https://raw.githubusercontent.com/adammong/policydiff/main/arm-demo.mp4) or run `policydiff serve --arm`. Switch between Hopper and UR5e in the viewer. Both demos run offline in the base install. The UR5e example compares a nominal controller with a scripted 180 ms delay in MuJoCo. Hopper uses the trained SAC and TD3 checkpoints.
 
 1. Drag either view to orbit both cameras, scroll to zoom, and double-click to reset. **Overlay** shows A solid and B translucent in world coordinates. Disable **Joint heatmap** for original material colors in split view.
 2. Click a link to inspect its joint in the chart when its name matches a signal. Drag across a heat strip to scrub or use the peak button to seek the earliest maximum. For example, the arm's elbow peaks at 3.280 seconds.
@@ -60,20 +69,22 @@ attach_model(b, "robot.xml", qpos_b)
 save("pair.json", a, b, dt=0.02, task="Reach")
 ```
 
-The exporter accepts local URDF, xacro, MJCF or a compiled MjModel. It embeds triangle geometry, primitive shapes, colors and body transforms. Visual-only geometry is preferred per body. Pass `groups=[2]` for models that use group 2 for visuals. Free and ball joints animate but have no scalar heat strip. World scenery, textures, deformable objects and physics simulation in the browser are outside this viewer. Exports include robot geometry, so check permissions before sharing.
+The exporter accepts local URDF, xacro, Gazebo SDF (`.sdf`), MJCF or a compiled MjModel. It embeds triangle geometry, primitive shapes, colors and body transforms. Visual-only geometry is preferred per body. Pass `groups=[2]` for models that use group 2 for visuals. Free and ball joints animate but have no scalar heat strip. World scenery, textures, deformable objects and physics simulation in the browser are outside this viewer. Exports include robot geometry, so check permissions before sharing.
 
-#### ROS descriptions: xacro, package:// and Collada meshes
+#### ROS and Gazebo descriptions: xacro, SDF, package://, model:// and Collada meshes
 
-Install `python -m pip install '.[sim,urdf]'` to load robot descriptions straight from a ROS package, without a ROS install.
+Install `python -m pip install '.[sim,urdf]'` to load robot descriptions straight from a ROS package or Gazebo model folder, without a ROS or Gazebo install.
 
 ```bash
 policydiff serve pair.json --model ur_description/urdf/ur.urdf.xacro \
     --xacro-arg ur_type:=ur5e --xacro-arg name:=ur
 policydiff serve pair.json --model robot.urdf --package my_robot=~/ws/src/my_robot
+policydiff serve pair.json --model my_robot/model.sdf --package my_robot=~/models/my_robot
 ```
 
 - **xacro**. Files ending in `.xacro` are expanded first. Pass arguments with repeated `--xacro-arg name:=value`, or `xacro_args={"ur_type": "ur5e"}` in Python. `$(find pkg)` uses the same package lookup as mesh URIs.
-- **Mesh URIs**. `package://pkg/...` resolves from `--package pkg=DIR` (`packages={"pkg": DIR}` in Python), then a `package.xml` named `pkg` in a folder above the description or next to one of those folders, then `ROS_PACKAGE_PATH`, then `AMENT_PREFIX_PATH/share/pkg`. `file://` URIs and absolute paths load as given. Remote URLs are rejected.
+- **Gazebo SDF**. Standalone `.sdf` `<model>` files are converted to URDF (links, poses including `relative_to`, inertials, box/cylinder/sphere/mesh visuals, diffuse colors, and `revolute`, `continuous`, `prismatic`, `fixed`, `ball`, and `universal` joints) and then flow through the mesh pipeline. `<world>` files are rejected and `<plugin>` tags are ignored.
+- **Mesh URIs**. `package://pkg/...` resolves from `--package pkg=DIR` (`packages={"pkg": DIR}` in Python), then a `package.xml` named `pkg` in a folder above the description or next to one of those folders, then `ROS_PACKAGE_PATH`, then `AMENT_PREFIX_PATH/share/pkg`. `model://name/...` resolves from `--package name=DIR`, then a local `model.config` in a folder above the description or next to one of those folders, then `GZ_SIM_RESOURCE_PATH`, `IGN_GAZEBO_RESOURCE_PATH`, and `GAZEBO_MODEL_PATH`. `file://` URIs and absolute paths load as given. Remote URLs are rejected.
 - **Collada and other formats**. MuJoCo reads STL, OBJ and MSH directly. Other meshes, including `.dae`, are converted to OBJ with trimesh while loading. Collada files are scaled by their `<unit meter>` and rotated from their `<up_axis>` (Y up by default) to Z up, matching RViz. A Collada visual with several materials becomes one part per color, so a UR arm keeps its blue caps. An explicit URDF `<material>` wins over embedded colors when the mesh has a single color. Textures are not carried over.
 - **Inertia**. Only kinematics are used. Links without `<inertial>` get a tiny placeholder mass so visual-only descriptions compile. Set `boundmass` or `boundinertia` in a `<mujoco><compiler>` block to override.
 
@@ -181,6 +192,8 @@ save('pair.json', a, b, dt=0.02, task='Arm reach')
 ```
 
 Choose **Import**, drop a `.json` or `.json.gz` file onto the viewer, or open `?url=https://...` for a CORS-enabled recording URL (such as Hugging Face `resolve/` or GitHub raw). Files are processed in your browser and never uploaded. Supply at least two frames per run. Use identical signal names, ordering, units, frames of reference, time origin and sampling intervals. Align different clocks and sample rates before recording. JPEG bytes are optional. Without images, each panel displays the selected signal. Start with short clips since images are embedded in JSON.
+
+Writing recordings from another language or custom logger? See the [recording format specification](docs/format.md) and its [JSON Schema](docs/format.schema.json) (with conformance fixtures under `tests/fixtures/format/`).
 
 ## Compare VLAs and other LeRobot policies in simulation
 
