@@ -124,7 +124,7 @@ Supply one paired recording or two single-run recordings. To save one side, call
 
 Directory discovery looks at the top level for one recording (trace.json, episodes.json or results.json), one configuration (config, params or args with JSON or YAML extension) and one checkpoint. Specify a section or explicit files to resolve ambiguity. Config paths use JSON Pointer syntax. Lists are compared as whole values. Reports may include private settings, so review them before sharing.
 
-Weight comparisons support NumPy NPZ, Safetensors, PyTorch tensor dictionaries (.pt or .pth), SB3 ZIP archives containing policy.pth, ONNX models, Flax msgpack files and Orbax checkpoint folders (see JAX checkpoints below). Only compare trusted files. PyTorch uses weights_only mode. L2 distance, baseline-relative distance and cosine similarity apply to identically named and shaped tensors. A zero denominator gives null. Matching names alone cannot establish shared training lineage.
+Weight comparisons support NumPy NPZ, Safetensors, PyTorch tensor dictionaries (.pt or .pth), TorchScript archives with `--allow-torchscript` (see [TorchScript policies](#torchscript-policies) below), SB3 ZIP archives containing policy.pth, ONNX models, Flax msgpack files and Orbax checkpoint folders (see JAX checkpoints below). Only compare trusted files. PyTorch uses weights_only mode by default. L2 distance, baseline-relative distance and cosine similarity apply to identically named and shaped tensors. A zero denominator gives null. Matching names alone cannot establish shared training lineage.
 
 Doctor validates trace structure and finite values, checks supplied top-level control_hz, action_dim, observation_dim, joint_names and units where available, and scans checkpoint tensors. The URDF check assumes one command per movable non-mimic joint in document order. Omit this check for custom mappings. A pass covers the supplied metadata only. It cannot establish hardware readiness or infer preprocessing from weights.
 
@@ -140,6 +140,31 @@ policydiff doctor policy_dir --deployment deployment.json
 Two ONNX models get an **Interface** section in addition to weights. It compares input and output tensor names, dtypes and shapes by position, opset versions, the producer, and every metadata property. Metadata values that hold JSON are compared key by key, so a changed `contract/rate_hz` shows up on its own line. Use `--interface` to skip tensor statistics. Weights cover graph initializers and Constant node values, which include gains baked into wrapper policies. Scalars and empty tensors are kept when numeric. Doctor lists the model's inputs and outputs and reports when `observation_dim` or `action_dim` disagrees with the last axis of a single input or output. The graph is parsed and never executed.
 
 Matching shapes do not guarantee matching meaning. Two policies with the same 61-wide input can still read a slot differently, which only shows up if the exporter wrote that into metadata.
+
+### TorchScript policies
+
+```bash
+python -m pip install '.[weights]'
+policydiff diff baseline/policy.pt candidate/policy.pt --weights --allow-torchscript
+policydiff doctor candidate/policy.pt --allow-torchscript
+```
+
+Isaac Lab, `legged_gym` and RSL-RL export `policy.pt` as a TorchScript archive. Because `torch.jit.load` loads executable code, PolicyDiff detects TorchScript archives without executing them and refuses them by default. Pass `--allow-torchscript` on the CLI (or `allow_torchscript=True` in Python) only for exports you trust. Parameters and buffers are read from `state_dict()` on CPU and compared alongside other checkpoint formats.
+
+To run a trusted TorchScript export directly as a policy on CPU under `torch.no_grad()`, use `torchscript_runner` (or `TorchScriptRunner`) from `policydiff.adapters`. Call `reset()` before each episode for recurrent modules that export `reset()` or `reset_memory()`:
+
+```python
+from policydiff import record_gym, save
+from policydiff.adapters import torchscript_runner
+
+a = torchscript_runner("baseline/policy.pt", allow_torchscript=True)
+b = torchscript_runner("candidate/policy.pt", allow_torchscript=True)
+a.reset()
+run_a = record_gym(env, a, "Baseline", seed=42)
+b.reset()
+run_b = record_gym(env, b, "Candidate", seed=42)
+save("pair.json", run_a, run_b, dt=0.02)
+```
 
 ### JAX checkpoints
 
@@ -231,7 +256,7 @@ policydiff serve skeleton.json
 - **MuJoCo Playground and MJX**. See [MuJoCo Playground and MJX](#mujoco-playground-and-mjx) below.
 - **Gymnasium and Stable-Baselines3**. Install `python -m pip install '.[sb3]'`. Use `from policydiff.adapters import sb3` then `a = sb3('baseline.zip', 'ppo', env, 'Baseline', seed=42)`. Repeat for B and call save with the environment control interval. Only load trusted checkpoints. Supports PPO, SAC and TD3 for flat Box observations and actions with deterministic predictions. Supply the same preprocessing and wrappers used during training. For other actors use `policydiff.record_gym(env, predict, name, seed)`.
 - **LeRobot and ROS 2**. Install `python -m pip install '.[logs]'`. Use `from policydiff.adapters import lerobot, ros2_mcap`. Call `a, dt = lerobot('part.parquet', 0, 'A')` on a single shard with timestamp, episode_index, observation.state and action columns. Or call `a, dt = ros2_mcap('a.mcap', 'A')` for CDR JointState data on /joint_states with position and effort arrays. Effort is a measured signal displayed in Actions, not a command. Neither adapter decodes videos. Use two matching runs and verify intervals and time origins before saving. Irregular logs need external resampling.
-- **Isaac Lab**. Call `policydiff.adapters.isaac_sample(run, env, actions, index=0)` before stepping a batched scene with a robot articulation. This hook expects joint_names and joint_pos. It has not been verified on an Isaac installation.
+- **Isaac Lab**. Call `policydiff.adapters.isaac_sample(run, env, actions, index=0)` before stepping a batched scene with a robot articulation. This hook expects joint_names and joint_pos. It has not been verified on an Isaac installation. For exported TorchScript `policy.pt` files from Isaac Lab, `legged_gym` or RSL-RL, see [TorchScript policies](#torchscript-policies).
 - **Sim-to-real**. Use `policydiff.adapters.tracking(a, b, 'Joint 1 (rad)', dt, max_shift=20)` on aligned runs to estimate B's lag in seconds and compare raw and shifted RMSE. This searches whole-sample shifts on a fixed interior window. Periodic signals can have ambiguous matches. The estimate alone does not identify the cause of a delay.
 
 ## MuJoCo Playground and MJX

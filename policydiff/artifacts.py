@@ -261,7 +261,7 @@ def discover(source, wanted):
     if not path.is_file():
         raise ValueError(f"Missing input {path}")
     ext = path.suffix.lower()
-    if ext in WEIGHTS or is_pickle(path):
+    if ext in WEIGHTS or is_pickle(path) or is_torchscript(path):
         kind = "weights"
     elif ext in (".yaml", ".yml"):
         kind = "config"
@@ -1058,13 +1058,49 @@ def paired(paths):
     return pairs
 
 
-def weights(path):
+def is_torchscript(path):
+    """Return True if path is a TorchScript zip archive (inspected without executing code)."""
+    path = Path(path)
+    if not path.is_file():
+        return False
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+    except (zipfile.BadZipFile, OSError):
+        return False
+    for name in names:
+        parts = [p for p in name.split("/") if p]
+        if not parts:
+            continue
+        if parts[0] == "code" and (len(parts) > 1 or name.endswith("/")):
+            return True
+        if (
+            len(parts) >= 2
+            and parts[1] == "code"
+            and (len(parts) > 2 or name.endswith("/"))
+        ):
+            return True
+        if parts == ["constants.pkl"] or (
+            len(parts) == 2 and parts[1] == "constants.pkl"
+        ):
+            return True
+    return False
+
+
+def weights(path, *, allow_torchscript=False):
     from . import jax_checkpoints as jc
 
     path = Path(path)
-    # Refuse pickles before anything else, even without optional extras.
+    # Refuse pickles and opt-in TorchScript archives before requiring optional extras.
     if is_pickle(path):
         jc.refuse_pickle(path)
+    torchscript = is_torchscript(path)
+    if torchscript and not allow_torchscript:
+        raise ValueError(
+            f"{path.name} is a TorchScript archive, which loads executable code. "
+            "Only load trusted exports, and pass --allow-torchscript "
+            "(or allow_torchscript=True in Python) to opt in"
+        )
     try:
         import numpy as np
     except ImportError as exc:
@@ -1084,6 +1120,15 @@ def weights(path):
             from safetensors.numpy import load_file
 
             raw = load_file(str(path))
+        elif torchscript:
+            import torch
+
+            module = torch.jit.load(str(path), map_location="cpu")
+            raw = {
+                k: v.detach().cpu().double().numpy()
+                for k, v in module.state_dict().items()
+                if torch.is_tensor(v) and not v.is_complex()
+            }
         else:
             import torch
 

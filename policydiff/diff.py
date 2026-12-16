@@ -134,7 +134,10 @@ def compare(args):
         )
     # --interface alone skips tensor statistics; add --weights for both.
     if "weights" in kinds and (args.weights or not args.interface):
-        out["weights"] = compare_weights(*(weights(f["weights"]) for f in files))
+        allow_torchscript = getattr(args, "allow_torchscript", False)
+        out["weights"] = compare_weights(
+            *(weights(f["weights"], allow_torchscript=allow_torchscript) for f in files)
+        )
     if "trace" in kinds:
         all_eps = paired([f["trace"] for f in files])
         details = []
@@ -261,7 +264,10 @@ def doctor(args):
                 errors.append(f"Deployment mismatch in {key}")
     for f in all_files:
         if "weights" in f:
-            tensors = weights(f["weights"])
+            tensors = weights(
+                f["weights"],
+                allow_torchscript=getattr(args, "allow_torchscript", False),
+            )
             messages.append(f"{len(tensors)} finite tensors")
             if f["weights"].suffix.lower() == ".onnx":
                 io = onnx_interface(f["weights"])
@@ -406,6 +412,7 @@ def register(cmd):
         "stat": "Summaries only",
         "config": "Compare JSON or YAML settings",
         "weights": "Compare tensor values",
+        "allow_torchscript": "Load trusted TorchScript archives (executes archive code)",
         "interface": "Compare ONNX inputs, outputs, opsets and metadata",
         "actions": "Executed controls",
         "observations": "Recorded states or Hopper observations",
@@ -434,6 +441,11 @@ def register(cmd):
     p.add_argument("--deployment", type=Path)
     p.add_argument(
         "--robot", type=Path, help="Check declared joint names against URDF order"
+    )
+    p.add_argument(
+        "--allow-torchscript",
+        action="store_true",
+        help="Load trusted TorchScript archives (executes archive code)",
     )
     p.add_argument("--json", action="store_true")
     suite = cmd.add_parser("test", help="Run offline behavioral thresholds")
