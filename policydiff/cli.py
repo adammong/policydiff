@@ -4,6 +4,7 @@ import importlib.metadata
 import json
 import math
 import re
+import sys
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -321,21 +322,25 @@ def main():
 
             if any("=" not in r for r in args.rename or []):
                 parser.error("Use --rename SIM_KEY=POLICY_KEY")
-            rows = compare(
-                args.policy_a,
-                args.policy_b,
-                args.output,
-                env=args.env,
-                task=args.task,
-                task_ids=args.task_ids,
-                episodes=args.episodes,
-                seed=args.seed,
-                device=args.device,
-                rename_map=dict(r.split("=", 1) for r in args.rename) if args.rename else None,
-                image_size=args.image_size,
-                max_steps=args.max_steps,
-                names=args.names,
-            )
+            try:
+                rows = compare(
+                    args.policy_a,
+                    args.policy_b,
+                    args.output,
+                    env=args.env,
+                    task=args.task,
+                    task_ids=args.task_ids,
+                    episodes=args.episodes,
+                    seed=args.seed,
+                    device=args.device,
+                    rename_map=dict(r.split("=", 1) for r in args.rename) if args.rename else None,
+                    image_size=args.image_size,
+                    max_steps=args.max_steps,
+                    names=args.names,
+                )
+            except ImportError as exc:
+                print(exc, file=sys.stderr)
+                return 2
             for name, key in (("A", "a"), ("B", "b")):
                 wins = sum(r[key] for r in rows)
                 print(f"{name}: {wins}/{len(rows)} successful episodes")
