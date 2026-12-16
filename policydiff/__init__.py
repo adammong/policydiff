@@ -3,22 +3,38 @@ from .description import load_model
 from .geometry import attach_model
 from .recorder import Run, episode, record_gym, save, save_episodes, save_run
 from .cli import __version__, get_version, render, render_site, report
+from .runners import (
+    CallableRunner,
+    HopperActorRunner,
+    PolicyRunner,
+    SB3Runner,
+    as_runner,
+    evaluate_runners,
+    same_input_actions,
+)
 
 __all__ = [
     "Issue",
     "__version__",
     "attach_model",
+    "CallableRunner",
+    "HopperActorRunner",
+    "as_runner",
     "check",
     "check_pair",
     "episode",
+    "evaluate_runners",
     "get_version",
     "load_model",
+    "PolicyRunner",
     "Run",
     "record_gym",
     "render",
     "render_site",
+    "same_input_actions",
     "save",
     "save_episodes",
     "save_run",
+    "SB3Runner",
     "report",
 ]

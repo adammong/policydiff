@@ -208,6 +208,31 @@ The CLI reports the same events and segment timings. Milestones describe when a 
 
 Writing recordings from another language or custom logger? See the [recording format specification](docs/format.md) and its [JSON Schema](docs/format.schema.json) (with conformance fixtures under `tests/fixtures/format/`).
 
+### Common policy runner interface
+
+To roll out and compare policies from any framework (SB3, ONNX, TorchScript, JAX, LeRobot, or custom code) through one interface, implement `PolicyRunner` (`reset(seed=None)` and `predict(obs) -> action`) or pass a plain `predict(obs)` callable:
+
+```python
+from policydiff import CallableRunner, SB3Runner, evaluate_runners, same_input_actions
+
+runner_a = SB3Runner.load("baseline.zip", "ppo")
+runner_b = CallableRunner(my_predict, reset_fn=my_reset, name="Candidate")
+
+episodes = evaluate_runners(
+    env,
+    runner_a,
+    runner_b,
+    seeds=[0, 1, 2],
+    steps=500,
+    task="Reach",
+    same_input=True,
+    output="pair.json",
+)
+alt_actions = same_input_actions(runner_b, recorded_observations, seed=0)
+```
+
+`record_gym(env, policy, name, seed)` accepts either a `PolicyRunner` (calling `reset` at episode start) or a plain callable. With `same_input=True`, `evaluate_runners` also records B's counterfactual predictions on A's observations so `policydiff diff pair.json --same-input` works on generic recordings. `HopperActorRunner("sac")` wraps the bundled Hopper actors behind the same protocol.
+
 ## Compare VLAs and other LeRobot policies in simulation
 
 Requires **Python 3.12+**: the `vla` extra installs `lerobot` only on Python 3.12 or later (on Python 3.10 and 3.11, `pip install '.[vla]'` skips `lerobot` and `policydiff vla` exits with an error).
@@ -242,7 +267,7 @@ policydiff serve skeleton.json
 
 - **MuJoCo**. Drag either 3D view in the skeleton example to orbit both. `policydiff.adapters.skeleton(run, model_path, qpos)` takes MJCF or MuJoCo-compatible URDF and one full qpos vector per frame in the compiled model order. It draws body origins and parent links, centered on the first body. Fixed links may be fused by MuJoCo. This view omits meshes. The original Hopper overlay and same-input mode use the specialized demo format.
 - **MuJoCo Playground and MJX**. See [MuJoCo Playground and MJX](#mujoco-playground-and-mjx) below.
-- **Gymnasium and Stable-Baselines3**. Install `python -m pip install '.[sb3]'`. Use `from policydiff.adapters import sb3` then `a = sb3('baseline.zip', 'ppo', env, 'Baseline', seed=42)`. Repeat for B and call save with the environment control interval. Only load trusted checkpoints. Supports PPO, SAC and TD3 for flat Box observations and actions with deterministic predictions. Supply the same preprocessing and wrappers used during training. For other actors use `policydiff.record_gym(env, predict, name, seed)`.
+- **Gymnasium and Stable-Baselines3**. Install `python -m pip install '.[sb3]'`. Use `from policydiff.adapters import sb3` then `a = sb3('baseline.zip', 'ppo', env, 'Baseline', seed=42)`, or wrap checkpoints with `policydiff.SB3Runner(path, 'ppo')` for `record_gym` and `evaluate_runners`. Repeat for B and call save with the environment control interval. Only load trusted checkpoints. Supports PPO, SAC and TD3 for flat Box observations and actions with deterministic predictions. Supply the same preprocessing and wrappers used during training. For other actors use `policydiff.record_gym(env, predict, name, seed)`.
 - **LeRobot and ROS 2**. Install `python -m pip install '.[logs]'`. Use `from policydiff.adapters import lerobot, ros2_mcap`. Call `a, dt = lerobot('part.parquet', 0, 'A')` on a single shard with timestamp, episode_index, observation.state and action columns. Or call `a, dt = ros2_mcap('a.mcap', 'A')` for CDR JointState data on /joint_states with position and effort arrays. Effort is a measured signal displayed in Actions, not a command. Neither adapter decodes videos. Use two matching runs and verify intervals and time origins before saving. Irregular logs need external resampling.
 - **ROS 1 `.bag` and ROS 2 `.db3` bags**. Install `python -m pip install '.[ros]'` (no ROS installation required). Use `from policydiff.adapters import rosbag` (or the `ros1_bag` and `ros2_db3` aliases). Call `a, dt = rosbag('run.bag', 'A')` on a ROS 1 `.bag` file, a ROS 2 sqlite3 bag directory, or a `.db3` file to read `sensor_msgs/msg/JointState` messages on `/joint_states` (or another `topic`). Positions map to state signals and efforts map to `<joint> effort` action signals, matching `ros2_mcap`; pass `action='velocity'` or `action='auto'` when effort is absent. Verify matching signal schemas, intervals, and time origins before saving; irregular logs need external resampling.
 - **HDF5 datasets (robomimic, ALOHA, LIBERO)**. Install `python -m pip install '.[hdf5]'`. Use `from policydiff.adapters import hdf5, hdf5_episodes`. `hdf5_episodes('demos.hdf5')` lists available episodes (`demo_0`, `demo_1`, ... for robomimic/LIBERO; `/` for single-episode ALOHA files). Call `a, dt = hdf5('demos.hdf5', 'A', demo='demo_0')` to auto-detect robomimic/LIBERO (`data/demo_<N>/obs/*`, `actions`, optional `rewards`, inferring `dt` from `data.attrs["env_args"]` `control_freq`) or ALOHA (`/observations/qpos`, optional `qvel`/`effort`, `/action`, optional `/rewards`, using `dt` or file `dt`/`fps` attributes). Camera/uint8 image tensors are skipped automatically; only numeric 1D/2D low-dim vectors are loaded. Pass `obs_keys`, `action_key`, or `dt` to filter signals or override defaults, then save matching runs with `policydiff.save`.

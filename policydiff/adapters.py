@@ -17,6 +17,15 @@ from .artifacts import validate
 from .hdf5 import hdf5, hdf5_episodes
 from .recorder import Run, record_gym
 from .rosbags_adapter import ros1_bag, ros2_db3, rosbag
+from .runners import (
+    CallableRunner,
+    HopperActorRunner,
+    PolicyRunner,
+    SB3Runner,
+    as_runner,
+    evaluate_runners,
+    same_input_actions,
+)
 
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 _PARQUET_MAGIC = b"PAR1"
@@ -868,12 +877,7 @@ def ros2_mcap(path, name, topic="/joint_states", source="Hardware", *, mapping=N
 
 def sb3(path, algo, env, name, seed, steps=1000):
     """Load a trusted local Stable-Baselines3 archive in a flat Box environment."""
-    from stable_baselines3 import PPO, SAC, TD3
-
-    model = {"ppo": PPO, "sac": SAC, "td3": TD3}[algo.lower()].load(path, device="cpu")
-    return record_gym(
-        env, lambda obs: model.predict(obs, deterministic=True)[0], name, seed, steps
-    )
+    return record_gym(env, SB3Runner(path, algo, device="cpu"), name, seed, steps)
 
 
 def skeleton(run, model_path, qpos):

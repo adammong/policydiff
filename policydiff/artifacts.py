@@ -669,6 +669,32 @@ def _check_episode(ep, prefix=""):
                         )
                     )
 
+    if generic and "same_input" in ep and action_dim is not None and isinstance(runs, list) and runs and isinstance(runs[0], dict) and isinstance(runs[0].get("frames"), list):
+        alt = ep["same_input"]
+        a_frames = runs[0]["frames"]
+        if (
+            not isinstance(alt, list)
+            or len(alt) != len(a_frames)
+            or any(
+                not isinstance(row, list)
+                or len(row) != action_dim
+                or any(
+                    not _is_number(v) or not isfinite(v)
+                    for v in row
+                )
+                for row in alt
+            )
+        ):
+            issues.append(
+                Issue(
+                    "invalid_same_input",
+                    "error",
+                    loc("same_input"),
+                    "Expected finite same_input actions matching run A frames",
+                    None,
+                )
+            )
+
     if "timestamps" in ep and ep["timestamps"] is not None:
         frame_lens = (
             {
