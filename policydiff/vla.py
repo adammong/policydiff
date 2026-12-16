@@ -14,7 +14,7 @@ import json
 import os
 from pathlib import Path
 
-from .recorder import Run
+from .recorder import FORMAT_VERSION, Run
 
 ACTION = "action"
 STATE = "observation.state"
@@ -206,7 +206,7 @@ def compare(policy_a, policy_b, output, *, env="libero", task="libero_spatial", 
     data = []
     for (suite, task_id, index, ep_seed), (a, out_a, _, text), (b, out_b, _, _) in zip(plan, *sides):
         run_a, run_b = a.data(out_a), b.data(out_b)
-        data.append(dict(task=f"{suite} {task_id}: {text}".strip().rstrip(":"), signals=a.schema,
+        data.append(dict(format=FORMAT_VERSION, task=f"{suite} {task_id}: {text}".strip().rstrip(":"), signals=a.schema,
                          seed=ep_seed, dt=1 / env_cfg.fps, runs=[run_a, run_b]))
     Path(output).write_text(json.dumps(data, allow_nan=False), encoding="utf8")
     return [

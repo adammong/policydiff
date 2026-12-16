@@ -1,0 +1,115 @@
+[
+  {
+    "format": 1,
+    "task": "Arm 3D",
+    "signals": [
+      ["elbow", "rail"],
+      ["elbow", "rail"]
+    ],
+    "seed": 3,
+    "dt": 0.02,
+    "model": {
+      "bodies": 3,
+      "parents": [0, 0, 1],
+      "geoms": [
+        {
+          "body": 1,
+          "kind": "box",
+          "size": [0.05, 0.02, 0.02],
+          "pos": [0.0, 0.0, 0.0],
+          "quat": [1.0, 0.0, 0.0, 0.0],
+          "color": [0.2, 0.5, 0.8, 1.0]
+        },
+        {
+          "body": 2,
+          "kind": "mesh",
+          "size": [0.1, 0.1, 0.1],
+          "pos": [0.0, 0.0, 0.0],
+          "quat": [1.0, 0.0, 0.0, 0.0],
+          "color": [0.8, 0.8, 0.85, 1.0],
+          "mesh": "0"
+        }
+      ],
+      "meshes": {
+        "0": {
+          "vertices": [0.0, 0.0, 0.0, 0.1, 0.0, 0.0, 0.0, 0.1, 0.0],
+          "faces": [0, 1, 2]
+        }
+      },
+      "joints": [
+        {
+          "name": "elbow",
+          "body": 1,
+          "unit": "rad",
+          "column": 0
+        },
+        {
+          "name": "rail",
+          "body": 2,
+          "unit": "m",
+          "column": 1
+        }
+      ],
+      "actionUnit": "rad",
+      "attribution": "Example arm model (MIT)"
+    },
+    "runs": [
+      {
+        "name": "Nominal",
+        "source": "Simulation",
+        "outcome": "Recorded",
+        "score": -0.2,
+        "frames": [
+          [-0.1, 0.0, 0.0, 0.1, 0.0, "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="],
+          [-0.1, 0.5, 0.1, 0.5, 0.1, null]
+        ],
+        "motion": {
+          "poses": [
+            [
+              [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+              [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+            ],
+            [
+              [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+              [0.0, 0.0, 0.0, 0.96891242, 0.0, 0.0, 0.24740396],
+              [0.96534082, 0.52736809, 0.0, 0.96891242, 0.0, 0.0, 0.24740396]
+            ]
+          ],
+          "qpos": [
+            [0.0, 0.0],
+            [0.5, 0.1]
+          ]
+        }
+      },
+      {
+        "name": "Delayed",
+        "source": "Simulation",
+        "outcome": "Recorded",
+        "score": -0.4,
+        "frames": [
+          [-0.2, 0.0, 0.0, 0.0, 0.0, null],
+          [-0.2, 0.3, 0.05, 0.4, 0.08, null]
+        ],
+        "motion": {
+          "poses": [
+            [
+              [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+              [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+              [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+            ],
+            [
+              [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+              [0.0, 0.0, 0.0, 0.98877108, 0.0, 0.0, 0.14943813],
+              [1.00310339, 0.31029621, 0.0, 0.98877108, 0.0, 0.0, 0.14943813]
+            ]
+          ],
+          "qpos": [
+            [0.0, 0.0],
+            [0.3, 0.05]
+          ]
+        }
+      }
+    ]
+  }
+]
