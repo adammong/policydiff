@@ -1015,3 +1015,6 @@ class TorchScriptRunner:
 def torchscript_runner(path, *, allow_torchscript=False, dtype=None):
     """Load a trusted TorchScript policy archive as a callable runner."""
     return TorchScriptRunner(path, allow_torchscript=allow_torchscript, dtype=dtype)
+
+
+from .tabular import csv_log, parquet_log, resample_samples, tabular  # noqa: E402, F401
