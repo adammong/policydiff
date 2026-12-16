@@ -1,16 +1,204 @@
 """Discover local artifacts and check their compatibility before comparing them."""
 
+from dataclasses import dataclass
+import difflib
 import io
 import json
+import math
 import pickle
+from statistics import median
 import zipfile
 from math import isfinite
 from pathlib import Path
 
 from .jax_checkpoints import is_orbax, is_pickle
+from .recorder import FORMAT_VERSION
 
 WEIGHTS = {".pt", ".pth", ".safetensors", ".npz", ".zip", ".onnx", ".msgpack"}
 DEMO = Path(__file__).with_name("episodes.json")
+
+
+@dataclass(frozen=True)
+class Issue:
+    code: str
+    severity: str
+    location: str
+    message: str
+    fix: dict | None = None
+
+    def to_dict(self):
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "location": self.location,
+            "message": self.message,
+            "fix": self.fix,
+        }
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _is_valid_dt(value):
+    return _is_number(value) and isfinite(value) and 0.00001 <= value <= 60
+
+
+def _join_loc(prefix, loc):
+    if not prefix:
+        return loc
+    if not loc:
+        return prefix
+    return f"{prefix}.{loc}"
+
+
+def _prefix_issues(issues, prefix):
+    if not prefix:
+        return list(issues)
+    return [
+        Issue(i.code, i.severity, _join_loc(prefix, i.location), i.message, i.fix)
+        for i in issues
+    ]
+
+
+def _first_timestamp(ep):
+    if not isinstance(ep, dict):
+        return None
+    ts = ep.get("timestamps")
+    if isinstance(ts, list) and ts and _is_number(ts[0]) and isfinite(ts[0]):
+        return ts[0]
+    runs = ep.get("runs")
+    if isinstance(runs, list) and runs and isinstance(runs[0], dict):
+        ts = runs[0].get("timestamps")
+        if isinstance(ts, list) and ts and _is_number(ts[0]) and isfinite(ts[0]):
+            return ts[0]
+    return None
+
+
+def _infer_dt_from_ep(ep):
+    candidates = []
+    if isinstance(ep.get("timestamps"), list):
+        candidates.append(ep["timestamps"])
+    if isinstance(ep.get("runs"), list):
+        for r in ep["runs"]:
+            if isinstance(r, dict) and isinstance(r.get("timestamps"), list):
+                candidates.append(r["timestamps"])
+    for ts in candidates:
+        if len(ts) >= 2 and all(_is_number(t) and isfinite(t) for t in ts):
+            diffs = [ts[i + 1] - ts[i] for i in range(len(ts) - 1)]
+            pos = [d for d in diffs if d > 0]
+            if pos:
+                med = median(pos)
+                if _is_valid_dt(med):
+                    return round(med, 6)
+    return None
+
+
+def check_timestamps(timestamps, *, dt=None, expected_len=None, location="timestamps"):
+    """Validate a sequence of frame timestamps and suggest resampling if irregular."""
+    issues = []
+    if not isinstance(timestamps, list):
+        return [
+            Issue(
+                "invalid_timestamps",
+                "error",
+                location,
+                "Timestamps must be a list of finite numbers",
+                None,
+            )
+        ]
+    if expected_len is not None and len(timestamps) != expected_len:
+        issues.append(
+            Issue(
+                "timestamps_length_mismatch",
+                "error",
+                location,
+                f"Timestamp count {len(timestamps)} differs from frame count {expected_len}",
+                None,
+            )
+        )
+    invalid = False
+    for i, t in enumerate(timestamps):
+        if not _is_number(t) or not isfinite(t):
+            issues.append(
+                Issue(
+                    "invalid_timestamps",
+                    "error",
+                    f"{location}[{i}]",
+                    f"Non-finite or invalid timestamp {t!r} at index {i}",
+                    None,
+                )
+            )
+            invalid = True
+    if invalid:
+        return issues
+    if len(timestamps) < 2:
+        fix = {"op": "resample", "dt": dt} if _is_valid_dt(dt) else None
+        issues.append(
+            Issue(
+                "irregular_timestamps",
+                "error",
+                location,
+                f"Expected at least 2 timestamps, got {len(timestamps)}",
+                fix,
+            )
+        )
+        return issues
+    diffs = [timestamps[i + 1] - timestamps[i] for i in range(len(timestamps) - 1)]
+    pos = [d for d in diffs if d > 0]
+    span_dt = (timestamps[-1] - timestamps[0]) / (len(timestamps) - 1)
+    if _is_valid_dt(dt):
+        target_dt = dt
+    elif pos and _is_valid_dt(median(pos)):
+        target_dt = round(median(pos), 6)
+    elif _is_valid_dt(span_dt):
+        target_dt = round(span_dt, 6)
+    else:
+        target_dt = 0.02
+    if any(d <= 0 for d in diffs):
+        issues.append(
+            Issue(
+                "irregular_timestamps",
+                "error",
+                location,
+                "Timestamps are not strictly increasing; resample to a uniform interval",
+                {"op": "resample", "dt": target_dt},
+            )
+        )
+        return issues
+    irregular = (
+        span_dt <= 0
+        or any(
+            abs(t - timestamps[0] - i * span_dt) > span_dt * 0.1
+            for i, t in enumerate(timestamps)
+        )
+        or any(abs(d - span_dt) > span_dt * 0.1 for d in diffs)
+    )
+    if irregular:
+        issues.append(
+            Issue(
+                "irregular_timestamps",
+                "error",
+                location,
+                f"Irregular timestamps (steps {min(diffs):.6g}s..{max(diffs):.6g}s, mean {span_dt:.6g}s); resample to uniform dt={target_dt:g}s",
+                {"op": "resample", "dt": target_dt},
+            )
+        )
+    elif _is_valid_dt(dt) and not math.isclose(span_dt, dt, rel_tol=0.05):
+        issues.append(
+            Issue(
+                "dt_mismatch",
+                "error",
+                location,
+                f"Timestamp interval {span_dt:.6g}s differs from declared dt={dt:g}s",
+                {"op": "resample", "dt": dt},
+            )
+        )
+    return issues
 
 
 def config(path):
@@ -89,57 +277,754 @@ def discover(source, wanted):
     return {kind: path}
 
 
-def validate(ep):
-    from .geometry import check_geometry
-    check_geometry(ep)
-    if not isinstance(ep["seed"], int) or not 0.00001 <= ep["dt"] <= 60:
-        raise ValueError("Expected integer seed and valid sampling interval")
-    generic = "signals" in ep
-    if generic:
-        groups = ep["signals"]
-        if (
-            not isinstance(ep.get("task"), str)
-            or len(groups) != 2
-            or any(
-                not isinstance(g, list)
-                or not g
-                or not all(isinstance(s, str) and s for s in g)
-                or len(set(g)) != len(g)
-                for g in groups
+def _is_finite_number(value):
+    return type(value) in (int, float) and isfinite(value)
+
+
+def check_format(ep):
+    if not isinstance(ep, dict):
+        raise ValueError("Expected episode object")
+    if "format" in ep:
+        fmt = ep["format"]
+        if type(fmt) is not int or fmt != FORMAT_VERSION:
+            raise ValueError(
+                f"Unsupported recording format version {fmt!r}; expected {FORMAT_VERSION}"
             )
-        ):
-            raise ValueError("Expected task and two groups of unique signal names")
-        width = sum(map(len, groups)) + 2
+
+
+def _valid_skeleton(skel, frames):
+    if not isinstance(skel, dict):
+        return False
+    parents = skel.get("parents")
+    poses = skel.get("poses")
+    if (
+        not isinstance(parents, list)
+        or len(parents) < 2
+        or any(type(p) is not int or not -1 <= p < i for i, p in enumerate(parents))
+        or not isinstance(poses, list)
+        or len(poses) != len(frames)
+        or any(
+            not isinstance(frame_poses, list)
+            or len(frame_poses) != len(parents)
+            or any(
+                not isinstance(pt, list)
+                or len(pt) != 3
+                or not all(_is_finite_number(c) for c in pt)
+                for pt in frame_poses
+            )
+            for frame_poses in poses
+        )
+    ):
+        return False
+    return True
+
+
+def _check_episode(ep, prefix=""):
+    from .geometry import geometry_issues
+
+    issues = []
+    if not isinstance(ep, dict):
+        return [
+            Issue(
+                "invalid_episode",
+                "error",
+                prefix or "episode",
+                "Episode must be a mapping",
+                None,
+            )
+        ]
+
+    def loc(field):
+        return _join_loc(prefix, field)
+
+    try:
+        check_format(ep)
+    except ValueError as exc:
+        issues.append(Issue("unsupported_format", "error", loc("format"), str(exc), None))
+
+    seed = ep.get("seed")
+    if "seed" not in ep or not _is_int(seed):
+        issues.append(
+            Issue(
+                "invalid_seed",
+                "error",
+                loc("seed"),
+                f"Expected integer seed, got {seed!r}",
+                None,
+            )
+        )
+
+    dt = ep.get("dt")
+    valid_dt = _is_valid_dt(dt)
+    if not valid_dt:
+        inferred = _infer_dt_from_ep(ep)
+        fix = {"op": "resample", "dt": inferred} if inferred is not None else None
+        issues.append(
+            Issue(
+                "invalid_dt",
+                "error",
+                loc("dt"),
+                f"Expected sampling interval dt in [1e-5, 60], got {dt!r}",
+                fix,
+            )
+        )
+
+    generic = "signals" in ep
+    width = None
+    action_dim = None
+    if generic:
+        if not isinstance(ep.get("task"), str):
+            issues.append(
+                Issue(
+                    "invalid_task",
+                    "error",
+                    loc("task"),
+                    f"Expected task name string, got {ep.get('task')!r}",
+                    None,
+                )
+            )
+        groups = ep["signals"]
+        if not isinstance(groups, list) or len(groups) != 2:
+            issues.append(
+                Issue(
+                    "invalid_signals",
+                    "error",
+                    loc("signals"),
+                    "Expected two signal groups [state_signals, action_signals]",
+                    None,
+                )
+            )
+        else:
+            valid_groups = True
+            for gi, g in enumerate(groups):
+                gname = "state" if gi == 0 else "action"
+                if not isinstance(g, list) or not g:
+                    valid_groups = False
+                    issues.append(
+                        Issue(
+                            "invalid_signals",
+                            "error",
+                            loc(f"signals[{gi}]"),
+                            f"Expected non-empty list of {gname} signal names",
+                            None,
+                        )
+                    )
+                else:
+                    seen = set()
+                    for si, s in enumerate(g):
+                        if not isinstance(s, str) or not s:
+                            issues.append(
+                                Issue(
+                                    "invalid_signal_name",
+                                    "error",
+                                    loc(f"signals[{gi}][{si}]"),
+                                    f"Signal name must be a non-empty string, got {s!r}",
+                                    None,
+                                )
+                            )
+                        elif s in seen:
+                            issues.append(
+                                Issue(
+                                    "duplicate_signal_name",
+                                    "error",
+                                    loc(f"signals[{gi}]"),
+                                    f"Duplicate {gname} signal name {s!r}",
+                                    None,
+                                )
+                            )
+                        else:
+                            seen.add(s)
+            if valid_groups:
+                width = len(groups[0]) + len(groups[1]) + 2
+            if isinstance(groups[1], list) and groups[1]:
+                action_dim = len(groups[1])
     else:
         width = 35
-    for run in ep["runs"]:
-        if not all(isinstance(run[key], str) for key in ("name", "source", "outcome")):
-            raise ValueError("Run metadata must be text")
-        if not isfinite(run["score"]) or len(run["frames"]) < 2:
-            raise ValueError("Expected finite score and at least two frames")
-        for i, row in enumerate(run["frames"]):
-            if not isinstance(row, list) or len(row) != width:
-                raise ValueError(f"Frame {i} expected {width} entries")
-            if generic and row[-1] is not None and not isinstance(row[-1], str):
-                raise ValueError("Expected base64 image or null")
-            for j, v in enumerate(row[:-1] if generic else row):
-                if not generic and 15 <= j < 18 and v is None:
-                    continue
-                if not isinstance(v, (float, int)) or not isfinite(v):
-                    raise ValueError(
-                        f"Non-finite or invalid value at frame {i}, column {j}"
+        action_dim = 3
+
+    runs = ep.get("runs")
+    if not isinstance(runs, list) or len(runs) not in (1, 2):
+        got = len(runs) if isinstance(runs, list) else type(runs).__name__
+        issues.append(
+            Issue(
+                "invalid_runs",
+                "error",
+                loc("runs"),
+                f"Expected 1 or 2 runs per episode, got {got}",
+                None,
+            )
+        )
+
+    if isinstance(runs, list):
+        for ri, run in enumerate(runs):
+            rloc = loc(f"runs[{ri}]")
+            if not isinstance(run, dict):
+                issues.append(
+                    Issue(
+                        "invalid_run",
+                        "error",
+                        rloc,
+                        "Run entry must be a mapping",
+                        None,
                     )
+                )
+                continue
+            for key in ("name", "source", "outcome"):
+                if key not in run or not isinstance(run[key], str):
+                    issues.append(
+                        Issue(
+                            "invalid_run_metadata",
+                            "error",
+                            f"{rloc}.{key}",
+                            f"Run {key!r} must be text",
+                            None,
+                        )
+                    )
+            if (
+                "score" not in run
+                or not _is_number(run["score"])
+                or not isfinite(run["score"])
+            ):
+                issues.append(
+                    Issue(
+                        "invalid_score",
+                        "error",
+                        f"{rloc}.score",
+                        f"Expected finite score, got {run.get('score')!r}",
+                        None,
+                    )
+                )
+            frames = run.get("frames")
+            if not isinstance(frames, list):
+                issues.append(
+                    Issue(
+                        "invalid_frames",
+                        "error",
+                        f"{rloc}.frames",
+                        "Expected frames list",
+                        None,
+                    )
+                )
+            else:
+                if len(frames) < 2:
+                    issues.append(
+                        Issue(
+                            "too_few_frames",
+                            "error",
+                            f"{rloc}.frames",
+                            f"Expected at least 2 frames, got {len(frames)}",
+                            None,
+                        )
+                    )
+                for fi, row in enumerate(frames):
+                    floc = f"{rloc}.frames[{fi}]"
+                    if not isinstance(row, list):
+                        issues.append(
+                            Issue(
+                                "frame_width_mismatch",
+                                "error",
+                                floc,
+                                f"Frame {fi} must be a list",
+                                None,
+                            )
+                        )
+                        continue
+                    if width is not None and len(row) != width:
+                        issues.append(
+                            Issue(
+                                "frame_width_mismatch",
+                                "error",
+                                floc,
+                                f"Frame {fi} expected {width} entries, got {len(row)}",
+                                None,
+                            )
+                        )
+                    if generic and row:
+                        if (
+                            (width is None or len(row) == width)
+                            and row[-1] is not None
+                            and not isinstance(row[-1], str)
+                        ):
+                            issues.append(
+                                Issue(
+                                    "invalid_image",
+                                    "error",
+                                    f"{floc}[{len(row) - 1}]",
+                                    f"Expected base64 image string or null, got {type(row[-1]).__name__}",
+                                    None,
+                                )
+                            )
+                    if generic:
+                        if width is not None and len(row) == width:
+                            num_cols = row[:-1]
+                        elif row and (row[-1] is None or isinstance(row[-1], str)):
+                            num_cols = row[:-1]
+                        else:
+                            num_cols = row
+                    else:
+                        num_cols = row
+                    for ci, v in enumerate(num_cols):
+                        if not generic and 15 <= ci < 18 and v is None:
+                            continue
+                        if not _is_number(v) or not isfinite(v):
+                            issues.append(
+                                Issue(
+                                    "non_finite_value",
+                                    "error",
+                                    f"{floc}[{ci}]",
+                                    f"Non-finite or invalid value {v!r} at frame {fi}, column {ci}",
+                                    None,
+                                )
+                            )
+                if "timestamps" in run and run["timestamps"] is not None:
+                    issues.extend(
+                        check_timestamps(
+                            run["timestamps"],
+                            dt=dt if valid_dt else None,
+                            expected_len=len(frames),
+                            location=f"{rloc}.timestamps",
+                        )
+                    )
+                if run.get("skeleton") is not None and not _valid_skeleton(run["skeleton"], frames):
+                    issues.append(Issue("invalid_skeleton", "error", f"{rloc}.skeleton", "Invalid skeleton", None))
+                if "alt_actions" in run and run["alt_actions"] is not None:
+                    alt = run["alt_actions"]
+                    if not isinstance(alt, list):
+                        issues.append(
+                            Issue(
+                                "invalid_alt_actions",
+                                "error",
+                                f"{rloc}.alt_actions",
+                                "alt_actions must be a list",
+                                None,
+                            )
+                        )
+                    else:
+                        if len(alt) != len(frames):
+                            issues.append(
+                                Issue(
+                                    "alt_actions_length_mismatch",
+                                    "error",
+                                    f"{rloc}.alt_actions",
+                                    f"alt_actions length {len(alt)} differs from frame count {len(frames)}",
+                                    None,
+                                )
+                            )
+                        for fi, entry in enumerate(alt):
+                            if entry is None:
+                                continue
+                            if not isinstance(entry, list):
+                                issues.append(
+                                    Issue(
+                                        "alt_actions_width_mismatch",
+                                        "error",
+                                        f"{rloc}.alt_actions[{fi}]",
+                                        f"alt_actions[{fi}] must be a list of {action_dim if action_dim is not None else 'action'} numeric values",
+                                        None,
+                                    )
+                                )
+                                continue
+                            if action_dim is not None and len(entry) != action_dim:
+                                issues.append(
+                                    Issue(
+                                        "alt_actions_width_mismatch",
+                                        "error",
+                                        f"{rloc}.alt_actions[{fi}]",
+                                        f"alt_actions[{fi}] has {len(entry)} entries, expected {action_dim}",
+                                        None,
+                                    )
+                                )
+                            for ai, v in enumerate(entry):
+                                if not _is_number(v) or not isfinite(v):
+                                    issues.append(
+                                        Issue(
+                                            "alt_actions_non_finite",
+                                            "error",
+                                            f"{rloc}.alt_actions[{fi}][{ai}]",
+                                            f"Non-finite or invalid value {v!r} in alt_actions[{fi}][{ai}]",
+                                            None,
+                                        )
+                                    )
+        if len(runs) == 2 and all(isinstance(r, dict) for r in runs):
+            ts_a, ts_b = runs[0].get("timestamps"), runs[1].get("timestamps")
+            if (
+                isinstance(ts_a, list)
+                and ts_a
+                and _is_number(ts_a[0])
+                and isfinite(ts_a[0])
+                and isinstance(ts_b, list)
+                and ts_b
+                and _is_number(ts_b[0])
+                and isfinite(ts_b[0])
+            ):
+                tol = dt * 0.5 if valid_dt else 0.0
+                if abs(ts_a[0] - ts_b[0]) > tol:
+                    issues.append(
+                        Issue(
+                            "time_origin_mismatch",
+                            "warning",
+                            loc("runs"),
+                            f"Run start timestamps differ ({ts_a[0]:g}s vs {ts_b[0]:g}s)",
+                            {"op": "align_lag"},
+                        )
+                    )
+
+    if "timestamps" in ep and ep["timestamps"] is not None:
+        frame_lens = (
+            {
+                len(r["frames"])
+                for r in runs
+                if isinstance(r, dict) and isinstance(r.get("frames"), list)
+            }
+            if isinstance(runs, list)
+            else set()
+        )
+        exp_len = next(iter(frame_lens)) if len(frame_lens) == 1 else None
+        issues.extend(
+            check_timestamps(
+                ep["timestamps"],
+                dt=dt if valid_dt else None,
+                expected_len=exp_len,
+                location=loc("timestamps"),
+            )
+        )
+
+    issues.extend(_prefix_issues(geometry_issues(ep), prefix))
+    return issues
+
+
+def check(ep):
+    """Collect every validation issue in an episode dict or list of episodes."""
+    if isinstance(ep, list):
+        if not ep:
+            return [
+                Issue(
+                    "empty_trace",
+                    "error",
+                    "episodes",
+                    "Empty trace: expected at least one episode",
+                    None,
+                )
+            ]
+        issues = []
+        seen_keys = set()
+        run_counts = set()
+        for i, item in enumerate(ep):
+            prefix = f"episodes[{i}]"
+            issues.extend(_check_episode(item, prefix=prefix))
+            if isinstance(item, dict):
+                if (
+                    "seed" in item
+                    and _is_int(item["seed"])
+                    and (item.get("task") is None or isinstance(item.get("task"), str))
+                ):
+                    key = (item.get("task"), item["seed"])
+                    if key in seen_keys:
+                        issues.append(
+                            Issue(
+                                "duplicate_episode_key",
+                                "error",
+                                prefix,
+                                f"Duplicate task and seed {key!r}",
+                                None,
+                            )
+                        )
+                    else:
+                        seen_keys.add(key)
+                runs = item.get("runs")
+                if isinstance(runs, list) and len(runs) in (1, 2):
+                    if run_counts and len(runs) not in run_counts:
+                        issues.append(
+                            Issue(
+                                "inconsistent_run_count",
+                                "error",
+                                f"{prefix}.runs",
+                                f"Episode has {len(runs)} run(s), expected {next(iter(run_counts))}",
+                                None,
+                            )
+                        )
+                    run_counts.add(len(runs))
+        return issues
+    return _check_episode(ep)
+
+
+def _check_signal_pair(sa, sb, group_idx, prefix=""):
+    loc = _join_loc(prefix, f"signals[{group_idx}]")
+    gname = "state" if group_idx == 0 else "action"
+    if sa == sb:
+        return []
+    if len(sa) == len(sb) and set(sa) == set(sb):
+        return [
+            Issue(
+                "signal_order_mismatch",
+                "error",
+                loc,
+                f"{gname.title()} signals match in name but differ in order: a={sa}, b={sb}",
+                {"op": "reorder"},
+            )
+        ]
+    set_a, set_b = set(sa), set(sb)
+    only_a = [s for s in sa if s not in set_b]
+    only_b = [s for s in sb if s not in set_a]
+    remaining_a = list(only_a)
+    renames = {}
+    issues = []
+    for name_b in only_b:
+        matches = difflib.get_close_matches(name_b, remaining_a, n=1, cutoff=0.6)
+        if matches:
+            target = matches[0]
+            remaining_a.remove(target)
+            renames[name_b] = target
+            issues.append(
+                Issue(
+                    "signal_name_mismatch",
+                    "error",
+                    loc,
+                    f"{gname.title()} signal {name_b!r} in b does not match a; did you mean {target!r}?",
+                    {"op": "rename", "from": name_b, "to": target},
+                )
+            )
+        else:
+            issues.append(
+                Issue(
+                    "signal_name_mismatch",
+                    "error",
+                    loc,
+                    f"Extra {gname} signal {name_b!r} in b not present in a",
+                    None,
+                )
+            )
+    for name_a in remaining_a:
+        issues.append(
+            Issue(
+                "signal_name_mismatch",
+                "error",
+                loc,
+                f"Missing {gname} signal {name_a!r} from a in b",
+                None,
+            )
+        )
+    if renames:
+        renamed_b = [renames.get(s, s) for s in sb]
+        if len(renamed_b) == len(sa) and set(renamed_b) == set(sa) and renamed_b != sa:
+            issues.append(
+                Issue(
+                    "signal_order_mismatch",
+                    "error",
+                    loc,
+                    f"{gname.title()} signals would still differ in order after renaming",
+                    {"op": "reorder"},
+                )
+            )
+    if not issues:
+        issues.append(
+            Issue(
+                "signal_name_mismatch",
+                "error",
+                loc,
+                f"{gname.title()} signals differ between a and b",
+                None,
+            )
+        )
+    return issues
+
+
+def _check_pair_compat(a, b, prefix=""):
+    issues = []
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return issues
+
+    def loc(field):
+        return _join_loc(prefix, field)
+
+    if ("signals" in a) != ("signals" in b):
+        issues.append(
+            Issue(
+                "format_mismatch",
+                "error",
+                prefix or "pair",
+                "Cannot pair a generic recording (with signals) and a Hopper recording (without signals)",
+                None,
+            )
+        )
+
+    dt_a, dt_b = a.get("dt"), b.get("dt")
+    if _is_valid_dt(dt_a) and _is_valid_dt(dt_b) and dt_a != dt_b:
+        issues.append(
+            Issue(
+                "dt_mismatch",
+                "error",
+                loc("dt"),
+                f"Sampling interval differs: a has dt={dt_a}s, b has dt={dt_b}s",
+                {"op": "resample", "dt": dt_a},
+            )
+        )
+
+    if "signals" in a and "signals" in b:
+        ga, gb = a["signals"], b["signals"]
+        if (
+            isinstance(ga, list)
+            and len(ga) == 2
+            and isinstance(gb, list)
+            and len(gb) == 2
+            and all(
+                isinstance(g, list) and all(isinstance(s, str) for s in g)
+                for g in ga + gb
+            )
+        ):
+            for gi in (0, 1):
+                issues.extend(_check_signal_pair(ga[gi], gb[gi], gi, prefix))
+
+    ma, mb = a.get("model"), b.get("model")
+    if ma != mb:
+        if ma is None or mb is None:
+            msg = "Model geometry is attached to only one side of the pair"
+        elif isinstance(ma, dict) and isinstance(mb, dict):
+            diff_keys = sorted(
+                k for k in ma.keys() | mb.keys() if ma.get(k) != mb.get(k)
+            )
+            msg = f"Model geometry differs between a and b ({', '.join(diff_keys)})"
+        else:
+            msg = "Model geometry differs between a and b"
+        issues.append(Issue("geometry_mismatch", "error", loc("model"), msg, None))
+
+    t0_a, t0_b = _first_timestamp(a), _first_timestamp(b)
+    if t0_a is not None and t0_b is not None:
+        ref_dt = dt_a if _is_valid_dt(dt_a) else (dt_b if _is_valid_dt(dt_b) else 0.0)
+        if abs(t0_a - t0_b) > ref_dt * 0.5:
+            issues.append(
+                Issue(
+                    "time_origin_mismatch",
+                    "warning",
+                    loc("timestamps"),
+                    f"Start timestamps differ between a ({t0_a:g}s) and b ({t0_b:g}s)",
+                    {"op": "align_lag"},
+                )
+            )
+
+    return issues
+
+
+def _check_pair_lists(a, b, *, check_items=True):
+    issues = []
+    list_a = [a] if isinstance(a, dict) else a
+    list_b = [b] if isinstance(b, dict) else b
+    if not isinstance(list_a, list):
+        issues.append(
+            Issue("invalid_trace", "error", "a", "Expected episode or list of episodes on side a", None)
+        )
+    if not isinstance(list_b, list):
+        issues.append(
+            Issue("invalid_trace", "error", "b", "Expected episode or list of episodes on side b", None)
+        )
+    if issues:
+        return issues
+    if not list_a:
+        issues.append(Issue("empty_trace", "error", "a", "Empty trace on side a", None))
+    if not list_b:
+        issues.append(Issue("empty_trace", "error", "b", "Empty trace on side b", None))
+
+    maps = {}
+    for side, items in (("a", list_a), ("b", list_b)):
+        key_map = {}
+        for i, ep in enumerate(items):
+            prefix = f"{side}[{i}]"
+            if check_items:
+                issues.extend(_check_episode(ep, prefix=prefix))
+            if (
+                isinstance(ep, dict)
+                and "seed" in ep
+                and _is_int(ep["seed"])
+                and (ep.get("task") is None or isinstance(ep.get("task"), str))
+            ):
+                key = (ep.get("task"), ep["seed"])
+                if key in key_map:
+                    issues.append(
+                        Issue(
+                            "duplicate_episode_key",
+                            "error",
+                            prefix,
+                            f"Duplicate task and seed {key!r} in {side}",
+                            None,
+                        )
+                    )
+                else:
+                    key_map[key] = (i, ep)
+        maps[side] = key_map
+
+    map_a, map_b = maps["a"], maps["b"]
+    for key, (idx_a, _) in map_a.items():
+        if key not in map_b:
+            issues.append(
+                Issue(
+                    "unmatched_episode_key",
+                    "error",
+                    f"a[{idx_a}]",
+                    f"Episode {key!r} present in a but missing in b",
+                    None,
+                )
+            )
+    for key, (idx_b, _) in map_b.items():
+        if key not in map_a:
+            issues.append(
+                Issue(
+                    "unmatched_episode_key",
+                    "error",
+                    f"b[{idx_b}]",
+                    f"Episode {key!r} present in b but missing in a",
+                    None,
+                )
+            )
+    for key, (_, ep_a) in map_a.items():
+        if key in map_b:
+            _, ep_b = map_b[key]
+            pair_prefix = (
+                f"pair[{key[0]!r},{key[1]}]"
+                if key[0] is not None
+                else f"pair[seed={key[1]}]"
+            )
+            issues.extend(_check_pair_compat(ep_a, ep_b, prefix=pair_prefix))
+    return issues
+
+
+def check_pair(a, b):
+    """Collect every validation and compatibility issue across a pair of episodes or episode lists."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        issues = []
+        issues.extend(_check_episode(a, prefix="a"))
+        issues.extend(_check_episode(b, prefix="b"))
+        key_a = (a.get("task"), a.get("seed"))
+        key_b = (b.get("task"), b.get("seed"))
+        if key_a != key_b:
+            issues.append(
+                Issue(
+                    "unmatched_episode_key",
+                    "error",
+                    "pair",
+                    f"Episode task/seed keys differ: a={key_a!r}, b={key_b!r}",
+                    None,
+                )
+            )
+        issues.extend(_check_pair_compat(a, b, prefix=""))
+        return issues
+    return _check_pair_lists(a, b, check_items=True)
+
+
+def validate(ep):
+    for issue in check(ep):
+        if issue.severity == "error":
+            raise ValueError(issue.message)
 
 
 def traces(path, count):
     data = json.loads(path.read_text(encoding="utf8"))
     if isinstance(data, dict):
         data = [data]
-    if not data:
+    if not isinstance(data, list) or not data:
         raise ValueError("Empty trace")
     result = {}
     for ep in data:
-        if len(ep["runs"]) != count:
+        if not isinstance(ep, dict) or not isinstance(ep.get("runs"), list) or len(ep["runs"]) != count:
             raise ValueError(
                 f"Expected {count} run(s) per episode in {path}. Use one paired file or two single-run files."
             )
@@ -156,15 +1041,14 @@ def paired(paths):
     if len(paths) == 1:
         return list(left.values())
     right = traces(paths[1], 1)
-    if left.keys() != right.keys():
-        raise ValueError("Task and seed sets must match")
+    for issue in _check_pair_lists(
+        list(left.values()), list(right.values()), check_items=False
+    ):
+        if issue.severity == "error":
+            raise ValueError(issue.message)
     pairs = []
     for key, a in left.items():
         b = right[key]
-        if a.get("model") != b.get("model"):
-            raise ValueError(f"Model geometry differs at {key}")
-        if a["dt"] != b["dt"] or a.get("signals") != b.get("signals"):
-            raise ValueError(f"Sampling interval or signal order differs at {key}")
         if "signals" not in a:
             # Each file's alternate predictions may belong to an unrelated actor.
             for run in a["runs"] + b["runs"]:

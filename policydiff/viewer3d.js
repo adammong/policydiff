@@ -1,6 +1,7 @@
 // One persistent WebGL context per viewport. Layout changes reuse the contexts.
 const modelView = (() => {
-  const T = window.THREE,
+  const $ = (id) => document.getElementById(id),
+    T = window.THREE,
     pool = [],
     active = [];
   let azimuth,
