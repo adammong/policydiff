@@ -344,11 +344,50 @@ policydiff serve skeleton.json
 - **MuJoCo**. Drag either 3D view in the skeleton example to orbit both. `policydiff.adapters.skeleton(run, model_path, qpos)` takes MJCF or MuJoCo-compatible URDF and one full qpos vector per frame in the compiled model order. It draws body origins and parent links, centered on the first body. Fixed links may be fused by MuJoCo. This view omits meshes. The original Hopper overlay and same-input mode use the specialized demo format.
 - **MuJoCo Playground and MJX**. See [MuJoCo Playground and MJX](#mujoco-playground-and-mjx) below.
 - **Gymnasium and Stable-Baselines3**. Install `python -m pip install '.[sb3]'`. Use `from policydiff.adapters import sb3` then `a = sb3('baseline.zip', 'ppo', env, 'Baseline', seed=42)`, or wrap checkpoints with `policydiff.SB3Runner(path, 'ppo')` for `record_gym` and `evaluate_runners`. Repeat for B and call save with the environment control interval. Only load trusted checkpoints. Supports PPO, SAC and TD3 for flat Box observations and actions with deterministic predictions. Supply the same preprocessing and wrappers used during training. For other actors use `policydiff.record_gym(env, predict, name, seed)`.
-- **LeRobot and ROS 2**. Install `python -m pip install '.[logs]'`. Use `from policydiff.adapters import lerobot, ros2_mcap`. Call `a, dt = lerobot('part.parquet', 0, 'A')` on a single shard with timestamp, episode_index, observation.state and action columns. Or call `a, dt = ros2_mcap('a.mcap', 'A')` for CDR JointState data on /joint_states with position and effort arrays. Effort is a measured signal displayed in Actions, not a command. Neither adapter decodes videos. Use two matching runs and verify intervals and time origins before saving. Irregular logs need external resampling.
+- **LeRobot and ROS 2**. Install `python -m pip install '.[logs]'`. Use `from policydiff.adapters import lerobot, ros2_mcap, ros2_mcap_topics`. Call `a, dt = lerobot('part.parquet', 0, 'A')` on a single shard with timestamp, episode_index, observation.state and action columns. Or call `a, dt = ros2_mcap('a.mcap', 'A')` for CDR JointState data on `/joint_states` with position and effort arrays (effort is a measured signal displayed in Actions, not a command), or pass `state` and `action` topic mappings for multi-topic MCAP logs — see [ROS 2 MCAP topics](#ros-2-mcap-topics) below. Neither adapter decodes videos. Use two matching runs and verify intervals and time origins before saving.
 - **ROS 1 `.bag` and ROS 2 `.db3` bags**. Install `python -m pip install '.[ros]'` (no ROS installation required). Use `from policydiff.adapters import rosbag` (or the `ros1_bag` and `ros2_db3` aliases). Call `a, dt = rosbag('run.bag', 'A')` on a ROS 1 `.bag` file, a ROS 2 sqlite3 bag directory, or a `.db3` file to read `sensor_msgs/msg/JointState` messages on `/joint_states` (or another `topic`). Positions map to state signals and efforts map to `<joint> effort` action signals, matching `ros2_mcap`; pass `action='velocity'` or `action='auto'` when effort is absent. Verify matching signal schemas, intervals, and time origins before saving; irregular logs need external resampling.
 - **HDF5 datasets (robomimic, ALOHA, LIBERO)**. Install `python -m pip install '.[hdf5]'`. Use `from policydiff.adapters import hdf5, hdf5_episodes`. `hdf5_episodes('demos.hdf5')` lists available episodes (`demo_0`, `demo_1`, ... for robomimic/LIBERO; `/` for single-episode ALOHA files). Call `a, dt = hdf5('demos.hdf5', 'A', demo='demo_0')` to auto-detect robomimic/LIBERO (`data/demo_<N>/obs/*`, `actions`, optional `rewards`, inferring `dt` from `data.attrs["env_args"]` `control_freq`) or ALOHA (`/observations/qpos`, optional `qvel`/`effort`, `/action`, optional `/rewards`, using `dt` or file `dt`/`fps` attributes). Camera/uint8 image tensors are skipped automatically; only numeric 1D/2D low-dim vectors are loaded. Pass `obs_keys`, `action_key`, or `dt` to filter signals or override defaults, then save matching runs with `policydiff.save`.
 - **Isaac Lab**. Call `policydiff.adapters.isaac_sample(run, env, actions, index=0)` before stepping a batched scene with a robot articulation. This hook expects joint_names and joint_pos. It has not been verified on an Isaac installation. For exported TorchScript `policy.pt` files from Isaac Lab, `legged_gym` or RSL-RL, see [TorchScript policies](#torchscript-policies).
 - **Sim-to-real**. Use `policydiff.adapters.tracking(a, b, 'Joint 1 (rad)', dt, max_shift=20)` on aligned runs to estimate B's lag in seconds and compare raw and shifted RMSE. This searches whole-sample shifts on a fixed interior window. Periodic signals can have ambiguous matches. The estimate alone does not identify the cause of a delay.
+
+### ROS 2 MCAP topics
+
+Use `ros2_mcap_topics` (or pass `state` and `action` kwargs to `ros2_mcap`) to combine multiple ROS 2 topics from an MCAP recording onto a synchronized clock:
+
+```python
+from policydiff import save
+from policydiff.adapters import ros2_mcap_topics
+
+a, dt = ros2_mcap_topics(
+    "run_a.mcap",
+    "Baseline",
+    state=[
+        "/joint_states:position",
+        "/odom:pose.position",
+        "/tf:ee_link.translation",
+        "/wrench:force",
+    ],
+    action=[
+        "/joint_trajectory:positions",
+        {"topic": "/cmd", "field": "data", "prefix": "cmd"},
+    ],
+    rate_hz=50,
+)
+```
+
+Supported ROS 2 message types:
+
+| Message type | Extractable fields (`topic:field`) | Default signal naming |
+| --- | --- | --- |
+| `sensor_msgs/msg/JointState` | `position`, `velocity`, `effort` (omit field for all populated) | `<joint>`, `<joint> velocity`, `<joint> effort` |
+| `trajectory_msgs/msg/JointTrajectory` | `positions`, `velocities`, `effort`/`efforts`, `accelerations`, or `points[k].<field>` | `<joint>`, `<joint> velocity`, `<joint> effort` |
+| `std_msgs/msg/Float64MultiArray`, `std_msgs/msg/Float32MultiArray` | `data`, `data[i]`, `data[start:stop]` | `<topic>[i]` (or custom `prefix` / `names`) |
+| `nav_msgs/msg/Odometry` | `pose`, `twist`, `pose.position`, `pose.orientation`, `twist.linear`, `twist.angular`, full `pose.pose.*`/`twist.twist.*`, or single axis | `<topic>.pose.position.{x,y,z}`, `<topic>.pose.orientation.{x,y,z,w}`, `<topic>.twist.linear.{x,y,z}`, `<topic>.twist.angular.{x,y,z}` |
+| `tf2_msgs/msg/TFMessage` | `translation`, `rotation`, `<child_frame_id>`, `<child_frame_id>.translation`, `<child_frame_id>.rotation`, or single axis | `<child_frame_id>.translation.{x,y,z}`, `<child_frame_id>.rotation.{x,y,z,w}` |
+| `geometry_msgs/msg/WrenchStamped`, `geometry_msgs/msg/Wrench` | `force`, `torque`, or single axis (`force.z`, `torque.x`, ...) | `<topic>.force.{x,y,z}`, `<topic>.torque.{x,y,z}` |
+
+- **Field specs and mappings**. Pass a string (`"/odom:pose.position"`), a list of strings/dicts, a topic-keyed dict (`{"/joint_states": ["position", "velocity"], "/odom": "pose.position"}`), a prefix-keyed dict (`{"ft": "/wrench:force"}`), or a structured dict with `topic` plus optional `field`, `prefix`, `names` (for multi-arrays), `joints` (for `JointState`/`JointTrajectory`), `frames` (for `TFMessage`), and `point_index` (for `JointTrajectory`).
+- **Clock synchronization**. With `rate_hz=None`, frames sample on `clock_topic` (default: the first `state` topic) using latest-value hold for all other topics, starting once every mapped topic has published; the reference clock must be regular. Pass `rate_hz` (for example `rate_hz=50`) to resample irregular or multi-rate streams onto a fixed `1 / rate_hz` grid with latest-value hold.
 
 ## MuJoCo Playground and MJX
 
