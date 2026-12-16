@@ -179,66 +179,206 @@ def bind_recordings(episodes, path, *, action_unit=None, packages=None, xacro_ar
     return episodes
 
 
-def check_geometry(ep):
-    """Reject inconsistent kinematics before export or comparison."""
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_finite_number(value):
     from math import isfinite
 
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+
+
+def geometry_issues(ep):
+    """Collect every kinematics / model geometry problem as Issue instances."""
+    from .artifacts import Issue
+
+    issues = []
+    if not isinstance(ep, dict):
+        return issues
     m = ep.get("model")
     if m is None:
-        return
+        return issues
     if not isinstance(m, dict):
-        raise ValueError("Invalid model layout")
+        return [
+            Issue(
+                "geometry_invalid_layout",
+                "error",
+                "model",
+                "Model metadata must be a mapping",
+                None,
+            )
+        ]
     n = m.get("bodies")
     parents = m.get("parents")
     geoms = m.get("geoms")
     joints = m.get("joints")
+    valid_n = _is_int(n) and n >= 2
     if (
-        type(n) is not int
-        or n < 2
+        not valid_n
         or not isinstance(parents, list)
         or len(parents) != n
         or not isinstance(geoms, list)
         or not geoms
-        or not isinstance(joints, list)
     ):
-        raise ValueError("Invalid model layout")
-    for i, b in enumerate(parents):
-        if type(b) != int or not 0 <= b < max(i, 1):
-            raise ValueError("Invalid body hierarchy")
-    for part in geoms + joints:
-        if not isinstance(part, dict) or type(part.get("body")) != int or not 0 < part["body"] < n:
-            raise ValueError("Invalid body index")
-    for joint in joints:
-        if (
-            joint.get("unit") not in ("rad", "m")
-            or type(joint.get("column")) != int
-            or joint["column"] < 0
-        ):
-            raise ValueError("Invalid joint descriptor")
-    for r in ep["runs"]:
-        motion = r.get("motion") if isinstance(r, dict) else None
+        issues.append(
+            Issue(
+                "geometry_invalid_layout",
+                "error",
+                "model",
+                "Invalid model layout",
+                None,
+            )
+        )
+    if isinstance(parents, list):
+        for i, b in enumerate(parents):
+            if not _is_int(b) or not 0 <= b < max(i, 1):
+                issues.append(
+                    Issue(
+                        "geometry_invalid_hierarchy",
+                        "error",
+                        f"model.parents[{i}]",
+                        "Invalid body hierarchy",
+                        None,
+                    )
+                )
+    if isinstance(geoms, list) and valid_n:
+        for i, part in enumerate(geoms):
+            if not isinstance(part, dict) or not _is_int(part.get("body")) or not 0 < part["body"] < n:
+                issues.append(
+                    Issue(
+                        "geometry_invalid_body_index",
+                        "error",
+                        f"model.geoms[{i}]",
+                        "Invalid body index",
+                        None,
+                    )
+                )
+    valid_joints = []
+    if not isinstance(joints, list):
+        issues.append(
+            Issue(
+                "geometry_invalid_layout",
+                "error",
+                "model.joints",
+                "Invalid model layout",
+                None,
+            )
+        )
+    else:
+        for i, joint in enumerate(joints):
+            if not isinstance(joint, dict):
+                issues.append(
+                    Issue(
+                        "geometry_invalid_joint",
+                        "error",
+                        f"model.joints[{i}]",
+                        "Invalid joint descriptor",
+                        None,
+                    )
+                )
+                continue
+            if valid_n and (not _is_int(joint.get("body")) or not 0 < joint["body"] < n):
+                issues.append(
+                    Issue(
+                        "geometry_invalid_body_index",
+                        "error",
+                        f"model.joints[{i}]",
+                        "Invalid body index",
+                        None,
+                    )
+                )
+            if (
+                joint.get("unit") not in ("rad", "m")
+                or not _is_int(joint.get("column"))
+                or joint["column"] < 0
+            ):
+                issues.append(
+                    Issue(
+                        "geometry_invalid_joint",
+                        "error",
+                        f"model.joints[{i}]",
+                        "Invalid joint descriptor",
+                        None,
+                    )
+                )
+            else:
+                valid_joints.append(joint)
+    runs = ep.get("runs")
+    if not isinstance(runs, list):
+        return issues
+    for ri, r in enumerate(runs):
+        if not isinstance(r, dict):
+            continue
+        motion = r.get("motion")
         if (
             not isinstance(motion, dict)
             or not isinstance(motion.get("poses"), list)
             or not isinstance(motion.get("qpos"), list)
-            or not isinstance(r.get("frames"), list)
         ):
-            raise ValueError("Missing run motion for model")
-        if len(motion["poses"]) != len(r["frames"]) or len(motion["qpos"]) != len(
-            r["frames"]
+            issues.append(
+                Issue(
+                    "geometry_missing_motion",
+                    "error",
+                    f"runs[{ri}].motion",
+                    "Missing or invalid motion data",
+                    None,
+                )
+            )
+            continue
+        frames = r.get("frames")
+        if isinstance(frames, list) and (
+            len(motion["poses"]) != len(frames) or len(motion["qpos"]) != len(frames)
         ):
-            raise ValueError("Number of poses differs from frame count")
-        for pose, q in zip(motion["poses"], motion["qpos"]):
-            if not isinstance(pose, list) or len(pose) != n or any(
-                not isinstance(p, list)
-                or len(p) != 7
-                or not all(type(c) in (int, float) and isfinite(c) for c in p)
-                for p in pose
+            issues.append(
+                Issue(
+                    "geometry_pose_count_mismatch",
+                    "error",
+                    f"runs[{ri}].motion",
+                    "Number of poses differs from frame count",
+                    None,
+                )
+            )
+        for fi, pose in enumerate(motion["poses"]):
+            if valid_n and (
+                not isinstance(pose, list)
+                or len(pose) != n
+                or any(
+                    not isinstance(p, list)
+                    or len(p) != 7
+                    or not all(_is_finite_number(x) for x in p)
+                    for p in pose
+                )
             ):
-                raise ValueError("Invalid body pose")
+                issues.append(
+                    Issue(
+                        "geometry_invalid_pose",
+                        "error",
+                        f"runs[{ri}].motion.poses[{fi}]",
+                        "Invalid body pose",
+                        None,
+                    )
+                )
+        for fi, q in enumerate(motion["qpos"]):
             if (
                 not isinstance(q, list)
-                or not all(type(c) in (int, float) and isfinite(c) for c in q)
-                or any(j["column"] >= len(q) for j in joints)
+                or not all(_is_finite_number(x) for x in q)
+                or any(j["column"] >= len(q) for j in valid_joints)
             ):
-                raise ValueError("Invalid joint position vector")
+                issues.append(
+                    Issue(
+                        "geometry_invalid_qpos",
+                        "error",
+                        f"runs[{ri}].motion.qpos[{fi}]",
+                        "Invalid joint position vector",
+                        None,
+                    )
+                )
+    return issues
+
+
+def check_geometry(ep):
+    """Reject inconsistent kinematics before export or comparison."""
+    for issue in geometry_issues(ep):
+        if issue.severity == "error":
+            raise ValueError(issue.message)
