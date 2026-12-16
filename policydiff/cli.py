@@ -352,6 +352,66 @@ def main():
     pg.add_argument("--names", nargs=2, default=None, metavar=("A", "B"))
     pg.add_argument("--observations", action="store_true", help="Also record observations")
     pg.add_argument("--no-model", action="store_true", help="Skip 3D geometry")
+    tab = cmd.add_parser(
+        "tabular", help="Convert CSV or Parquet logs to PolicyDiff JSON"
+    )
+    tab.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        help="Input CSV/Parquet and output JSON (or two inputs and output JSON; or pass -o/--output)",
+    )
+    tab.add_argument(
+        "-o", "--output", type=Path, help="Output PolicyDiff JSON file"
+    )
+    tab.add_argument("--time", required=True, metavar="COL", help="Timestamp column name")
+    tab.add_argument(
+        "--state",
+        required=True,
+        action="append",
+        metavar="COLS",
+        help="State column names or globs (comma-separated or repeated)",
+    )
+    tab.add_argument(
+        "--action",
+        required=True,
+        action="append",
+        metavar="COLS",
+        help="Action column names or globs (comma-separated or repeated)",
+    )
+    tab.add_argument("--reward", metavar="COL", help="Optional reward column name")
+    tab.add_argument("--episode", metavar="COL", help="Optional episode grouping column")
+    tab.add_argument("--seed", metavar="COL", help="Optional integer seed column")
+    tab.add_argument(
+        "--dt",
+        type=float,
+        help="Target sample interval in seconds (resamples onto uniform grid)",
+    )
+    tab.add_argument(
+        "--resample-irregular",
+        action="store_true",
+        help="Resample irregular timestamps onto a uniform interval",
+    )
+    tab.add_argument(
+        "--format",
+        choices=["csv", "parquet"],
+        help="Explicit input format (default: infer from extension)",
+    )
+    tab.add_argument(
+        "--delimiter",
+        help="CSV field delimiter (default: ',' for .csv, tab for .tsv)",
+    )
+    tab.add_argument("--task", default="Robot", help="Task name stored in the output")
+    tab.add_argument(
+        "--name",
+        action="append",
+        dest="names",
+        metavar="NAME",
+        help="Run name (repeat twice when pairing two inputs)",
+    )
+    tab.add_argument(
+        "--source", default="Hardware", help="Run source label (default: Hardware)"
+    )
     argv = sys.argv[1:]
     if argv[:1] == ["export-site"]:
         args = site.parse_intermixed_args(argv[1:])
@@ -361,6 +421,44 @@ def main():
     try:
         if args.command in ("diff", "doctor", "test"):
             return diff.run(args)
+        if args.command == "tabular":
+            from .tabular import convert_tabular
+
+            if args.output is not None:
+                sources, out_path = args.paths, args.output
+                if len(sources) not in (1, 2):
+                    parser.error("Provide 1 or 2 input files with -o/--output")
+            else:
+                if len(args.paths) not in (2, 3):
+                    parser.error(
+                        "Provide <input> <output> or <input_a> <input_b> <output> (or pass -o/--output)"
+                    )
+                sources, out_path = args.paths[:-1], args.paths[-1]
+            episodes = convert_tabular(
+                sources,
+                out_path,
+                time=args.time,
+                state=args.state,
+                action=args.action,
+                reward=args.reward,
+                episode=args.episode,
+                seed=args.seed,
+                dt=args.dt,
+                resample_irregular=args.resample_irregular,
+                format=args.format,
+                delimiter=args.delimiter,
+                task=args.task,
+                names=args.names,
+                source=args.source,
+            )
+            if len(sources) == 2:
+                print(
+                    f"Wrote {out_path} ({len(episodes)} paired episode(s)). "
+                    f"Open it with: policydiff serve {out_path}"
+                )
+            else:
+                print(f"Wrote {out_path} ({len(episodes)} episode(s)).")
+            return 0
         arm = getattr(args, "arm", False)
         no_demos = getattr(args, "no_demos", False)
         if getattr(args, "file_opt", None):
@@ -446,6 +544,7 @@ def main():
                 not getattr(args, "no_browser", False),
             )
     except ImportError as exc:
-        parser.error(f"{exc}. Install the appropriate optional extra.")
+        msg = str(exc)
+        parser.error(msg if "pip install" in msg else f"{msg}. Install the appropriate optional extra.")
     except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError) as exc:
         parser.error(str(exc))
