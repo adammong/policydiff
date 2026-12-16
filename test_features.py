@@ -10,6 +10,7 @@ import policydiff
 from policydiff import render_site
 from policydiff.cli import read
 import re
+import shutil
 import subprocess
 import sys
 import copy
@@ -18,7 +19,6 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
-
 from policydiff.adapters import (
     _ADAPTERS,
     Adapter,
@@ -32,7 +32,10 @@ from policydiff.adapters import (
     list_adapters,
     load_mapping,
     register_adapter,
+    ros1_bag,
+    ros2_db3,
     ros2_mcap,
+    rosbag,
     sb3,
     skeleton,
     tracking,
@@ -849,6 +852,132 @@ class Features(unittest.TestCase):
         r,dt=ros2_mcap(self.path,'A')
         self.assertAlmostEqual(dt,.1)
         self.assertEqual(len(r.frames),5)
+
+    def test_rosbag_missing_dependency(self):
+        blocked = {
+            'rosbags': None,
+            'rosbags.highlevel': None,
+            'rosbags.highlevel.anyreader': None,
+        }
+        with patch.dict(sys.modules, blocked):
+            for fn in (rosbag, ros1_bag, ros2_db3):
+                with self.assertRaisesRegex(ValueError, r"pip install 'policydiff\[ros\]'"):
+                    fn(self.path, 'A')
+
+    @unittest.skipUnless(importlib.util.find_spec('rosbags'), 'ros extra')
+    def test_ros1_bag(self):
+        import numpy as np
+        from rosbags.rosbag1 import Writer
+        from rosbags.typesys import Stores, get_typestore
+
+        ts = get_typestore(Stores.ROS1_NOETIC)
+        JointState = ts.types['sensor_msgs/msg/JointState']
+        Header = ts.types['std_msgs/msg/Header']
+        Time = ts.types['builtin_interfaces/msg/Time']
+        String = ts.types['std_msgs/msg/String']
+
+        bag_path = self.path.parent / 'sample.bag'
+        with Writer(bag_path) as writer:
+            c_js = writer.add_connection('/joint_states', JointState.__msgtype__, typestore=ts)
+            c_str = writer.add_connection('/chatter', String.__msgtype__, typestore=ts)
+            for i in range(5):
+                t_ns = 10**8 * (i + 1)
+                msg = JointState(
+                    header=Header(seq=i, stamp=Time(sec=t_ns // 10**9, nanosec=t_ns % 10**9), frame_id=''),
+                    name=['shoulder', 'elbow'],
+                    position=np.array([float(i) * 2.0, float(i)]),
+                    velocity=np.array([0.5 + i, 0.25 + i]),
+                    effort=np.array([1.5 + i, 0.5 + i]),
+                )
+                writer.write(c_js, t_ns, ts.serialize_ros1(msg, JointState.__msgtype__))
+                writer.write(c_str, t_ns, ts.serialize_ros1(String(data='ok'), String.__msgtype__))
+
+        for loader in (rosbag, ros1_bag):
+            r, dt = loader(bag_path, 'A')
+            self.assertAlmostEqual(dt, 0.1)
+            self.assertEqual(r.schema, [['elbow', 'shoulder'], ['elbow effort', 'shoulder effort']])
+            self.assertEqual(len(r.frames), 5)
+            # frame layout: [reward, elbow, shoulder, elbow effort, shoulder effort, jpeg]
+            self.assertEqual(r.frames[2][1:5], [2.0, 4.0, 2.5, 3.5])
+
+        r_vel, dt_vel = rosbag(bag_path, 'A', action='velocity')
+        self.assertAlmostEqual(dt_vel, 0.1)
+        self.assertEqual(r_vel.schema, [['elbow', 'shoulder'], ['elbow velocity', 'shoulder velocity']])
+        self.assertEqual(r_vel.frames[1][3:5], [1.25, 1.5])
+
+        with self.assertRaisesRegex(ValueError, '/missing.*joint_states'):
+            rosbag(bag_path, 'A', topic='/missing')
+        with self.assertRaisesRegex(ValueError, 'JointState'):
+            rosbag(bag_path, 'A', topic='/chatter')
+        with self.assertRaisesRegex(ValueError, 'Unsupported action field'):
+            rosbag(bag_path, 'A', action='torque')
+        with self.assertRaisesRegex(ValueError, 'Missing ROS bag path'):
+            rosbag(self.path.parent / 'does_not_exist.bag', 'A')
+
+    @unittest.skipUnless(importlib.util.find_spec('rosbags'), 'ros extra')
+    def test_ros2_db3(self):
+        import numpy as np
+        from rosbags.rosbag2 import Writer
+        from rosbags.typesys import Stores, get_typestore
+
+        ts = get_typestore(Stores.ROS2_HUMBLE)
+        JointState = ts.types['sensor_msgs/msg/JointState']
+        Header = ts.types['std_msgs/msg/Header']
+        Time = ts.types['builtin_interfaces/msg/Time']
+
+        bag_dir = self.path.parent / 'ros2_bag'
+        with Writer(bag_dir, version=9) as writer:
+            c_js = writer.add_connection('/joint_states', JointState.__msgtype__, typestore=ts)
+            c_vel = writer.add_connection('/vel_only', JointState.__msgtype__, typestore=ts)
+            for i in range(5):
+                t_ns = 10**8 * (i + 1)
+                header = Header(stamp=Time(sec=t_ns // 10**9, nanosec=t_ns % 10**9), frame_id='')
+                msg = JointState(
+                    header=header,
+                    name=['shoulder', 'elbow'],
+                    position=np.array([float(i) * 2.0, float(i)]),
+                    velocity=np.array([0.5 + i, 0.25 + i]),
+                    effort=np.array([1.5 + i, 0.5 + i]),
+                )
+                writer.write(c_js, t_ns, ts.serialize_cdr(msg, JointState.__msgtype__))
+                vel_msg = JointState(
+                    header=header,
+                    name=['shoulder', 'elbow'],
+                    position=np.array([float(i) * 2.0, float(i)]),
+                    velocity=np.array([0.5 + i, 0.25 + i]),
+                    effort=np.array([], dtype=np.float64),
+                )
+                writer.write(c_vel, t_ns, ts.serialize_cdr(vel_msg, JointState.__msgtype__))
+
+        db3_file = next(bag_dir.glob('*.db3'))
+        standalone_db3 = self.path.parent / 'standalone.db3'
+        shutil.copy(db3_file, standalone_db3)
+        no_meta_dir = self.path.parent / 'db3_dir_no_meta'
+        no_meta_dir.mkdir()
+        shutil.copy(db3_file, no_meta_dir / 'part_0.db3')
+
+        for target in (bag_dir, db3_file, standalone_db3, no_meta_dir):
+            r, dt = ros2_db3(target, 'B')
+            self.assertAlmostEqual(dt, 0.1)
+            self.assertEqual(r.schema, [['elbow', 'shoulder'], ['elbow effort', 'shoulder effort']])
+            self.assertEqual(len(r.frames), 5)
+            self.assertEqual(r.frames[2][1:5], [2.0, 4.0, 2.5, 3.5])
+
+        # Verify velocity fallback when effort array is empty.
+        with self.assertRaisesRegex(ValueError, "action='velocity'"):
+            rosbag(bag_dir, 'B', topic='/vel_only')
+        r_auto, dt_auto = rosbag(bag_dir, 'B', topic='/vel_only', action='auto')
+        self.assertAlmostEqual(dt_auto, 0.1)
+        self.assertEqual(r_auto.schema, [['elbow', 'shoulder'], ['elbow velocity', 'shoulder velocity']])
+        self.assertEqual(r_auto.frames[1][3:5], [1.25, 1.5])
+
+        # Verify paired save works cleanly with two rosbag runs.
+        a_run, dt_a = rosbag(bag_dir, 'A')
+        b_run, dt_b = ros2_db3(db3_file, 'B')
+        self.assertAlmostEqual(dt_a, dt_b)
+        pair_file = self.path.parent / 'pair.json'
+        save(pair_file, a_run, b_run, dt=dt_a, task='ROS bag')
+        self.assertTrue(pair_file.is_file())
 
     @unittest.skipUnless(importlib.util.find_spec('mujoco'),'sim extra')
     def test_model(self):

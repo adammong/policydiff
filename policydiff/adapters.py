@@ -15,6 +15,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from .artifacts import validate
 from .recorder import Run, record_gym
+from .rosbags_adapter import ros1_bag, ros2_db3, rosbag
 
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 _PARQUET_MAGIC = b"PAR1"
