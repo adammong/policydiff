@@ -12,6 +12,7 @@ from math import isfinite
 from pathlib import Path
 
 from .jax_checkpoints import is_orbax, is_pickle
+from .recorder import FORMAT_VERSION
 
 WEIGHTS = {".pt", ".pth", ".safetensors", ".npz", ".zip", ".onnx", ".msgpack"}
 DEMO = Path(__file__).with_name("episodes.json")
@@ -276,6 +277,48 @@ def discover(source, wanted):
     return {kind: path}
 
 
+def _is_finite_number(value):
+    return type(value) in (int, float) and isfinite(value)
+
+
+def check_format(ep):
+    if not isinstance(ep, dict):
+        raise ValueError("Expected episode object")
+    if "format" in ep:
+        fmt = ep["format"]
+        if type(fmt) is not int or fmt != FORMAT_VERSION:
+            raise ValueError(
+                f"Unsupported recording format version {fmt!r}; expected {FORMAT_VERSION}"
+            )
+
+
+def _valid_skeleton(skel, frames):
+    if not isinstance(skel, dict):
+        return False
+    parents = skel.get("parents")
+    poses = skel.get("poses")
+    if (
+        not isinstance(parents, list)
+        or len(parents) < 2
+        or any(type(p) is not int or not -1 <= p < i for i, p in enumerate(parents))
+        or not isinstance(poses, list)
+        or len(poses) != len(frames)
+        or any(
+            not isinstance(frame_poses, list)
+            or len(frame_poses) != len(parents)
+            or any(
+                not isinstance(pt, list)
+                or len(pt) != 3
+                or not all(_is_finite_number(c) for c in pt)
+                for pt in frame_poses
+            )
+            for frame_poses in poses
+        )
+    ):
+        return False
+    return True
+
+
 def _check_episode(ep, prefix=""):
     from .geometry import geometry_issues
 
@@ -293,6 +336,11 @@ def _check_episode(ep, prefix=""):
 
     def loc(field):
         return _join_loc(prefix, field)
+
+    try:
+        check_format(ep)
+    except ValueError as exc:
+        issues.append(Issue("unsupported_format", "error", loc("format"), str(exc), None))
 
     seed = ep.get("seed")
     if "seed" not in ep or not _is_int(seed):
@@ -487,7 +535,7 @@ def _check_episode(ep, prefix=""):
                                 "frame_width_mismatch",
                                 "error",
                                 floc,
-                                f"Frame {fi} has {len(row)} entries, expected {width}",
+                                f"Frame {fi} expected {width} entries, got {len(row)}",
                                 None,
                             )
                         )
@@ -537,6 +585,8 @@ def _check_episode(ep, prefix=""):
                             location=f"{rloc}.timestamps",
                         )
                     )
+                if run.get("skeleton") is not None and not _valid_skeleton(run["skeleton"], frames):
+                    issues.append(Issue("invalid_skeleton", "error", f"{rloc}.skeleton", "Invalid skeleton", None))
                 if "alt_actions" in run and run["alt_actions"] is not None:
                     alt = run["alt_actions"]
                     if not isinstance(alt, list):
@@ -561,6 +611,8 @@ def _check_episode(ep, prefix=""):
                                 )
                             )
                         for fi, entry in enumerate(alt):
+                            if entry is None:
+                                continue
                             if not isinstance(entry, list):
                                 issues.append(
                                     Issue(
