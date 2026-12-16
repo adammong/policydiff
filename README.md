@@ -307,6 +307,44 @@ episodes = parquet_log(
 )
 ```
 
+### Batched and vectorized environments
+
+Record parallel rollouts with `BatchedRecorder` or `record_vector_gym`, then pair both policies by seed with `pair_runs` and write them with `save_episodes`. Each environment index freezes on its first `done` or `truncated` step so post-reset frames from autoreset do not contaminate that episode.
+
+```python
+import gymnasium as gym
+from policydiff import pair_runs, record_vector_gym, save_episodes
+
+seeds = [0, 1, 2, 3]
+env = gym.vector.SyncVectorEnv([lambda: gym.make("Pendulum-v1") for _ in seeds])
+runs_a = record_vector_gym(env, predict_a, "Baseline", seeds, steps=200)
+runs_b = record_vector_gym(env, predict_b, "Candidate", seeds, steps=200)
+env.close()
+
+episodes = pair_runs(runs_a, runs_b, dt=0.05, task="Pendulum")
+save_episodes("pair.json", episodes)
+```
+
+For custom batched simulators (Isaac Lab, ManiSkill, or your own tensor loop), drive `BatchedRecorder` directly:
+
+```python
+from policydiff import BatchedRecorder, pair_runs, save_episodes
+
+rec = BatchedRecorder(
+    "Baseline",
+    seeds=[0, 1, 2, 3],
+    state_names=["Joint 1 (rad)", "Joint 2 (rad)"],
+    action_names=["Torque 1 (Nm)", "Torque 2 (Nm)"],
+)
+for _ in range(steps):
+    if rec.all_done:
+        break
+    rec.log(states, actions, rewards, dones=terminated, truncated=time_outs)
+# rec.runs is {seed: Run}; rec.outcomes is {seed: "Terminated" | "Time limit" | "Recorded"}.
+```
+
+`record_vector_gym` returns `{seed: Run}` with each run's `outcome` set (`Terminated`, `Time limit`, or `Recorded`) and handles Gymnasium 1.x autoreset (`NextStep` and `SameStep`) cleanly. `pair_runs` pairs two `{seed: Run}` dicts (or lists of `(seed, Run)` pairs) in sorted seed order, validates matching seeds and schemas, and carries over per-run outcomes by default (or accepts explicit `outcomes`).
+
 ## Compare VLAs and other LeRobot policies in simulation
 
 Requires **Python 3.12+**: the `vla` extra installs `lerobot` only on Python 3.12 or later (on Python 3.10 and 3.11, `pip install '.[vla]'` skips `lerobot` and `policydiff vla` exits with an error).
@@ -341,11 +379,11 @@ policydiff serve skeleton.json
 
 - **MuJoCo**. Drag either 3D view in the skeleton example to orbit both. `policydiff.adapters.skeleton(run, model_path, qpos)` takes MJCF or MuJoCo-compatible URDF and one full qpos vector per frame in the compiled model order. It draws body origins and parent links, centered on the first body. Fixed links may be fused by MuJoCo. This view omits meshes. The original Hopper overlay and same-input mode use the specialized demo format.
 - **MuJoCo Playground and MJX**. See [MuJoCo Playground and MJX](#mujoco-playground-and-mjx) below.
-- **Gymnasium and Stable-Baselines3**. Install `python -m pip install '.[sb3]'`. Use `from policydiff.adapters import sb3` then `a = sb3('baseline.zip', 'ppo', env, 'Baseline', seed=42)`, or wrap checkpoints with `policydiff.SB3Runner(path, 'ppo')` for `record_gym` and `evaluate_runners`. Repeat for B and call save with the environment control interval. Only load trusted checkpoints. Supports PPO, SAC and TD3 for flat Box observations and actions with deterministic predictions. Supply the same preprocessing and wrappers used during training. For other actors use `policydiff.record_gym(env, predict, name, seed)`.
+- **Gymnasium and Stable-Baselines3**. Install `python -m pip install '.[sb3]'`. Use `from policydiff.adapters import sb3` then `a = sb3('baseline.zip', 'ppo', env, 'Baseline', seed=42)`, or wrap checkpoints with `policydiff.SB3Runner(path, 'ppo')` for `record_gym` and `evaluate_runners`. Repeat for B and call save with the environment control interval. Only load trusted checkpoints. Supports PPO, SAC and TD3 for flat Box observations and actions with deterministic predictions. Supply the same preprocessing and wrappers used during training. For other actors use `policydiff.record_gym(env, predict, name, seed)` or `policydiff.record_vector_gym(vec_env, predict, name, seeds)` for vector environments.
 - **LeRobot and ROS 2**. Install `python -m pip install '.[logs]'`. Use `from policydiff.adapters import lerobot, ros2_mcap, ros2_mcap_topics`. Call `a, dt = lerobot('part.parquet', 0, 'A')` on a single shard with timestamp, episode_index, observation.state and action columns. Or call `a, dt = ros2_mcap('a.mcap', 'A')` for CDR JointState data on `/joint_states` with position and effort arrays (effort is a measured signal displayed in Actions, not a command), or pass `state` and `action` topic mappings for multi-topic MCAP logs — see [ROS 2 MCAP topics](#ros-2-mcap-topics) below. Neither adapter decodes videos. Use two matching runs and verify intervals and time origins before saving.
 - **ROS 1 `.bag` and ROS 2 `.db3` bags**. Install `python -m pip install '.[ros]'` (no ROS installation required). Use `from policydiff.adapters import rosbag` (or the `ros1_bag` and `ros2_db3` aliases). Call `a, dt = rosbag('run.bag', 'A')` on a ROS 1 `.bag` file, a ROS 2 sqlite3 bag directory, or a `.db3` file to read `sensor_msgs/msg/JointState` messages on `/joint_states` (or another `topic`). Positions map to state signals and efforts map to `<joint> effort` action signals, matching `ros2_mcap`; pass `action='velocity'` or `action='auto'` when effort is absent. Verify matching signal schemas, intervals, and time origins before saving; irregular logs need external resampling.
 - **HDF5 datasets (robomimic, ALOHA, LIBERO)**. Install `python -m pip install '.[hdf5]'`. Use `from policydiff.adapters import hdf5, hdf5_episodes`. `hdf5_episodes('demos.hdf5')` lists available episodes (`demo_0`, `demo_1`, ... for robomimic/LIBERO; `/` for single-episode ALOHA files). Call `a, dt = hdf5('demos.hdf5', 'A', demo='demo_0')` to auto-detect robomimic/LIBERO (`data/demo_<N>/obs/*`, `actions`, optional `rewards`, inferring `dt` from `data.attrs["env_args"]` `control_freq`) or ALOHA (`/observations/qpos`, optional `qvel`/`effort`, `/action`, optional `/rewards`, using `dt` or file `dt`/`fps` attributes). Camera/uint8 image tensors are skipped automatically; only numeric 1D/2D low-dim vectors are loaded. Pass `obs_keys`, `action_key`, or `dt` to filter signals or override defaults, then save matching runs with `policydiff.save`.
-- **Isaac Lab**. Call `policydiff.adapters.isaac_sample(run, env, actions, index=0)` before stepping a batched scene with a robot articulation. This hook expects joint_names and joint_pos. It has not been verified on an Isaac installation. For exported TorchScript `policy.pt` files from Isaac Lab, `legged_gym` or RSL-RL, see [TorchScript policies](#torchscript-policies).
+- **Isaac Lab**. Call `policydiff.adapters.isaac_sample(run, env, actions, index=0)` for one environment or `policydiff.adapters.isaac_batch_sample(recorder, env, actions, rewards=..., dones=..., robot='robot')` with a `BatchedRecorder` before stepping a batched scene with a robot articulation. Pass `indices=...` to record a subset of environments. These hooks expect `joint_names` and `joint_pos` and have not been verified on an Isaac installation. For exported policies, see [TorchScript policies](#torchscript-policies).
 - **Sim-to-real**. Use `policydiff.adapters.tracking(a, b, 'Joint 1 (rad)', dt, max_shift=20)` on aligned runs to estimate B's lag in seconds and compare raw and shifted RMSE. This searches whole-sample shifts on a fixed interior window. Periodic signals can have ambiguous matches. The estimate alone does not identify the cause of a delay.
 
 ### ROS 2 MCAP topics

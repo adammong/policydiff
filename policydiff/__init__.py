@@ -2,7 +2,17 @@ from .artifacts import Issue, check, check_pair
 from .description import load_model
 from .geometry import attach_model
 from .onnx_runner import OnnxRunner, onnx_runner, onnx_same_input
-from .recorder import Run, episode, record_gym, save, save_episodes, save_run
+from .recorder import (
+    BatchedRecorder,
+    Run,
+    episode,
+    pair_runs,
+    record_gym,
+    record_vector_gym,
+    save,
+    save_episodes,
+    save_run,
+)
 from .cli import __version__, get_version, render, render_site, report
 from .runners import (
     CallableRunner,
@@ -21,6 +31,7 @@ __all__ = [
     "CallableRunner",
     "HopperActorRunner",
     "as_runner",
+    "BatchedRecorder",
     "check",
     "check_pair",
     "episode",
@@ -31,8 +42,10 @@ __all__ = [
     "OnnxRunner",
     "onnx_runner",
     "onnx_same_input",
+    "pair_runs",
     "Run",
     "record_gym",
+    "record_vector_gym",
     "render",
     "render_site",
     "same_input_actions",
