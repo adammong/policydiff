@@ -1,3 +1,4 @@
+from collections import OrderedDict
 import contextlib
 import importlib.util
 import io
@@ -9,7 +10,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from policydiff import Run, save, save_run
-from policydiff.artifacts import config_diff
+from policydiff.artifacts import _unwrap_state_dict, config_diff, weights
 from policydiff.cli import main
 
 
@@ -218,3 +219,225 @@ class OnnxDiff(unittest.TestCase):
         self.assertEqual(result["errors"], ["observation_dim 4 differs from ONNX inputs width 3"])
         model.write_bytes(b"not a model")
         self.call("diff", model, model, code=2)
+
+
+class UnwrapStateDictTests(unittest.TestCase):
+    def test_rl_games_model_nested_stats_and_optimizer_ignored(self):
+        actor_w, actor_b = object(), object()
+        flat_mean, nested_mean, nested_var, top_count = (
+            object(),
+            object(),
+            object(),
+            object(),
+        )
+        val_mean, val_var, obs_mean, opt_exp_avg = (
+            object(),
+            object(),
+            object(),
+            object(),
+        )
+        raw = {
+            "model": OrderedDict(
+                [
+                    ("a2c_network.actor_mlp.0.weight", actor_w),
+                    ("a2c_network.actor_mlp.0.bias", actor_b),
+                    # Nested dict appears BEFORE flat key; flat key must still win.
+                    (
+                        "running_mean_std",
+                        {
+                            "running_mean": nested_mean,
+                            "running_var": nested_var,
+                        },
+                    ),
+                    ("running_mean_std.running_mean", flat_mean),
+                    ("meta_note", "ignored-string"),
+                ]
+            ),
+            "running_mean_std": {
+                "running_mean": object(),
+                "running_var": object(),
+                "count": top_count,
+            },
+            "value_mean_std": {
+                "running_mean": val_mean,
+                "running_var": val_var,
+                "label": "critic",
+            },
+            "obs_rms": {
+                "obs": {"running_mean": obs_mean},
+            },
+            "optimizer": {
+                "state": {0: {"exp_avg": opt_exp_avg, "step": 100}},
+                "param_groups": [{"lr": 3e-4}],
+            },
+            "epoch": 500,
+            "frame": 1024000,
+            "last_mean_rewards": 42.5,
+            "env_state": {"curriculum": 2},
+        }
+        unwrapped = _unwrap_state_dict(raw)
+        self.assertEqual(
+            unwrapped,
+            {
+                "a2c_network.actor_mlp.0.weight": actor_w,
+                "a2c_network.actor_mlp.0.bias": actor_b,
+                "running_mean_std.running_mean": flat_mean,
+                "running_mean_std.running_var": nested_var,
+                "running_mean_std.count": top_count,
+                "value_mean_std.running_mean": val_mean,
+                "value_mean_std.running_var": val_var,
+                "obs_rms.obs.running_mean": obs_mean,
+            },
+        )
+
+    def test_standard_wrappers_and_flat_dicts(self):
+        w, rms_mean, opt_buf = object(), object(), object()
+        self.assertEqual(
+            _unwrap_state_dict(
+                {
+                    "state_dict": {"net.weight": w},
+                    "optimizer": {"state": {0: {"exp_avg": opt_buf}}},
+                }
+            ),
+            {"net.weight": w},
+        )
+        self.assertEqual(
+            _unwrap_state_dict(
+                {
+                    "model_state_dict": {"actor.weight": w},
+                    "obs_rms": {"running_mean": rms_mean},
+                    "optimizer_state_dict": {"state": {0: {"exp_avg": opt_buf}}},
+                    "iter": 20,
+                }
+            ),
+            {"actor.weight": w, "obs_rms.running_mean": rms_mean},
+        )
+        # Flat checkpoint with non-dict "model" metadata and nested stats.
+        self.assertEqual(
+            _unwrap_state_dict(
+                {
+                    "model": "ppo_mlp",
+                    "fc.weight": w,
+                    "running_mean_std": {"running_mean": rms_mean},
+                    "optimizer": {"state": {0: {"exp_avg": opt_buf}}},
+                    "epoch": 5,
+                }
+            ),
+            {"fc.weight": w, "running_mean_std.running_mean": rms_mean},
+        )
+        # Optimizer-only checkpoint yields no model weights.
+        self.assertEqual(
+            _unwrap_state_dict(
+                {"optimizer": {"state": {0: {"exp_avg": opt_buf}}}, "epoch": 1}
+            ),
+            {},
+        )
+        with self.assertRaisesRegex(ValueError, "Expected tensor state dictionary"):
+            _unwrap_state_dict(["not", "a", "dict"])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("torch") and importlib.util.find_spec("numpy"),
+    "weights extra",
+)
+class RlGamesCheckpointTests(unittest.TestCase):
+    setUp, call = DiffCLI.setUp, DiffCLI.call
+
+    def _save_rl_games(self, path, actor_weight, flat_rms_mean, val_rms_mean):
+        import torch
+
+        checkpoint = {
+            "model": OrderedDict(
+                [
+                    ("a2c_network.actor_mlp.0.weight", torch.tensor(actor_weight)),
+                    ("a2c_network.actor_mlp.0.bias", torch.tensor([0.5, -0.5])),
+                    (
+                        "running_mean_std",
+                        {
+                            "running_mean": torch.tensor([999.0, 999.0]),
+                            "running_var": torch.tensor([1.0, 4.0]),
+                        },
+                    ),
+                    ("running_mean_std.running_mean", torch.tensor(flat_rms_mean)),
+                ]
+            ),
+            "running_mean_std": {
+                "running_mean": torch.tensor([888.0, 888.0]),
+                "count": torch.tensor(100, dtype=torch.int64),
+            },
+            "value_mean_std": {
+                "running_mean": torch.tensor(val_rms_mean),
+                "running_var": torch.tensor([2.0]),
+                "count": torch.tensor(100, dtype=torch.int64),
+            },
+            "obs_rms": {
+                "running_mean": torch.tensor([0.0, 1.0]),
+            },
+            "optimizer": {
+                "state": {
+                    0: {
+                        "exp_avg": torch.ones(2, 2),
+                        "exp_avg_sq": torch.ones(2, 2),
+                        "step": torch.tensor(100.0),
+                    }
+                },
+                "param_groups": [{"lr": 3e-4}],
+            },
+            "epoch": 500,
+            "frame": 1024000,
+            "last_mean_rewards": 123.4,
+            "env_state": None,
+        }
+        torch.save(checkpoint, path)
+
+    def test_rl_games_weights_and_diff_cli(self):
+        import numpy as np
+
+        a, b = self.root / "rl_a.pth", self.root / "rl_b.pth"
+        self._save_rl_games(a, [[1.0, 0.0], [0.0, 1.0]], [1.0, 2.0], [0.25])
+        self._save_rl_games(b, [[0.0, 1.0], [0.0, 1.0]], [1.0, 5.0], [0.25])
+
+        loaded_a = weights(a)
+        self.assertEqual(
+            set(loaded_a.keys()),
+            {
+                "a2c_network.actor_mlp.0.weight",
+                "a2c_network.actor_mlp.0.bias",
+                "running_mean_std.running_mean",
+                "running_mean_std.running_var",
+                "running_mean_std.count",
+                "value_mean_std.running_mean",
+                "value_mean_std.running_var",
+                "value_mean_std.count",
+                "obs_rms.running_mean",
+            },
+        )
+        # Flat key in "model" must not be clobbered by nested or top-level duplicates.
+        np.testing.assert_allclose(
+            loaded_a["running_mean_std.running_mean"], [1.0, 2.0]
+        )
+        np.testing.assert_allclose(
+            loaded_a["running_mean_std.running_var"], [1.0, 4.0]
+        )
+        np.testing.assert_allclose(loaded_a["running_mean_std.count"], 100.0)
+
+        diff = self.call("diff", a, b, "--weights")
+        by_layer = {row["layer"]: row for row in diff["weights"]}
+        self.assertEqual(set(by_layer.keys()), set(loaded_a.keys()))
+        self.assertEqual(by_layer["a2c_network.actor_mlp.0.weight"]["status"], "changed")
+        self.assertAlmostEqual(
+            by_layer["a2c_network.actor_mlp.0.weight"]["l2"], math.sqrt(2)
+        )
+        self.assertEqual(by_layer["a2c_network.actor_mlp.0.bias"]["status"], "equal")
+        self.assertEqual(by_layer["running_mean_std.running_mean"]["status"], "changed")
+        self.assertAlmostEqual(by_layer["running_mean_std.running_mean"]["l2"], 3.0)
+        self.assertEqual(by_layer["value_mean_std.running_mean"]["status"], "equal")
+
+        # Doctor also validates rl_games checkpoints cleanly.
+        self.call("doctor", a, code=0)
+
+        # Raw pickle files are still refused.
+        pkl = self.root / "bad.pkl"
+        pkl.write_bytes(b"\x80\x04\x95\x00\x00\x00\x00\x00\x00\x00\x00}.")
+        with self.assertRaisesRegex(ValueError, "pickle"):
+            weights(pkl)
