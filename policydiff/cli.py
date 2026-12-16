@@ -5,6 +5,7 @@ import math
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from .geometry import bind_recordings, check_geometry
 
@@ -81,12 +82,12 @@ def render(path=None, *, episodes=None):
     ).replace("DATA_HERE", payload, 1)
 
 
-def serve(html, port, launch):
+def _viewer_handler(html):
     content = html.encode()
 
     class Viewer(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path not in ("/", "/index.html"):
+            if urlsplit(self.path).path not in ("/", "/index.html"):
                 return self.send_error(404)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -95,7 +96,11 @@ def serve(html, port, launch):
             self.end_headers()
             self.wfile.write(content)
 
-    with ThreadingHTTPServer(("127.0.0.1", port), Viewer) as server:
+    return Viewer
+
+
+def serve(html, port, launch):
+    with ThreadingHTTPServer(("127.0.0.1", port), _viewer_handler(html)) as server:
         url = f"http://127.0.0.1:{server.server_port}/"
         print(f"PolicyDiff at {url} (Ctrl+C to stop)", flush=True)
         if launch:

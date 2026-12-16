@@ -1,10 +1,14 @@
 import importlib.util
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
+from urllib.request import urlopen
 from policydiff import report, Run, save
 from policydiff.adapters import tracking, ros2_mcap, lerobot, skeleton, sb3
-from policydiff.cli import render
+from policydiff.cli import _viewer_handler, render
 
 
 class Features(unittest.TestCase):
@@ -21,8 +25,32 @@ class Features(unittest.TestCase):
         save(self.path,self.a,self.b,dt=.02, task='</script>')
         self.assertTrue(report(self.path)[0]['regression'])
         self.assertFalse(report(self.path,20)[0]['regression'])
-        self.assertIn(r'\u003c/script>',render(self.path))
+        html=render(self.path)
+        self.assertIn(r'\u003c/script>',html)
+        self.assertIn('id="dropOverlay"',html)
+        self.assertIn('role="status"',html)
+        self.assertIn('aria-live="polite"',html)
+        self.assertIn('id="privacyNotice"',html)
+        self.assertIn('.json.gz',html)
         self.assertEqual(sum(r['regression'] for r in report()),1)
+
+    def test_viewer_server_query_params(self):
+        handler=_viewer_handler('<html>ok</html>')
+        handler.log_message=lambda *args:None
+        server=ThreadingHTTPServer(('127.0.0.1',0),handler)
+        thread=threading.Thread(target=server.serve_forever,daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base=f'http://127.0.0.1:{server.server_port}'
+        with urlopen(f'{base}/?url=https://example.com/pair.json.gz') as resp:
+            self.assertEqual(resp.status,200)
+            self.assertEqual(resp.read().decode(),'<html>ok</html>')
+        with urlopen(f'{base}/index.html?url=https://example.com/pair.json') as resp:
+            self.assertEqual(resp.status,200)
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(f'{base}/missing')
+        self.assertEqual(ctx.exception.code,404)
 
     def test_tracking(self):
         metrics=tracking(self.a,self.b,'q',.02,4)
