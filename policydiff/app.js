@@ -382,15 +382,17 @@ function page(list){
  })
 }
 $('evals').onclick=()=>page(true);$('compare').onclick=()=>page(false)
-function modal(title,html){stop();$('heading').textContent=title;$('body').innerHTML=html;$('modal').showModal()}
+const MAX_WARN_BYTES=200*1024*1024
+const PRIVACY_NOTE='Files are processed in your browser and never uploaded.'
+function modal(title,html){stop();$('heading').textContent=title;$('body').innerHTML=html;if(!$('modal').open)$('modal').showModal()}
 $('details').onclick=()=>modal('Episode data',!ep?'<p>No recording loaded. Use Import to open a PolicyDiff JSON file.</p>':isDemo()?'<p>Public <a href="https://huggingface.co/sb3/sac-Hopper-v3">SAC</a> and <a href="https://huggingface.co/sb3/td3-Hopper-v3">TD3</a> Hopper-v3 actors evaluated deterministically in Gymnasium Hopper-v4 with MuJoCo 3.3.7. Both runs start from the same seed. The 3D viewer uses the recorded capsule endpoints.</p><p>The gold marker is the largest absolute difference for the selected signal across comparable steps. Same input uses the SAC observation history. A prediction alone cannot establish a different outcome.</p>':isArm()?'<p>UR5e in MuJoCo. Both position controllers follow the same sinusoidal targets. The second receives targets 180 ms later. Each reward is negative joint tracking error relative to the current target. These are scripted controllers.</p><small>'+escaped(ep.model.attribution)+'</small>':'<p>Imported recordings. Results and coordinate conventions are supplied by the file.</p>')
 $('exportBtn').onclick=()=>{
  if(!ep)return
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify($('workspace').hidden?episodes:[ep])],{type:'application/json'}));a.download='policy-traces.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
 }
-$('importBtn').onclick=()=>{
- modal('Import traces','<p>Open paired simulation or hardware recordings in PolicyDiff JSON. Use recorder.py for other robots or export a Hopper episode for a template. Files stay in this browser tab.</p><div class="row"><button id="choose">Choose JSON file</button><button id="reset">Restore demo</button></div>')
- $('choose').onclick=()=>$('file').click()
+function bindImportActions(){
+ const choose=$('choose'),reset=$('reset')
+ if(choose)choose.onclick=()=>$('file').click()
  $('reset').hidden=!hasHopper()
  $('reset').onclick=()=>{
   if(demoData){episodes=demoData;$('modal').close();populate();page(false);return}
@@ -399,15 +401,158 @@ $('importBtn').onclick=()=>{
   loadSource('demo').then(d=>{if(!d)return;episodes=d;$('modal').close();populate();page(false)},err=>{$('body').insertAdjacentHTML('beforeend','<p class="warn">'+escaped(String(err))+'</p>');if($('reset'))$('reset').textContent='Restore demo'}).finally(()=>{switching=false;if($('reset'))$('reset').disabled=false})
  }
 }
-$('file').onchange=async e=>{
- const f=e.target.files[0];e.target.value='';if(!f)return
- try{
-  const data=await decodeJson(await f.arrayBuffer())
-  const valid=(r,e)=>validRig(r)&&['name','outcome','source'].every(k=>typeof r[k]==='string'&&r[k].length>0&&r[k].length<60)&&Number.isFinite(r.score)&&Array.isArray(r.frames)&&r.frames.length>=2&&r.frames.every(row=>Array.isArray(row)&&(e.signals?row.length===e.signals.flat().length+2&&row.slice(0,-1).every(Number.isFinite)&&(row.at(-1)===null||typeof row.at(-1)==='string'):row.length===35&&row.every((x,j)=>Number.isFinite(x)&&Math.abs(x)<1e7||j>=15&&j<=17&&x===null)))
-  if(!Array.isArray(data)||!data.length||!data.every(e=>(e.format===undefined||e.format===1)&&validGeometry(e)&&Number.isInteger(e.seed)&&e.dt>=.00001&&e.dt<=60&&Number.isFinite(e.dt)&&Array.isArray(e.runs)&&e.runs.length===2&&(!e.signals||typeof e.task==='string'&&Array.isArray(e.signals)&&e.signals.length===2&&e.signals.every(a=>Array.isArray(a)&&a.length&&a.every(x=>typeof x==='string'&&x.length<100)))&&e.runs.every(r=>valid(r,e))))throw Error()
-  episodes=data;$('modal').close();populate();page(false)
- }catch{$('body').insertAdjacentHTML('beforeend','<p class="warn">Invalid trace. Expected two aligned runs from recorder.py or the Hopper export format.</p>')}
+$('importBtn').onclick=()=>{
+ modal('Import traces','<p>Open paired simulation or hardware recordings in PolicyDiff <code>.json</code> or <code>.json.gz</code> format, or drop a file anywhere on this page. Use <code>recorder.py</code> for other robots or export a Hopper episode for a template.</p><p class="sub" id="importPrivacy">'+PRIVACY_NOTE+'</p><div class="row"><button id="choose">Choose .json / .json.gz</button><button id="reset">Restore demo</button></div>')
+ bindImportActions()
 }
+function showImportError(msg){
+ modal('Could not load recording','<p class="warn" role="alert">'+escaped(msg)+'</p><p class="sub" id="importPrivacy">'+PRIVACY_NOTE+'</p><div class="row"><button id="choose">Choose .json / .json.gz</button><button id="reset">Restore demo</button></div>')
+ bindImportActions()
+}
+function formatSize(bytes){return (bytes/(1024*1024)).toFixed(1)+' MB'}
+function confirmLarge(bytes,label){
+ return new Promise(resolve=>{
+  let settled=false
+  const finish=ok=>{if(settled)return;settled=true;$('modal').removeEventListener('close',onClose);if($('modal').open)$('modal').close();resolve(ok)}
+  const onClose=()=>{if(!$('modal').open)finish(false)}
+  modal('Large recording warning','<p class="warn" role="alert"><strong>'+escaped(label)+'</strong> is '+formatSize(bytes)+' (over 200 MB). Loading very large files may slow down or freeze this browser tab.</p><p class="sub">'+PRIVACY_NOTE+'</p><div class="row"><button id="confirmLoad">Load anyway</button><button id="cancelLoad">Cancel</button></div>')
+  $('modal').addEventListener('close',onClose)
+  $('confirmLoad').onclick=()=>finish(true)
+  $('cancelLoad').onclick=()=>finish(false)
+ })
+}
+function validateEpisodes(data){
+ const valid=(r,e)=>validRig(r)&&['name','outcome','source'].every(k=>typeof r[k]==='string'&&r[k].length>0&&r[k].length<60)&&Number.isFinite(r.score)&&Array.isArray(r.frames)&&r.frames.length>=2&&r.frames.every(row=>Array.isArray(row)&&(e.signals?row.length===e.signals.flat().length+2&&row.slice(0,-1).every(Number.isFinite)&&(row.at(-1)===null||typeof row.at(-1)==='string'):row.length===35&&row.every((x,j)=>Number.isFinite(x)&&Math.abs(x)<1e7||j>=15&&j<=17&&x===null)))
+ if(!Array.isArray(data)||!data.length||!data.every(e=>(e.format===undefined||e.format===1)&&validGeometry(e)&&Number.isInteger(e.seed)&&e.dt>=.00001&&e.dt<=60&&Number.isFinite(e.dt)&&Array.isArray(e.runs)&&e.runs.length===2&&(!e.signals||typeof e.task==='string'&&Array.isArray(e.signals)&&e.signals.length===2&&e.signals.every(a=>Array.isArray(a)&&a.length&&a.every(x=>typeof x==='string'&&x.length<100)))&&e.runs.every(r=>valid(r,e))))
+  throw new Error('Invalid trace. Expected two aligned runs from recorder.py or the Hopper export format.')
+ return data
+}
+async function decodeTrace(blob){
+ const head=new Uint8Array(await blob.slice(0,2).arrayBuffer())
+ if(head.length===2&&head[0]===0x1f&&head[1]===0x8b){
+  if(typeof DecompressionStream!=='function')throw new Error('This browser cannot decompress .json.gz files. Decompress the file locally and import the .json file.')
+  try{return await new Response(blob.stream().pipeThrough(new DecompressionStream('gzip'))).text()}
+  catch{throw new Error('Could not decompress gzip file. Check that the .json.gz archive is valid.')}
+ }
+ return await blob.text()
+}
+async function loadTraceBlob(blob,seq){
+ const text=await decodeTrace(blob)
+ if(seq!==loadSeq)return
+ let data
+ try{data=JSON.parse(text)}catch{throw new Error('Invalid trace. Expected two aligned runs from recorder.py or the Hopper export format.')}
+ episodes=validateEpisodes(data)
+ if($('modal').open)$('modal').close()
+ populate();page(false)
+}
+let loadSeq=0
+async function importFile(file){
+ if(!file)return
+ const seq=++loadSeq
+ if(file.size>MAX_WARN_BYTES){
+  const ok=await confirmLarge(file.size,file.name||'recording')
+  if(!ok||seq!==loadSeq)return
+ }
+ try{
+  if(seq!==loadSeq)return
+  await loadTraceBlob(file,seq)
+ }catch(err){
+  if(seq!==loadSeq)return
+  showImportError(err?.message||'Invalid trace. Expected two aligned runs from recorder.py or the Hopper export format.')
+ }
+}
+function parseRecordingUrl(raw){
+ let parsed
+ try{parsed=new URL(raw)}catch{throw new Error('Invalid recording URL. Only http:// and https:// URLs are supported.')}
+ if(parsed.protocol!=='https:'&&parsed.protocol!=='http:')
+  throw new Error('Unsupported URL scheme ('+parsed.protocol+'). Only http:// and https:// URLs are supported.')
+ return parsed
+}
+async function importUrl(rawUrl,skipSizeCheck=false){
+ const seq=++loadSeq
+ let parsed
+ try{parsed=parseRecordingUrl(rawUrl.trim())}catch(err){showImportError(err.message);return}
+ modal('Loading recording','<p>Fetching recording from <code>'+escaped(parsed.href)+'</code>…</p><p class="sub">'+PRIVACY_NOTE+'</p>')
+ const ctrl=new AbortController()
+ const onAbort=()=>{if(!$('modal').open&&seq===loadSeq){loadSeq++;ctrl.abort()}}
+ $('modal').addEventListener('close',onAbort)
+ let res
+ try{
+  res=await fetch(parsed.href,{mode:'cors',credentials:'omit',redirect:'follow',signal:ctrl.signal})
+ }catch{
+  $('modal').removeEventListener('close',onAbort)
+  if(seq!==loadSeq)return
+  const cross=parsed.origin!==location.origin
+  showImportError(cross
+   ?'Could not fetch '+parsed.href+'. The request was blocked or failed (the host may be missing CORS Access-Control-Allow-Origin headers, or the URL may be unreachable). Use a CORS-enabled host such as Hugging Face resolve/ or GitHub raw URLs, or download the file and import it locally.'
+   :'Could not fetch '+parsed.href+'. Check that the server is reachable, or download the file and import it locally.')
+  return
+ }
+ if(seq!==loadSeq){$('modal').removeEventListener('close',onAbort);ctrl.abort();return}
+ if(!res.ok){
+  $('modal').removeEventListener('close',onAbort);ctrl.abort()
+  showImportError('Could not fetch '+parsed.href+': HTTP '+res.status+(res.statusText?' '+res.statusText:'')+'.')
+  return
+ }
+ const lenHeader=res.headers.get('content-length')
+ const len=lenHeader!==null&&lenHeader.trim()!==''?Number(lenHeader):NaN
+ if(!skipSizeCheck&&Number.isFinite(len)&&len>MAX_WARN_BYTES){
+  $('modal').removeEventListener('close',onAbort);ctrl.abort()
+  const ok=await confirmLarge(len,parsed.href)
+  if(!ok||seq!==loadSeq)return
+  return importUrl(rawUrl,true)
+ }
+ let blob
+ try{blob=await res.blob()}
+ catch{
+  $('modal').removeEventListener('close',onAbort)
+  if(seq!==loadSeq)return
+  showImportError('Failed while reading recording from '+parsed.href+'.')
+  return
+ }
+ $('modal').removeEventListener('close',onAbort)
+ if(seq!==loadSeq)return
+ if(!skipSizeCheck&&blob.size>MAX_WARN_BYTES){
+  const ok=await confirmLarge(blob.size,parsed.href)
+  if(!ok||seq!==loadSeq)return
+ }
+ try{await loadTraceBlob(blob,seq)}
+ catch(err){
+  if(seq!==loadSeq)return
+  showImportError(err?.message||'Invalid trace. Expected two aligned runs from recorder.py or the Hopper export format.')
+ }
+}
+$('file').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f)importFile(f)}
+let dragDepth=0,dropActive=false
+function setDropOverlay(active){
+ dropActive=active
+ $('dropOverlay').hidden=!active
+ $('dropStatus').textContent=active?'Drop a .json or .json.gz recording to load':''
+}
+const isFileDrag=e=>!e.dataTransfer||!e.dataTransfer.types.length||[...e.dataTransfer.types].includes('Files')
+document.body.addEventListener('dragenter',e=>{
+ if(!isFileDrag(e))return
+ e.preventDefault();dragDepth++;setDropOverlay(true)
+})
+document.body.addEventListener('dragover',e=>{
+ if(!isFileDrag(e))return
+ e.preventDefault()
+ if(e.dataTransfer)e.dataTransfer.dropEffect='copy'
+ if(!dropActive)setDropOverlay(true)
+})
+document.body.addEventListener('dragleave',e=>{
+ if(!isFileDrag(e))return
+ dragDepth=Math.max(0,dragDepth-1)
+ if(dragDepth===0)setDropOverlay(false)
+})
+document.body.addEventListener('drop',e=>{
+ if(!isFileDrag(e))return
+ e.preventDefault();dragDepth=0;setDropOverlay(false)
+ const f=e.dataTransfer?.files?.[0]
+ if(f)importFile(f)
+})
+addEventListener('dragend',()=>{dragDepth=0;setDropOverlay(false)})
+addEventListener('blur',()=>{dragDepth=0;setDropOverlay(false)})
 $('changeRobot').onclick=()=>{
  if(switching)return
  const target=isArm()?'demo':'arm'
@@ -434,4 +579,5 @@ async function boot(){
  }
  populate()
 }
-boot().catch(err=>{setEmpty(true);modal('Failed to load recording','<p class="warn">'+escaped(String(err))+'</p>')})
+const initialUrl=new URLSearchParams(location.search).get('url')
+boot().then(()=>{if(initialUrl?.trim())return importUrl(initialUrl)}).catch(err=>{setEmpty(true);modal('Failed to load recording','<p class="warn">'+escaped(String(err))+'</p>')})
