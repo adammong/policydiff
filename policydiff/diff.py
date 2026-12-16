@@ -39,8 +39,6 @@ OBS = [
 def signal_stats(ep, observations, same_input, frequency=False):
     a, b = ep["runs"]
     generic = "signals" in ep
-    if same_input and generic:
-        raise ValueError("Same-input predictions require paired Hopper recordings")
     if generic:
         names = ep["signals"][0 if observations else 1]
         start = 1 if observations else 1 + len(ep["signals"][0])
@@ -48,13 +46,33 @@ def signal_stats(ep, observations, same_input, frequency=False):
         names = OBS if observations else ["hip", "knee", "ankle"]
         start = 1 if observations else 12
     if same_input:
-        if any(None in f[15:18] for f in a["frames"]):
-            raise ValueError("No verified same-input predictions")
-        rows = [(f, f) for f in a["frames"]]
+        if generic:
+            alt = ep.get("same_input")
+            if (
+                not isinstance(alt, list)
+                or len(alt) != len(a["frames"])
+                or any(
+                    not isinstance(row, list)
+                    or len(row) != len(names)
+                    or any(
+                        not isinstance(v, (int, float))
+                        or isinstance(v, bool)
+                        or not math.isfinite(v)
+                        for v in row
+                    )
+                    for row in alt
+                )
+            ):
+                raise ValueError("No verified same-input predictions")
+            rows = list(zip(a["frames"], alt))
+        else:
+            if any(None in f[15:18] for f in a["frames"]):
+                raise ValueError("No verified same-input predictions")
+            rows = [(f, f) for f in a["frames"]]
     else:
         rows = list(zip(a["frames"], b["frames"]))
     result = []
-    for j, name in enumerate(names, start):
+    for idx, (j, name) in enumerate(zip(range(start, start + len(names)), names)):
 
         def sample(row, k):
             x = row[k]
@@ -63,7 +81,10 @@ def signal_stats(ep, observations, same_input, frequency=False):
             )
 
         x = [sample(r, j) for r, _ in rows]
-        y = [sample(r, j + 3 if same_input else j) for _, r in rows]
+        if same_input and generic:
+            y = [float(r[idx]) for _, r in rows]
+        else:
+            y = [sample(r, j + 3 if same_input else j) for _, r in rows]
         d = [abs(u - v) for u, v in zip(x, y)]
         peak = d.index(max(d))
         mx, my = fmean(x), fmean(y)

@@ -16,7 +16,20 @@ from unittest import mock
 from unittest.mock import patch
 
 import policydiff
-from policydiff import Issue, Run, __version__, check, check_pair, get_version, render_site, report, save
+from policydiff import (
+    Issue,
+    PolicyRunner,
+    Run,
+    SB3Runner,
+    __version__,
+    check,
+    check_pair,
+    evaluate_runners,
+    get_version,
+    render_site,
+    report,
+    save,
+)
 from policydiff.adapters import (
     _ADAPTERS,
     Adapter,
@@ -986,6 +999,12 @@ class Features(unittest.TestCase):
         env=gym.make('Pendulum-v1')
         PPO('MlpPolicy',env,n_steps=8,batch_size=8).save(self.path)
         self.assertEqual(len(sb3(self.path,'ppo',env,'A',42,5).frames),5)
+        runner=SB3Runner.load(self.path,'ppo',name='PPO')
+        self.assertIsInstance(runner,PolicyRunner)
+        eps=evaluate_runners(env,runner,runner,seeds=[42],steps=5,same_input=True)
+        self.assertEqual(len(eps[0]['same_input']),5)
+        for frame,alt in zip(eps[0]['runs'][0]['frames'],eps[0]['same_input']):
+            self.assertAlmostEqual(frame[4],alt[0],places=6)
         env.close()
 
     def test_hdf5_missing_extra(self):

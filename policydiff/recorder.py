@@ -78,20 +78,10 @@ def save_episodes(path, episodes):
 
 
 def record_gym(env, predict, name, seed, steps=1000):
-    """Gymnasium with flat Box observations and actions, deterministic predict(obs)."""
-    run = Run(name)
-    obs, _ = env.reset(seed=seed)
-    for _ in range(steps):
-        action = predict(obs)
-        nxt, reward, done, truncated, _ = env.step(action)
-        run.log(
-            {f"Observation {i}": x for i, x in enumerate(obs)},
-            {f"Action {i}": x for i, x in enumerate(action)},
-            reward,
-        )
-        if done or truncated:
-            break
-        obs = nxt
+    """Gymnasium with flat Box observations and actions, PolicyRunner or predict(obs)."""
+    from .runners import _rollout_gym
+
+    run, _, _ = _rollout_gym(env, predict, name, seed, steps=steps, capture_obs=False)
     return run
 
 

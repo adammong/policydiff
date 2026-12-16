@@ -3,11 +3,26 @@ import base64
 import gzip
 import importlib.util
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from policydiff import recorder
+import policydiff
+from policydiff import (
+    CallableRunner,
+    HopperActorRunner,
+    PolicyRunner,
+    SB3Runner,
+    adapters,
+    artifacts,
+    as_runner,
+    diff,
+    evaluate_runners,
+    recorder,
+    same_input_actions,
+)
 from policydiff.artifacts import validate
 from policydiff.cli import read
 
@@ -279,6 +294,228 @@ class FormatSchemaTests(unittest.TestCase):
             gzip.decompress((ROOT / "policydiff" / "arm.json.gz").read_bytes()).decode("utf8")
         )
         self.validator.validate(arm)
+
+
+class RunnerTests(unittest.TestCase):
+    class MockEnv:
+        """Lightweight Gymnasium-like env that mutates its obs buffer in place."""
+
+        def __init__(self, dt=0.05, terminate_at=None):
+            self.dt = dt
+            self.terminate_at = terminate_at
+            self.obs = [0.0, 0.0]
+            self.step_count = 0
+            self.seeds = []
+
+        def reset(self, seed=None):
+            self.seeds.append(seed)
+            self.step_count = 0
+            self.obs = [float(seed or 0), 0.0]
+            return self.obs, {}
+
+        def step(self, action):
+            self.step_count += 1
+            # Mutate in place to verify runners snapshot observations before stepping.
+            self.obs[0] += float(action[0])
+            self.obs[1] = float(self.step_count)
+            done = self.terminate_at is not None and self.step_count >= self.terminate_at
+            return self.obs, -abs(self.obs[0]), done, False, {}
+
+    class StatefulSeededRunner:
+        def __init__(self, bias=0.0, name=None):
+            self.bias = bias
+            self.name = name
+            self.resets = []
+            self.counter = 0
+
+        def reset(self, seed=None):
+            self.resets.append(seed)
+            self.counter = 0
+
+        def predict(self, obs):
+            self.counter += 1
+            return [float(obs[0]) * 0.5 + self.bias + self.counter]
+
+    class ZeroArgResetRunner:
+        def __init__(self):
+            self.resets = 0
+            self.counter = 0
+
+        def reset(self):
+            self.resets += 1
+            self.counter = 0
+
+        def predict(self, obs):
+            self.counter += 1
+            return [float(obs[0]) + self.counter]
+
+    def test_protocol_reexports_and_as_runner(self):
+        for symbol in (
+            "PolicyRunner",
+            "CallableRunner",
+            "SB3Runner",
+            "HopperActorRunner",
+            "as_runner",
+            "same_input_actions",
+            "evaluate_runners",
+        ):
+            self.assertTrue(hasattr(policydiff, symbol))
+            self.assertTrue(hasattr(adapters, symbol))
+
+        seeded = self.StatefulSeededRunner()
+        zero_arg = self.ZeroArgResetRunner()
+        self.assertIsInstance(seeded, PolicyRunner)
+        self.assertIsInstance(zero_arg, PolicyRunner)
+        self.assertIs(as_runner(seeded), seeded)
+
+        calls = []
+        fn = lambda obs: [obs[0] + 1.0]
+        self.assertNotIsInstance(fn, PolicyRunner)
+        wrapped = as_runner(fn, reset_fn=lambda seed=None: calls.append(seed), name="Fn")
+        self.assertIsInstance(wrapped, CallableRunner)
+        self.assertIsInstance(wrapped, PolicyRunner)
+        wrapped.reset(seed=9)
+        self.assertEqual(calls, [9])
+        self.assertEqual(wrapped([2.0]), [3.0])
+
+        with self.assertRaises(TypeError):
+            as_runner(123)
+        with self.assertRaises(ValueError):
+            as_runner(seeded, reset_fn=lambda: None)
+
+    def test_record_gym_accepts_stateful_policy_runners(self):
+        env = self.MockEnv()
+        runner = self.StatefulSeededRunner(bias=0.25)
+        run1 = recorder.record_gym(env, runner, "seeded", seed=4, steps=3)
+        run2 = recorder.record_gym(env, runner, "seeded", seed=4, steps=3)
+        self.assertEqual(runner.resets, [4, 4])
+        # Identical seed + reset must reproduce identical trajectories.
+        self.assertEqual(run1.frames, run2.frames)
+        self.assertEqual(len(run1.frames), 3)
+
+        zero_runner = self.ZeroArgResetRunner()
+        run3 = recorder.record_gym(env, zero_runner, "zero-arg", seed=2, steps=2)
+        self.assertEqual(zero_runner.resets, 1)
+        self.assertEqual(run3.frames[0][3], 3.0)  # obs[0]=2.0, counter=1
+
+    def test_same_input_actions_resets_runner_and_supports_run(self):
+        runner = self.StatefulSeededRunner(bias=1.0)
+        observations = [[1.0, 0.0], [2.0, 1.0], [4.0, 2.0]]
+        acts1 = same_input_actions(runner, observations, seed=11)
+        acts2 = same_input_actions(runner, observations, seed=11)
+        self.assertEqual(runner.resets, [11, 11])
+        self.assertEqual(acts1, [[2.5], [4.0], [6.0]])
+        self.assertEqual(acts1, acts2)
+
+        # Works with a plain callable and with a recorded Run object.
+        env = self.MockEnv()
+        recorded = recorder.record_gym(env, lambda obs: [obs[0]], "plain", seed=3, steps=3)
+        self.assertEqual(
+            same_input_actions(lambda obs: [obs[0] * 2.0], recorded),
+            [[6.0], [12.0], [24.0]],
+        )
+
+    def test_evaluate_runners_paired_seeds_and_same_input(self):
+        env = self.MockEnv(dt=0.04, terminate_at=3)
+        runner_a = self.StatefulSeededRunner(bias=0.0, name="Baseline")
+        runner_b = self.StatefulSeededRunner(bias=2.0, name="Candidate")
+
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "eval.json"
+            episodes = evaluate_runners(
+                env,
+                runner_a,
+                runner_b,
+                seeds=[5, 8],
+                steps=5,
+                task="MockTask",
+                same_input=True,
+                output=out,
+            )
+            self.assertEqual(len(episodes), 2)
+            # runner_a resets once per seed; runner_b resets for its rollout + same-input pass.
+            self.assertEqual(runner_a.resets, [5, 8])
+            self.assertEqual(runner_b.resets, [5, 5, 8, 8])
+
+            ep0 = episodes[0]
+            self.assertEqual(ep0["task"], "MockTask")
+            self.assertEqual(ep0["seed"], 5)
+            self.assertEqual(ep0["dt"], 0.04)
+            self.assertEqual([r["name"] for r in ep0["runs"]], ["Baseline", "Candidate"])
+            self.assertEqual([r["outcome"] for r in ep0["runs"]], ["Terminated", "Terminated"])
+            self.assertEqual(len(ep0["same_input"]), len(ep0["runs"][0]["frames"]))
+            # On A's observations, runner_b differs from runner_a by exactly bias=2.0 at every step.
+            for frame_a, alt in zip(ep0["runs"][0]["frames"], ep0["same_input"]):
+                self.assertAlmostEqual(alt[0] - frame_a[3], 2.0)
+
+            # Saved file passes artifacts validation and diff.signal_stats(..., same_input=True).
+            loaded = artifacts.traces(out, 2)
+            loaded_ep = loaded[("MockTask", 5)]
+            si_stats = diff.signal_stats(loaded_ep, observations=False, same_input=True)
+            self.assertEqual(len(si_stats), 1)
+            self.assertEqual(si_stats[0]["signal"], "Action 0")
+            self.assertAlmostEqual(si_stats[0]["mae"], 2.0)
+            self.assertAlmostEqual(si_stats[0]["peak"], 2.0)
+
+        # Without same_input, runner_b resets only once per seed and key is omitted.
+        runner_a2 = self.StatefulSeededRunner(bias=0.0)
+        runner_b2 = self.StatefulSeededRunner(bias=1.0)
+        eps_no_si = evaluate_runners(
+            self.MockEnv(), runner_a2, runner_b2, seeds=[1], names=("A", "B"), steps=2
+        )
+        self.assertEqual(runner_b2.resets, [1])
+        self.assertNotIn("same_input", eps_no_si[0])
+        self.assertEqual(eps_no_si[0]["runs"][0]["outcome"], "Time limit")
+        with self.assertRaises(ValueError):
+            diff.signal_stats(eps_no_si[0], observations=False, same_input=True)
+
+        # Validation checks.
+        with self.assertRaises(ValueError):
+            evaluate_runners(self.MockEnv(), runner_a2, runner_b2, seeds=[])
+        with self.assertRaises(ValueError):
+            evaluate_runners(self.MockEnv(), runner_a2, runner_b2, seeds=[1, 1])
+        with self.assertRaises(ValueError):
+            evaluate_runners(self.MockEnv(), runner_a2, runner_b2, seeds=[1], names=("only-one",))
+
+    def test_sb3_runner_mock_model_and_missing_extra(self):
+        class FakeSB3Model:
+            def __init__(self):
+                self.calls = []
+
+            def predict(self, obs, deterministic=False):
+                self.calls.append((list(obs), deterministic))
+                return [obs[0] * 2.0], ("state",)
+
+        model = FakeSB3Model()
+        runner = SB3Runner(model, name="FakePPO")
+        self.assertIsInstance(runner, PolicyRunner)
+        runner.reset(seed=0)
+        self.assertEqual(runner.predict([1.5]), [3.0])
+        self.assertEqual(runner([2.0]), [4.0])
+        self.assertEqual(model.calls, [([1.5], True), ([2.0], True)])
+
+        with self.assertRaises(ValueError):
+            SB3Runner("checkpoint.zip")
+        with self.assertRaises(ValueError):
+            SB3Runner("checkpoint.zip", "a2c")
+        with self.assertRaises(TypeError):
+            SB3Runner(object())
+        with patch.dict(sys.modules, {"stable_baselines3": None}):
+            with self.assertRaisesRegex(ImportError, r"policydiff\[sb3\]"):
+                SB3Runner("checkpoint.zip", "ppo")
+
+    def test_hopper_actor_runner_and_validation(self):
+        actor = HopperActorRunner("sac", predict_fn=lambda obs: [obs[0] + 0.5])
+        self.assertIsInstance(actor, PolicyRunner)
+        actor.reset(seed=42)
+        self.assertEqual(actor.predict([1.0]), [1.5])
+        self.assertEqual(actor([2.0]), [2.5])
+
+        with self.assertRaises(ValueError):
+            HopperActorRunner("unknown")
+        with patch.dict(sys.modules, {"policydiff.evaluate": None}):
+            with self.assertRaisesRegex(ImportError, r"policydiff\[sim\]"):
+                HopperActorRunner("sac")
 
 
 if __name__ == "__main__":
