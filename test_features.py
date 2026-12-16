@@ -1,15 +1,33 @@
-import gzip
+import contextlib
+import importlib.metadata
 import importlib.util
+import io
+import gzip
 import json
+import policydiff
+from policydiff import render_site
+from policydiff.cli import read
+import re
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import policydiff
-from policydiff import report, render, render_site, Run, save
+from unittest import mock
+from policydiff import __version__, get_version, report, Run, save
 from policydiff.adapters import tracking, ros2_mcap, lerobot, skeleton, sb3
-from policydiff.cli import read
+from policydiff.cli import _parse_pyproject_version, _read_pyproject_version, main, render
+
+
+def _pyproject_version():
+    text = (Path(__file__).resolve().parent / "pyproject.toml").read_text(encoding="utf8")
+    try:
+        import tomllib
+    except ImportError:
+        match = re.search(r'(?ms)^\[project\]\s.*?^version\s*=\s*"([^"]+)"', text)
+        assert match is not None
+        return match.group(1)
+    return tomllib.loads(text)["project"]["version"]
 
 
 class Features(unittest.TestCase):
@@ -21,6 +39,44 @@ class Features(unittest.TestCase):
         for i in range(20):
             self.a.log({'q':i},{'u':i},1)
             self.b.log({'q':i-2},{'u':i},0)
+
+    def test_version(self):
+        expected = _pyproject_version()
+        self.assertEqual(__version__, expected)
+        self.assertEqual(get_version(), expected)
+
+        with mock.patch(
+            "policydiff.cli.importlib.metadata.version",
+            side_effect=importlib.metadata.PackageNotFoundError,
+        ):
+            self.assertEqual(get_version(), expected)
+
+        with mock.patch(
+            "policydiff.cli.importlib.metadata.version",
+            side_effect=importlib.metadata.PackageNotFoundError,
+        ), mock.patch("policydiff.cli._read_pyproject_version", return_value=None):
+            self.assertEqual(get_version(), "0.0.0+unknown")
+
+        self.assertEqual(
+            _parse_pyproject_version('[tool.other]\nversion = "9.9.9"\n[project]\nversion = "1.2.3" # comment\n'),
+            "1.2.3",
+        )
+        self.assertIsNone(_read_pyproject_version(self.path / "missing.toml"))
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "argv", ["policydiff", "--version"]), contextlib.redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as cm:
+                main()
+        self.assertEqual(cm.exception.code, 0)
+        self.assertEqual(buf.getvalue().strip(), f"policydiff {expected}")
+
+        proc = subprocess.run(
+            [sys.executable, "-m", "policydiff", "--version"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertTrue(proc.stdout.strip().endswith(f" {expected}"), proc.stdout)
 
     def test_report(self):
         save(self.path,self.a,self.b,dt=.02, task='</script>')

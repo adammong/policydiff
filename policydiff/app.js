@@ -404,7 +404,7 @@ $('file').onchange=async e=>{
  try{
   const data=await decodeJson(await f.arrayBuffer())
   const valid=(r,e)=>validRig(r)&&['name','outcome','source'].every(k=>typeof r[k]==='string'&&r[k].length>0&&r[k].length<60)&&Number.isFinite(r.score)&&Array.isArray(r.frames)&&r.frames.length>=2&&r.frames.every(row=>Array.isArray(row)&&(e.signals?row.length===e.signals.flat().length+2&&row.slice(0,-1).every(Number.isFinite)&&(row.at(-1)===null||typeof row.at(-1)==='string'):row.length===35&&row.every((x,j)=>Number.isFinite(x)&&Math.abs(x)<1e7||j>=15&&j<=17&&x===null)))
-  if(!Array.isArray(data)||!data.length||!data.every(e=>validGeometry(e)&&Number.isInteger(e.seed)&&e.dt>=.00001&&e.dt<=60&&Number.isFinite(e.dt)&&Array.isArray(e.runs)&&e.runs.length===2&&(!e.signals||typeof e.task==='string'&&Array.isArray(e.signals)&&e.signals.length===2&&e.signals.every(a=>Array.isArray(a)&&a.length&&a.every(x=>typeof x==='string'&&x.length<100)))&&e.runs.every(r=>valid(r,e))))throw Error()
+  if(!Array.isArray(data)||!data.length||!data.every(e=>(e.format===undefined||e.format===1)&&validGeometry(e)&&Number.isInteger(e.seed)&&e.dt>=.00001&&e.dt<=60&&Number.isFinite(e.dt)&&Array.isArray(e.runs)&&e.runs.length===2&&(!e.signals||typeof e.task==='string'&&Array.isArray(e.signals)&&e.signals.length===2&&e.signals.every(a=>Array.isArray(a)&&a.length&&a.every(x=>typeof x==='string'&&x.length<100)))&&e.runs.every(r=>valid(r,e))))throw Error()
   episodes=data;$('modal').close();populate();page(false)
  }catch{$('body').insertAdjacentHTML('beforeend','<p class="warn">Invalid trace. Expected two aligned runs from recorder.py or the Hopper export format.</p>')}
 }

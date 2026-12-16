@@ -1,15 +1,64 @@
 import argparse
 import gzip
+import importlib.metadata
 import json
 import math
+import re
 import sys
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from .artifacts import check_format
 from .geometry import bind_recordings, check_geometry
 
 ROOT = Path(__file__).parent
+
+
+def _parse_pyproject_version(text):
+    in_project = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            in_project = re.fullmatch(r"\[\s*project\s*\]", line) is not None
+            continue
+        if in_project:
+            match = re.match(r'^version\s*=\s*["\']([^"\']+)["\']$', line)
+            if match:
+                return match.group(1)
+    return None
+
+
+def _read_pyproject_version(pyproject=None):
+    path = Path(pyproject) if pyproject is not None else ROOT.parent / "pyproject.toml"
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf8")
+    except OSError:
+        return None
+    try:
+        import tomllib
+    except ImportError:
+        return _parse_pyproject_version(text)
+    try:
+        data = tomllib.loads(text)
+    except ValueError:
+        return None
+    version = data.get("project", {}).get("version")
+    return version if isinstance(version, str) else None
+
+
+def get_version():
+    try:
+        return importlib.metadata.version("policydiff")
+    except importlib.metadata.PackageNotFoundError:
+        return _read_pyproject_version() or "0.0.0+unknown"
+
+
+__version__ = get_version()
 
 
 def read(path):
@@ -17,11 +66,22 @@ def read(path):
     if not isinstance(data, list) or not data:
         raise ValueError("Expected a nonempty list of episodes")
     for ep in data:
+        check_format(ep)
         check_geometry(ep)
-        if len(ep["runs"]) != 2 or not 0.00001 <= ep["dt"] <= 60:
+        dt = ep["dt"]
+        if (
+            len(ep["runs"]) != 2
+            or type(dt) not in (int, float)
+            or not math.isfinite(dt)
+            or not 0.00001 <= dt <= 60
+        ):
             raise ValueError("Expected paired runs at a shared positive timestep")
         for r in ep["runs"]:
-            if len(r["frames"]) < 2 or not math.isfinite(r["score"]):
+            if (
+                len(r["frames"]) < 2
+                or type(r["score"]) not in (int, float)
+                or not math.isfinite(r["score"])
+            ):
                 raise ValueError("Expected at least two frames and a finite score")
     return data
 
@@ -197,7 +257,9 @@ def playground(args):
 
 def main():
     parser = argparse.ArgumentParser(description="Compare two robot policy recordings")
-    parser.add_argument("--version", action="version", version="%(prog)s 0.5.0")
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {get_version()}"
+    )
     cmd = parser.add_subparsers(dest="command")
     from . import diff
 
@@ -224,7 +286,7 @@ def main():
         target.add_argument(
             "--model",
             type=Path,
-            help="Local MJCF/URDF with joint names matching state columns",
+            help="Local MJCF/URDF/xacro/SDF with joint names matching state columns",
         )
         target.add_argument(
             "--action-unit", help="Unit of corresponding named joint commands"
@@ -234,7 +296,7 @@ def main():
             action="append",
             default=[],
             metavar="NAME=DIR",
-            help="ROS package directory for package:// URIs and $(find NAME)",
+            help="ROS package or Gazebo model directory for package://, model:// and $(find NAME)",
         )
         target.add_argument(
             "--xacro-arg",

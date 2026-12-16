@@ -1,0 +1,20 @@
+[
+  {
+    "format": 1,
+    "task": "TooFewFrames",
+    "signals": [["q"], ["u"]],
+    "seed": 0,
+    "dt": 0.02,
+    "runs": [
+      {
+        "name": "A",
+        "source": "Simulation",
+        "outcome": "Recorded",
+        "score": 0.0,
+        "frames": [
+          [0.0, 0.0, 0.0, null]
+        ]
+      }
+    ]
+  }
+]
