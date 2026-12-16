@@ -946,6 +946,27 @@ class OnnxRuntimeRunner(unittest.TestCase):
         )
         self.assertTrue(np.allclose(runner_io([1.0, 2.0, 3.0]), [3.0, 6.0]))
 
+    def test_batched_scalar_action_with_fixed_bias(self):
+        import numpy as np
+        from onnx import TensorProto, helper, save_model
+
+        path = self.root / "scalar.onnx"
+        def tensor(name, shape):
+            return helper.make_tensor_value_info(name, TensorProto.FLOAT, shape)
+
+        graph = helper.make_graph(
+            [helper.make_node("Add", ["obs", "bias"], ["shifted"]),
+             helper.make_node("ReduceMean", ["shifted"], ["action"], axes=[1], keepdims=0)],
+            "scalar_policy",
+            [tensor("obs", ["batch", 2]), tensor("bias", [1, 2])],
+            [tensor("action", ["batch"])],
+        )
+        save_model(helper.make_model(graph, ir_version=9,
+                                     opset_imports=[helper.make_opsetid("", 17)]), str(path))
+        runner = OnnxRunner(path, input_name="obs", extra_inputs={"bias": [1., 1.]})
+        np.testing.assert_array_equal(runner([[1., 3.], [3., 5.]]), [[3.], [5.]])
+        np.testing.assert_array_equal(runner([1., 3.]), [3.])
+
     def test_shapes_and_dtypes(self):
         import numpy as np
         from onnx import TensorProto, helper, numpy_helper, save_model
