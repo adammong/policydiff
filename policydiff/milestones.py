@@ -44,9 +44,9 @@ def detect(series, dt, name="", hold_seconds=HOLD_SECONDS):
     """Find switches between two levels in each run's values.
 
     Thresholds use hysteresis around the midpoint of the pooled 5th-95th percentile range, and a
-    switch must persist for hold_seconds so brief chatter is ignored. Each event records whether it
-    moves away from the run's starting level (labelled Grasp for gripper signals) or back to it
-    (Release). Assumes grippers start open.
+    switch must persist for hold_seconds so brief chatter is ignored. Events are named by
+    direction: for gripper-like signals a drop is Close and a rise is Open, assuming lower values
+    are more closed; other signals use Fall and Rise.
     """
     pooled = sorted(v for values in series for v in values)
     if not pooled:
@@ -58,26 +58,38 @@ def detect(series, dt, name="", hold_seconds=HOLD_SECONDS):
     mid, band = (lo + hi) / 2, 0.1 * (hi - lo)
     hold = max(1, round(hold_seconds / dt))
     grip = bool(GRIP.search(name))
+    words = {True: "Open" if grip else "Rise", False: "Close" if grip else "Fall"}
     out = []
     for values in series:
-        start = values[0] > mid
-        high, run, away, back, events = start, 0, 0, 0, []
+        high, run, counts, events = values[0] > mid, 0, {True: 0, False: 0}, []
         for i in range(1, len(values)):
             crossed = values[i] < mid - band if high else values[i] > mid + band
             run = run + 1 if crossed else 0
             if run >= hold:
                 high, run = not high, 0
-                is_away = high != start
-                if is_away:
-                    away += 1
-                    label = f"{'Grasp' if grip else 'Switch'} {away}"
-                else:
-                    back += 1
-                    label = f"{'Release' if grip else 'Return'} {back}"
+                counts[high] += 1
                 row = i - hold + 1
-                events.append({"label": label, "away": is_away, "row": row, "seconds": round(row * dt, 6)})
+                events.append({"label": f"{words[high]} {counts[high]}", "high": high, "row": row, "seconds": round(row * dt, 6)})
         out.append(events)
     return out
+
+
+def pair(events_a, events_b):
+    """Pair events in order by direction, skipping the earlier event on a mismatch.
+
+    A run that starts with the gripper closed opens it first; skipping that unmatched event keeps
+    the rest of the sequence paired with a run that started open.
+    """
+    pairs, i, j = [], 0, 0
+    while i < len(events_a) and j < len(events_b):
+        if events_a[i]["high"] == events_b[j]["high"]:
+            pairs.append((events_a[i], events_b[j]))
+            i, j = i + 1, j + 1
+        elif events_a[i]["row"] <= events_b[j]["row"]:
+            i += 1
+        else:
+            j += 1
+    return pairs
 
 
 def motion_onsets(ep, fraction=ONSET_FRACTION, hold_seconds=HOLD_SECONDS):
@@ -120,14 +132,11 @@ def analyze(ep, signal=None):
     dt = ep["dt"]
     runs = ep["runs"]
     events = detect([[row[j] for row in run["frames"]] for run in runs], dt, name)
-    pairs = []
-    for ea, eb in zip(*events):
-        if ea["away"] != eb["away"]:
-            break
-        pairs.append((ea, eb))
-    for k, run_events in enumerate(events):
-        for i, e in enumerate(run_events):
-            e["matched"] = i < len(pairs)
+    pairs = pair(*events)
+    matched = {id(e) for p in pairs for e in p}
+    for run_events in events:
+        for e in run_events:
+            e["matched"] = id(e) in matched
     starts = motion_onsets(ep)
     bounds = [("Motion start", starts[0], starts[1])]
     bounds += [(a["label"], a["row"], b["row"]) for a, b in pairs]

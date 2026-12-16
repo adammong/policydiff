@@ -163,30 +163,40 @@ function resolveMilestoneSignal(){
 }
 function detectEvents(j){
  // Hysteresis around the midpoint of the pooled 5th–95th percentile range, and a switch must
- // persist for 0.3 s, so gripper chatter does not count as a grasp or release.
+ // persist for 0.3 s, so gripper chatter does not count. Events are named by direction: for
+ // gripper signals a drop is Close and a rise is Open (lower values assumed more closed).
  const all=runs.flatMap(r=>r.frames.map(f=>f[j])).sort((a,b)=>a-b),q=p=>all[Math.round(p*(all.length-1))]
  const lo=q(.05),hi=q(.95);if(!(hi-lo>1e-9))return [[],[]]
  const mid=(lo+hi)/2,band=.1*(hi-lo),hold=Math.max(1,Math.round(.3/ep.dt)),grip=GRIP.test(signals[j][0])
  return runs.map(r=>{
-  const v=r.frames.map(f=>f[j]),start=v[0]>mid,out=[];let high=start,run=0,away=0,back=0
+  const v=r.frames.map(f=>f[j]),out=[],n={true:0,false:0};let high=v[0]>mid,run=0
   for(let i=1;i<v.length;i++){
    run=(high?v[i]<mid-band:v[i]>mid+band)?run+1:0
    if(run>=hold){
     high=!high;run=0
-    const isAway=high!==start
-    out.push({row:i-hold+1,away:isAway,label:isAway?(grip?'Grasp ':'Switch ')+(++away):(grip?'Release ':'Return ')+(++back)})
+    out.push({row:i-hold+1,high,label:(high?(grip?'Open ':'Rise '):(grip?'Close ':'Fall '))+(++n[high])})
    }
   }
   return out
  })
+}
+function pairEvents([a,b]){
+ // pair in order by direction; on a mismatch skip the earlier event, e.g. when one run starts
+ // with the gripper closed and opens it before the other run's first close
+ const pairs=[];let i=0,j=0
+ while(i<a.length&&j<b.length){
+  if(a[i].high===b[j].high)pairs.push([a[i++],b[j++]])
+  else if(a[i].row<=b[j].row)i++
+  else j++
+ }
+ return pairs
 }
 function milestoneInfo(){
  if(msSignal==null)return null
  let cache=warps.get(ep);if(!cache)warps.set(ep,cache={})
  const key='ms:'+msSignal
  if(key in cache)return cache[key]
- const events=detectEvents(msSignal),pairs=[],feat=stateFeatures()
- for(let i=0;i<Math.min(events[0].length,events[1].length)&&events[0][i].away===events[1][i].away;i++)pairs.push([events[0][i],events[1][i]])
+ const events=detectEvents(msSignal),pairs=pairEvents(events),feat=stateFeatures()
  const starts=feat?feat.map(f=>onset(f)):[0,0]
  return cache[key]={events,pairs,starts}
 }
@@ -243,7 +253,7 @@ function renderMilestones(){
   rows.push('<tr><td>'+bounds[s][0]+' → '+bounds[s+1][0]+'</td><td>'+da.toFixed(1)+' s</td><td>'+db.toFixed(1)+' s</td><td class="'+(Math.abs(d)>=1?'gap':'')+'">'+(d>0?'+':'')+d.toFixed(1)+' s</td></tr>')
  }
  ;[0,1].forEach(k=>{
-  const rest=info.events[k].slice(info.pairs.length)
+  const rest=info.events[k].filter(e=>!paired.has(e))
   if(rest.length)rows.push('<tr><td colspan="4">Only in '+escaped(names[k])+': '+rest.map(e=>e.label+' at '+t(e.row)+' s').join(', ')+'</td></tr>')
  })
  $('msTable').innerHTML=rows.join('')

@@ -84,7 +84,7 @@ def main():
             assert phase["max"] >= 120 + 10 + DELAY - 1, phase
 
             # Milestones: B grasps DELAY samples later and carries 2 s longer, so the strip and
-            # sync should pair Grasp 1 and Release 1 and report the segment timings.
+            # sync should pair Close 1 and Open 1 and report the segment timings.
             ms = choose("milestone")
             assert "Milestone sync on gripper.pos" in ms["note"], ms
             summary = page.text_content("#msSummary")
@@ -92,9 +92,9 @@ def main():
             table = page.evaluate(
                 "() => [...document.getElementById('msTable').rows].map(r => [...r.cells].map(c => c.textContent))"
             )
-            carry = next(r for r in table if r[0] == "Grasp 1 → Release 1")
+            carry = next(r for r in table if r[0] == "Close 1 → Open 1")
             assert carry[1:] == ["4.0 s", "6.0 s", "+2.0 s"], table
-            page.click("#laneA .mk:has-text('Release 1')")
+            page.click("#laneA .mk:has-text('Open 1')")
             steps = page.text_content("#frame")
             # A releases first; B is still 2 s from its own release
             assert steps == f"Steps {10 + 30 + 40} · {10 + DELAY + 30 + 40}", steps
@@ -102,9 +102,9 @@ def main():
                 "() => {const s=document.getElementById('seek');s.value=+s.value+5;s.dispatchEvent(new Event('input'))}"
             )
             waiting = page.text_content(".panel.a .status")
-            assert waiting == "Waiting at Release 1", waiting
+            assert waiting == "Waiting at Open 1", waiting
             assert page.text_content("#frame") == f"Steps {10 + 30 + 40} · {10 + DELAY + 30 + 45}"
-            page.click("#laneB .mk:has-text('Release 1')")
+            page.click("#laneB .mk:has-text('Open 1')")
             steps = page.text_content("#frame")
             assert steps == f"Steps {10 + 30 + 40} · {10 + DELAY + 30 + 60}", steps
 
