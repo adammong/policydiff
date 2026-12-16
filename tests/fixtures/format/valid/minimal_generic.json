@@ -1,0 +1,33 @@
+[
+  {
+    "task": "Minimal",
+    "signals": [
+      ["Position (m)"],
+      ["Force (N)"]
+    ],
+    "seed": 0,
+    "dt": 0.02,
+    "runs": [
+      {
+        "name": "Baseline",
+        "source": "Simulation",
+        "outcome": "Recorded",
+        "score": 1.0,
+        "frames": [
+          [0.5, 0.0, 1.0, null],
+          [0.5, 0.1, 0.9, null]
+        ]
+      },
+      {
+        "name": "Candidate",
+        "source": "Simulation",
+        "outcome": "Recorded",
+        "score": 1.2,
+        "frames": [
+          [0.6, 0.0, 1.1, null],
+          [0.6, 0.12, 0.95, null]
+        ]
+      }
+    ]
+  }
+]

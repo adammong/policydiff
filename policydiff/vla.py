@@ -12,12 +12,31 @@ because LeRobot only installs it on Linux, and offscreen rendering needs MUJOCO_
 import io
 import json
 import os
+import sys
 from pathlib import Path
 
-from .recorder import Run
+from .recorder import FORMAT_VERSION, Run
 
 ACTION = "action"
 STATE = "observation.state"
+MIN_PYTHON = (3, 12)
+
+
+def _missing_lerobot_message(exc=None):
+    version = ".".join(str(part) for part in sys.version_info[:3])
+    if tuple(sys.version_info[:2]) < MIN_PYTHON:
+        return (
+            f"policydiff vla requires Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}+ "
+            f"for the vla extra (lerobot), but found Python {version}. "
+            "Switch to Python 3.12+ and install it with: "
+            "pip install 'policydiff[vla]' (or pip install '.[vla]' from a source checkout)."
+        )
+    detail = f" ({exc})" if exc and str(exc) else ""
+    return (
+        f"policydiff vla requires lerobot{detail}. "
+        "Install the vla extra on Python 3.12+ with: "
+        "pip install 'policydiff[vla]' (or pip install '.[vla]' from a source checkout)."
+    )
 
 
 class _Tap:
@@ -183,7 +202,7 @@ def compare(policy_a, policy_b, output, *, env="libero", task="libero_spatial", 
         from lerobot.envs.factory import make_env
         from lerobot.envs.utils import close_envs
     except ImportError as exc:
-        raise ImportError("Install lerobot with the policy and simulator extras") from exc
+        raise ImportError(_missing_lerobot_message(exc)) from exc
     if episodes < 1 or image_size < 0:
         raise ValueError("Use at least one episode and a nonnegative image size")
     options = {"task": task}
@@ -206,7 +225,7 @@ def compare(policy_a, policy_b, output, *, env="libero", task="libero_spatial", 
     data = []
     for (suite, task_id, index, ep_seed), (a, out_a, _, text), (b, out_b, _, _) in zip(plan, *sides):
         run_a, run_b = a.data(out_a), b.data(out_b)
-        data.append(dict(task=f"{suite} {task_id}: {text}".strip().rstrip(":"), signals=a.schema,
+        data.append(dict(format=FORMAT_VERSION, task=f"{suite} {task_id}: {text}".strip().rstrip(":"), signals=a.schema,
                          seed=ep_seed, dt=1 / env_cfg.fps, runs=[run_a, run_b]))
     Path(output).write_text(json.dumps(data, allow_nan=False), encoding="utf8")
     return [

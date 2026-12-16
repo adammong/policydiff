@@ -1,81 +1,603 @@
-"""Optional adapters. All paired runs must share signal definitions and sampling interval."""
+"""Adapter protocol, registry, field mapping, and optional format integrations.
+
+All paired runs must share signal definitions and sampling interval.
+"""
+
+from __future__ import annotations
+
+import base64
+import gzip
 import json
 import math
 import operator
-from pathlib import Path
 import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 
+from .artifacts import validate
 from .recorder import Run, record_gym
 
-_V2_SHARD_RE = re.compile(r'episode_(\d+)\.parquet$')
-_V3_SHARD_RE = re.compile(r'file-(\d+)\.parquet$')
-_CHUNK_DIR_RE = re.compile(r'chunk-(\d+)$')
+_MCAP_MAGIC = b"\x89MCAP0\r\n"
+_PARQUET_MAGIC = b"PAR1"
+_GZIP_MAGIC = b"\x1f\x8b"
+_HOPPER_STATE = (
+    "height",
+    "pitch",
+    "hip",
+    "knee",
+    "ankle",
+    "x velocity",
+    "z velocity",
+    "pitch rate",
+    "hip rate",
+    "knee rate",
+    "ankle rate",
+)
+_HOPPER_ACTION = ("hip", "knee", "ankle")
+
+
+class MissingExtraError(ImportError):
+    """Raised when an adapter or config format requires an uninstalled optional extra."""
+
+    def __init__(self, extra: str, purpose: str | None = None):
+        self.extra = extra
+        hint = f"pip install 'policydiff[{extra}]'"
+        detail = f" for {purpose}" if purpose else ""
+        super().__init__(f"Missing optional dependency{detail}. Install with: {hint}")
+
+
+def _require_extra(module: str, extra: str, purpose: str | None = None):
+    """Import an optional dependency or raise MissingExtraError with an install hint."""
+    try:
+        top = module.split(".", 1)[0]
+        if top != module:
+            __import__(top)
+        return __import__(module, fromlist=["_"])
+    except ImportError as exc:
+        raise MissingExtraError(extra, purpose) from exc
+
+
+def _try_import(module: str):
+    """Import an optional module, returning None if unavailable."""
+    try:
+        top = module.split(".", 1)[0]
+        if top != module:
+            __import__(top)
+        return __import__(module, fromlist=["_"])
+    except ImportError:
+        return None
+
+
+@dataclass
+class EpisodeRef:
+    """Identifies one episode (or run) within a recording file or directory."""
+
+    id: str | int
+    task: str = "Robot"
+    seed: int = 0
+    name: str | None = None
+    source: str | None = None
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class UnitSpec:
+    """Unit label suffix and/or numeric scale factor applied to a signal."""
+
+    unit: str | None = None
+    scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        if self.unit is not None and (
+            not isinstance(self.unit, str) or not self.unit.strip()
+        ):
+            raise ValueError("Unit label must be a non-empty string")
+        if (
+            isinstance(self.scale, bool)
+            or not isinstance(self.scale, (int, float))
+            or not math.isfinite(self.scale)
+        ):
+            raise ValueError(f"Unit scale must be a finite number, got {self.scale!r}")
+
+    def format_label(self, name: str) -> str:
+        if not self.unit:
+            return name
+        suffix = f" ({self.unit})"
+        return name if name.endswith(suffix) else f"{name}{suffix}"
+
+    def convert(self, value: float) -> float:
+        return float(value) * float(self.scale)
+
+
+def _parse_unit_spec(value: Any) -> UnitSpec:
+    if isinstance(value, UnitSpec):
+        return value
+    if isinstance(value, str):
+        return UnitSpec(unit=value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return UnitSpec(scale=float(value))
+    if isinstance(value, dict):
+        unknown = set(value) - {"unit", "scale"}
+        if unknown:
+            raise ValueError(
+                f"Unknown unit spec keys: {', '.join(sorted(unknown))}"
+            )
+        if not value:
+            raise ValueError("Unit spec mapping must include 'unit' and/or 'scale'")
+        return UnitSpec(unit=value.get("unit"), scale=value.get("scale", 1.0))
+    raise ValueError(f"Invalid unit specification: {value!r}")
+
+
+def _normalize_field_list(value: Any, label: str) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        value = [value]
+    if (
+        not isinstance(value, (list, tuple))
+        or not value
+        or any(not isinstance(item, str) or not item.strip() for item in value)
+    ):
+        raise ValueError(f"Mapping {label!r} must be a non-empty string or list of strings")
+    return list(value)
+
+
+@dataclass
+class FieldMapping:
+    """Shared field-mapping configuration for recording adapters.
+
+    Controls which source fields map to ``state`` and ``action``, signal
+    ``renames``, and ``units`` (label suffixes and/or numeric scale factors).
+    """
+
+    state: list[str] | None = None
+    action: list[str] | None = None
+    renames: dict[str, str] = field(default_factory=dict)
+    units: dict[str, UnitSpec] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.state = _normalize_field_list(self.state, "state")
+        self.action = _normalize_field_list(self.action, "action")
+        if not isinstance(self.renames, dict) or any(
+            not isinstance(k, str) or not k or not isinstance(v, str) or not v
+            for k, v in self.renames.items()
+        ):
+            raise ValueError("Mapping 'renames' must map non-empty strings to non-empty strings")
+        self.renames = dict(self.renames)
+        if not isinstance(self.units, dict):
+            raise ValueError("Mapping 'units' must be a mapping of signal names to unit specs")
+        parsed_units: dict[str, UnitSpec] = {}
+        for k, v in self.units.items():
+            if not isinstance(k, str) or not k:
+                raise ValueError("Mapping 'units' keys must be non-empty strings")
+            parsed_units[k] = _parse_unit_spec(v)
+        self.units = parsed_units
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> FieldMapping:
+        if not isinstance(data, dict):
+            raise ValueError("Field mapping must be a JSON/YAML object")
+        unknown = set(data) - {"state", "action", "renames", "units"}
+        if unknown:
+            raise ValueError(
+                f"Unknown field-mapping keys: {', '.join(sorted(unknown))}"
+            )
+        return cls(
+            state=data.get("state"),
+            action=data.get("action"),
+            renames=data.get("renames") or {},
+            units=data.get("units") or {},
+        )
+
+    @classmethod
+    def from_file(cls, path: str | Path) -> FieldMapping:
+        p = Path(path)
+        if not p.is_file():
+            raise FileNotFoundError(f"Missing mapping file {p}")
+        text = p.read_text(encoding="utf8")
+        ext = p.suffix.lower()
+        if ext == ".json":
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(f"Invalid JSON in {p}: {exc}") from exc
+        elif ext in (".yaml", ".yml"):
+            yaml = _require_extra("yaml", "yaml", "YAML field-mapping files")
+            try:
+                data = yaml.safe_load(text)
+            except yaml.YAMLError as exc:
+                raise ValueError(f"Invalid YAML in {p}: {exc}") from exc
+        else:
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"Unsupported mapping file extension {ext!r}; use .json, .yaml, or .yml"
+                ) from exc
+        return cls.from_dict(data)
+
+    def transform_group(self, signals: dict[str, float]) -> dict[str, float]:
+        """Apply renames and unit conversions/labels to one signal group."""
+        out: dict[str, float] = {}
+        for raw_name, raw_val in signals.items():
+            renamed = self.renames.get(raw_name, raw_name)
+            spec = self.units.get(raw_name)
+            if spec is None:
+                spec = self.units.get(renamed)
+            if spec is not None:
+                label = spec.format_label(renamed)
+                val = spec.convert(raw_val)
+            else:
+                label = renamed
+                val = float(raw_val)
+            if label in out:
+                raise ValueError(f"Duplicate signal name after mapping: {label!r}")
+            out[label] = val
+        return out
+
+    def apply(
+        self, state: dict[str, float], action: dict[str, float]
+    ) -> tuple[dict[str, float], dict[str, float]]:
+        """Apply renames and unit conversions/labels to state and action dicts."""
+        return self.transform_group(state), self.transform_group(action)
+
+
+def load_mapping(
+    mapping: FieldMapping | dict[str, Any] | str | Path | None,
+) -> FieldMapping | None:
+    """Normalize a FieldMapping, dict, or JSON/YAML file path."""
+    if mapping is None or isinstance(mapping, FieldMapping):
+        return mapping
+    if isinstance(mapping, dict):
+        return FieldMapping.from_dict(mapping)
+    if isinstance(mapping, (str, Path)):
+        return FieldMapping.from_file(mapping)
+    raise TypeError(
+        f"Expected FieldMapping, dict, path, or None, got {type(mapping).__name__}"
+    )
+
+
+@runtime_checkable
+class Adapter(Protocol):
+    """Unified interface for reading episodes from a recording format."""
+
+    name: str
+    extra: str | None
+
+    def detect(self, path: str | Path) -> bool: ...
+
+    def episodes(self, path: str | Path) -> list[EpisodeRef]: ...
+
+    def load(
+        self,
+        path: str | Path,
+        ref: EpisodeRef,
+        mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+    ) -> tuple[Run, float]: ...
+
+
+_ADAPTERS: dict[str, Adapter] = {}
+
+
+def register_adapter(adapter: Adapter, *, replace: bool = False) -> Adapter:
+    """Register an adapter instance by its unique name."""
+    if not isinstance(adapter, Adapter):
+        raise TypeError("Adapter must implement the Adapter protocol")
+    if not isinstance(adapter.name, str) or not adapter.name.strip():
+        raise ValueError("Adapter name must be a non-empty string")
+    if adapter.name in _ADAPTERS and not replace:
+        raise ValueError(f"Adapter {adapter.name!r} is already registered")
+    _ADAPTERS[adapter.name] = adapter
+    return adapter
+
+
+def get_adapter(name: str) -> Adapter:
+    """Look up a registered adapter by name."""
+    if name not in _ADAPTERS:
+        available = ", ".join(sorted(_ADAPTERS))
+        raise KeyError(f"Unknown adapter {name!r}. Available adapters: {available}")
+    return _ADAPTERS[name]
+
+
+def list_adapters() -> list[Adapter]:
+    """Return all registered adapters in registration order."""
+    return list(_ADAPTERS.values())
+
+
+def detect_adapter(path: str | Path) -> Adapter:
+    """Auto-detect the registered adapter that matches a recording path."""
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(f"Missing input {p}")
+    matches = [adapter for adapter in _ADAPTERS.values() if adapter.detect(p)]
+    if not matches:
+        available = ", ".join(a.name for a in _ADAPTERS.values())
+        raise ValueError(
+            f"No adapter recognized {p}. Registered adapters: {available}"
+        )
+    if len(matches) > 1:
+        names = ", ".join(a.name for a in matches)
+        raise ValueError(
+            f"Multiple adapters matched {p}: {names}. Specify an adapter explicitly."
+        )
+    return matches[0]
 
 
 def vector(prefix, values):
-    return {f'{prefix} {i}': float(x) for i,x in enumerate(values)}
+    return {f"{prefix} {i}": float(x) for i, x in enumerate(values)}
 
 
-def isaac_sample(run, env, actions, index=0, reward=0, robot='robot'):
-    """Log one environment from Isaac Lab before applying the next action."""
-    obj = env.unwrapped.scene[robot]
-    q = obj.data.joint_pos[index].detach().cpu().tolist()
-    run.log(dict(zip(obj.joint_names, q, strict=True)),
-            vector('Action', actions[index].detach().cpu().tolist()), reward)
+def interval(times):
+    if len(times) < 2:
+        raise ValueError("Need at least two samples")
+    dt = (times[-1] - times[0]) / (len(times) - 1)
+    if dt <= 0 or any(abs(t - times[0] - i * dt) > dt * 0.1 for i, t in enumerate(times)):
+        raise ValueError("Resample irregular timestamps before comparison")
+    return dt
 
 
-def _episode_id(episode):
+def _read_native_payload(path: Path) -> list[dict[str, Any]]:
+    raw = path.read_bytes()
+    if raw.startswith(_GZIP_MAGIC):
+        raw = gzip.decompress(raw)
+    data = json.loads(raw.decode("utf8"))
+    if isinstance(data, dict):
+        data = [data]
+    if not isinstance(data, list) or not data:
+        raise ValueError(f"Expected a non-empty list of episodes in {path}")
+    return data
+
+
+def _looks_like_native_episodes(data: Any) -> bool:
+    if not isinstance(data, list) or not data:
+        return False
+    for ep in data:
+        if not isinstance(ep, dict):
+            return False
+        if isinstance(ep.get("seed"), bool) or not isinstance(ep.get("seed"), int):
+            return False
+        dt = ep.get("dt")
+        if isinstance(dt, bool) or not isinstance(dt, (int, float)):
+            return False
+        runs = ep.get("runs")
+        if not isinstance(runs, list) or not runs:
+            return False
+        for run in runs:
+            if not isinstance(run, dict):
+                return False
+            if not all(
+                k in run for k in ("name", "source", "outcome", "score", "frames")
+            ):
+                return False
+            if not isinstance(run["frames"], list):
+                return False
+    return True
+
+
+def _resolve_native_indices(ref: EpisodeRef) -> tuple[int, int]:
+    if "episode_index" in ref.meta and "run_index" in ref.meta:
+        return int(ref.meta["episode_index"]), int(ref.meta["run_index"])
+    if isinstance(ref.id, int) and not isinstance(ref.id, bool):
+        return ref.id, 0
+    if isinstance(ref.id, str):
+        if ":" in ref.id:
+            ep_str, run_str = ref.id.split(":", 1)
+            return int(ep_str), int(run_str)
+        return int(ref.id), 0
+    raise ValueError(f"Invalid native EpisodeRef id: {ref.id!r}")
+
+
+class NativeAdapter:
+    """Adapter for PolicyDiff native JSON (and .json.gz) recordings."""
+
+    name: str = "native"
+    extra: str | None = None
+
+    def detect(self, path: str | Path) -> bool:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        try:
+            with p.open("rb") as fh:
+                head = fh.read(64)
+        except OSError:
+            return False
+        if not head:
+            return False
+        stripped = head.lstrip()
+        if not head.startswith(_GZIP_MAGIC) and (
+            not stripped or stripped[0:1] not in (b"[", b"{")
+        ):
+            return False
+        try:
+            data = _read_native_payload(p)
+        except (OSError, ValueError, UnicodeDecodeError, gzip.BadGzipFile):
+            return False
+        return _looks_like_native_episodes(data)
+
+    def episodes(self, path: str | Path) -> list[EpisodeRef]:
+        p = Path(path)
+        data = _read_native_payload(p)
+        refs: list[EpisodeRef] = []
+        for ep_idx, ep in enumerate(data):
+            validate(ep)
+            task = ep.get("task", "Hopper" if "signals" not in ep else "Robot")
+            for run_idx, run_data in enumerate(ep["runs"]):
+                refs.append(
+                    EpisodeRef(
+                        id=f"{ep_idx}:{run_idx}",
+                        task=task,
+                        seed=ep["seed"],
+                        name=run_data["name"],
+                        source=run_data["source"],
+                        meta={
+                            "episode_index": ep_idx,
+                            "run_index": run_idx,
+                            "outcome": run_data["outcome"],
+                            "dt": ep["dt"],
+                            "frames": len(run_data["frames"]),
+                        },
+                    )
+                )
+        return refs
+
+    def load(
+        self,
+        path: str | Path,
+        ref: EpisodeRef,
+        mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+    ) -> tuple[Run, float]:
+        p = Path(path)
+        field_mapping = load_mapping(mapping)
+        data = _read_native_payload(p)
+        try:
+            ep_idx, run_idx = _resolve_native_indices(ref)
+        except ValueError as exc:
+            raise ValueError(f"Invalid native EpisodeRef id: {ref.id!r}") from exc
+        if not (0 <= ep_idx < len(data)):
+            raise ValueError(f"Episode index {ep_idx} out of range for {p}")
+        ep = data[ep_idx]
+        validate(ep)
+        runs = ep["runs"]
+        if not (0 <= run_idx < len(runs)):
+            raise ValueError(f"Run index {run_idx} out of range for episode {ep_idx} in {p}")
+        run_data = runs[run_idx]
+        result = Run(
+            ref.name or run_data["name"],
+            ref.source or run_data["source"],
+        )
+        generic = "signals" in ep
+        if generic:
+            state_names, action_names = ep["signals"]
+            n_state = len(state_names)
+            n_action = len(action_names)
+        for row in run_data["frames"]:
+            if generic:
+                reward = row[0]
+                raw_state = dict(zip(state_names, row[1 : 1 + n_state]))
+                raw_action = dict(
+                    zip(action_names, row[1 + n_state : 1 + n_state + n_action])
+                )
+                jpeg = base64.b64decode(row[-1]) if row[-1] is not None else None
+            else:
+                reward = row[34]
+                raw_state = dict(zip(_HOPPER_STATE, row[1:12]))
+                raw_action = dict(zip(_HOPPER_ACTION, row[12:15]))
+                jpeg = None
+            if field_mapping is not None:
+                combined = {**raw_state, **raw_action}
+                if field_mapping.state is not None:
+                    missing = [k for k in field_mapping.state if k not in combined]
+                    if missing:
+                        raise ValueError(
+                            f"Unknown native state field(s): {', '.join(missing)}"
+                        )
+                    state = {k: combined[k] for k in field_mapping.state}
+                else:
+                    state = raw_state
+                if field_mapping.action is not None:
+                    missing = [k for k in field_mapping.action if k not in combined]
+                    if missing:
+                        raise ValueError(
+                            f"Unknown native action field(s): {', '.join(missing)}"
+                        )
+                    action = {k: combined[k] for k in field_mapping.action}
+                else:
+                    action = raw_action
+                state, action = field_mapping.apply(state, action)
+            else:
+                state, action = raw_state, raw_action
+            result.log(state, action, reward=reward, jpeg=jpeg)
+        if "motion" in run_data:
+            result.motion = run_data["motion"]
+        if "skeleton" in run_data:
+            result.skeleton = run_data["skeleton"]
+        return result, float(ep["dt"])
+
+
+def _expand_parquet_fields(row: dict[str, Any], columns: list[str]) -> dict[str, float]:
+    out: dict[str, float] = {}
+    for col in columns:
+        val = row[col]
+        if isinstance(val, (list, tuple)):
+            for i, x in enumerate(val):
+                out[f"{col} {i}"] = float(x)
+        else:
+            out[col] = float(val)
+    return out
+
+
+_V2_SHARD_RE = re.compile(r"episode_(\d+)\.parquet$")
+_V3_SHARD_RE = re.compile(r"file-(\d+)\.parquet$")
+_CHUNK_DIR_RE = re.compile(r"chunk-(\d+)$")
+
+
+def _episode_id(episode: Any) -> int:
     if isinstance(episode, bool):
-        raise ValueError(f'Expected integer episode index, got {episode!r}')
+        raise ValueError(f"Expected integer episode index, got {episode!r}")
     try:
         return operator.index(episode)
     except TypeError as exc:
-        raise ValueError(f'Expected integer episode index, got {episode!r}') from exc
+        raise ValueError(f"Expected integer episode index, got {episode!r}") from exc
 
 
-def _natural_key(path, root=None):
+def _natural_key(path: Path, root: Path | None = None):
     rel = path.relative_to(root) if root is not None else path
     return tuple(
-        tuple((0, int(tok), '') if tok.isdigit() else (1, 0, tok)
-              for tok in re.split(r'(\d+)', part))
+        tuple(
+            (0, int(tok), "") if tok.isdigit() else (1, 0, tok)
+            for tok in re.split(r"(\d+)", part)
+        )
         for part in rel.parts
     )
 
 
-def _lerobot_info(root):
-    info_path = Path(root) / 'meta' / 'info.json'
+def _lerobot_info(root: Path | str) -> dict[str, Any]:
+    info_path = Path(root) / "meta" / "info.json"
     if not info_path.is_file():
-        raise ValueError(f'Unrecognized LeRobot dataset layout in {root}: missing meta/info.json')
+        raise ValueError(
+            f"Unrecognized LeRobot dataset layout in {root}: missing meta/info.json"
+        )
     try:
-        info = json.loads(info_path.read_text(encoding='utf8'))
+        info = json.loads(info_path.read_text(encoding="utf8"))
     except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f'Invalid LeRobot meta/info.json in {root}: {exc}') from exc
+        raise ValueError(f"Invalid LeRobot meta/info.json in {root}: {exc}") from exc
     if not isinstance(info, dict):
-        raise ValueError(f'Invalid LeRobot meta/info.json in {root}: expected JSON object')
+        raise ValueError(
+            f"Invalid LeRobot meta/info.json in {root}: expected JSON object"
+        )
     return info
 
 
-def _lerobot_fps(info):
+def _lerobot_fps(info: dict[str, Any] | None) -> float | None:
     if not isinstance(info, dict):
         return None
-    fps = info.get('fps')
-    if isinstance(fps, (int, float)) and not isinstance(fps, bool) and math.isfinite(fps) and fps > 0:
+    fps = info.get("fps")
+    if (
+        isinstance(fps, (int, float))
+        and not isinstance(fps, bool)
+        and math.isfinite(fps)
+        and fps > 0
+    ):
         return float(fps)
     return None
 
 
-def _lerobot_feature_names(info, feature, prefix, count):
+def _lerobot_feature_names(
+    info: dict[str, Any] | None, feature: str, prefix: str, count: int
+) -> list[str]:
     """Resolve signal names for a LeRobot feature from meta/info.json, falling back to numbered names."""
-    fallback = [f'{prefix} {i}' for i in range(count)]
+    fallback = [f"{prefix} {i}" for i in range(count)]
     if not isinstance(info, dict) or count <= 0:
         return fallback
-    features = info.get('features')
+    features = info.get("features")
     if not isinstance(features, dict):
         return fallback
     spec = features.get(feature)
     if not isinstance(spec, dict):
         return fallback
-    raw = spec.get('names')
+    raw = spec.get("names")
     candidates = None
     if isinstance(raw, list):
         if len(raw) == 1 and isinstance(raw[0], list):
@@ -89,104 +611,131 @@ def _lerobot_feature_names(info, feature, prefix, count):
                 candidates = values[0]
             else:
                 flat = [item for group in values for item in group]
-                if (all(isinstance(item, str) and item.strip() for item in flat)
-                        and len(set(flat)) == len(flat)):
+                if (
+                    all(isinstance(item, str) and item.strip() for item in flat)
+                    and len(set(flat)) == len(flat)
+                ):
                     candidates = flat
                 else:
                     candidates = [
-                        f'{key}.{item}'
+                        f"{key}.{item}"
                         for key, group in raw.items()
                         for item in group
-                        if isinstance(key, str) and key.strip()
-                        and isinstance(item, str) and item.strip()
+                        if isinstance(key, str)
+                        and key.strip()
+                        and isinstance(item, str)
+                        and item.strip()
                     ]
-    if (isinstance(candidates, list) and len(candidates) == count
-            and all(isinstance(name, str) and name.strip() for name in candidates)
-            and len(set(candidates)) == count):
+    if (
+        isinstance(candidates, list)
+        and len(candidates) == count
+        and all(isinstance(name, str) and name.strip() for name in candidates)
+        and len(set(candidates)) == count
+    ):
         return list(candidates)
     return fallback
 
 
-def _lerobot_interval(times, fps=None, sample_count=None):
+def _lerobot_interval(
+    times: list[float | None] | None,
+    fps: float | None = None,
+    sample_count: int | None = None,
+) -> float:
     count = len(times) if times is not None else (sample_count or 0)
     if count < 2:
-        raise ValueError('Need at least two samples')
+        raise ValueError("Need at least two samples")
     if times is None:
         if fps is not None:
             return 1.0 / fps
-        raise ValueError('Missing timestamp column and valid fps in meta/info.json')
+        raise ValueError("Missing timestamp column and valid fps in meta/info.json")
     if any(t is None for t in times):
         if all(t is None for t in times) and fps is not None:
             return 1.0 / fps
-        raise ValueError('Missing timestamp values in LeRobot episode')
+        raise ValueError("Missing timestamp values in LeRobot episode")
     return interval(times)
 
 
-def _lerobot_layout(root):
+def _lerobot_layout(root: Path | str) -> dict[str, Any]:
     """Validate and classify a LeRobot dataset root directory as v2 or v3."""
     root = Path(root)
     info = _lerobot_info(root)
-    data_dir = root / 'data'
+    data_dir = root / "data"
     if not data_dir.is_dir():
-        raise ValueError(f'Unrecognized LeRobot dataset layout in {root}: missing data directory')
+        raise ValueError(
+            f"Unrecognized LeRobot dataset layout in {root}: missing data directory"
+        )
 
-    version_raw = info.get('codebase_version')
+    version_raw = info.get("codebase_version")
     version_major = None
     if version_raw is not None and str(version_raw).strip():
         ver = str(version_raw).strip().lower()
-        if ver == '2' or ver.startswith(('v2', '2.')):
-            version_major = 'v2'
-        elif ver == '3' or ver.startswith(('v3', '3.')):
-            version_major = 'v3'
+        if ver == "2" or ver.startswith(("v2", "2.")):
+            version_major = "v2"
+        elif ver == "3" or ver.startswith(("v3", "3.")):
+            version_major = "v3"
         else:
-            raise ValueError(f'Unsupported LeRobot dataset version in {root}: {version_raw!r}')
+            raise ValueError(
+                f"Unsupported LeRobot dataset version in {root}: {version_raw!r}"
+            )
 
-    data_path = str(info.get('data_path') or '')
+    data_path = str(info.get("data_path") or "")
     path_hint = None
-    if '{file_index' in data_path or 'file-' in data_path:
-        path_hint = 'v3'
-    elif '{episode_index' in data_path or 'episode_' in data_path:
-        path_hint = 'v2'
+    if "{file_index" in data_path or "file-" in data_path:
+        path_hint = "v3"
+    elif "{episode_index" in data_path or "episode_" in data_path:
+        path_hint = "v2"
 
-    shards = sorted(data_dir.glob('chunk-*/*.parquet'), key=lambda p: _natural_key(p, root))
+    shards = sorted(
+        data_dir.glob("chunk-*/*.parquet"), key=lambda p: _natural_key(p, root)
+    )
     if not shards:
-        candidates = sorted(data_dir.rglob('*.parquet'), key=lambda p: _natural_key(p, root))
+        candidates = sorted(
+            data_dir.rglob("*.parquet"), key=lambda p: _natural_key(p, root)
+        )
         shards = [
-            p for p in candidates
+            p
+            for p in candidates
             if _V2_SHARD_RE.match(p.name) or _V3_SHARD_RE.match(p.name)
         ]
     if not shards:
-        raise ValueError(f'Unrecognized LeRobot dataset layout in {root}: no parquet data shards found')
+        raise ValueError(
+            f"Unrecognized LeRobot dataset layout in {root}: no parquet data shards found"
+        )
 
     v2_shards = [p for p in shards if _V2_SHARD_RE.match(p.name)]
     v3_shards = [p for p in shards if _V3_SHARD_RE.match(p.name)]
-    meta_episodes_dir = root / 'meta' / 'episodes'
+    meta_episodes_dir = root / "meta" / "episodes"
     meta_parquet = (
-        sorted(meta_episodes_dir.rglob('*.parquet'), key=lambda p: _natural_key(p, root))
-        if meta_episodes_dir.is_dir() else []
+        sorted(
+            meta_episodes_dir.rglob("*.parquet"), key=lambda p: _natural_key(p, root)
+        )
+        if meta_episodes_dir.is_dir()
+        else []
     )
-    meta_jsonl = root / 'meta' / 'episodes.jsonl'
+    meta_jsonl = root / "meta" / "episodes.jsonl"
     has_jsonl = meta_jsonl.is_file()
 
     if v3_shards and not v2_shards:
-        layout = 'v3'
+        layout = "v3"
     elif v2_shards and not v3_shards:
-        layout = 'v2'
+        layout = "v2"
     elif version_major is not None:
         layout = version_major
     elif path_hint is not None:
         layout = path_hint
     elif meta_parquet:
-        layout = 'v3'
+        layout = "v3"
     elif has_jsonl:
-        layout = 'v2'
+        layout = "v2"
     else:
-        raise ValueError(f'Unrecognized LeRobot dataset layout in {root}: expected v2 or v3 parquet shards')
+        raise ValueError(
+            f"Unrecognized LeRobot dataset layout in {root}: expected v2 or v3 parquet shards"
+        )
 
     if version_major is not None and version_major != layout:
         raise ValueError(
-            f'Inconsistent LeRobot dataset layout in {root}: '
-            f'meta/info.json specifies {version_raw!r} but data shards match {layout}'
+            f"Inconsistent LeRobot dataset layout in {root}: "
+            f"meta/info.json specifies {version_raw!r} but data shards match {layout}"
         )
 
     return dict(
@@ -199,30 +748,32 @@ def _lerobot_layout(root):
     )
 
 
-def _extract_meta_entry(row):
-    ep = row.get('episode_index')
+def _extract_meta_entry(row: dict[str, Any]):
+    ep = row.get("episode_index")
     if ep is None or isinstance(ep, bool):
-        raise ValueError(f'Invalid episode_index in LeRobot episode metadata: {ep!r}')
+        raise ValueError(
+            f"Invalid episode_index in LeRobot episode metadata: {ep!r}"
+        )
     ep_id = int(ep)
-    chunk_idx = row.get('data/chunk_index')
-    file_idx = row.get('data/file_index')
+    chunk_idx = row.get("data/chunk_index")
+    file_idx = row.get("data/file_index")
     if chunk_idx is None:
-        chunk_idx = row.get('chunk_index')
+        chunk_idx = row.get("chunk_index")
     if file_idx is None:
-        file_idx = row.get('file_index')
-    nested = row.get('data')
+        file_idx = row.get("file_index")
+    nested = row.get("data")
     if isinstance(nested, dict):
         if chunk_idx is None:
-            chunk_idx = nested.get('chunk_index')
+            chunk_idx = nested.get("chunk_index")
         if file_idx is None:
-            file_idx = nested.get('file_index')
+            file_idx = nested.get("file_index")
     shard_hint = None
     if chunk_idx is not None and file_idx is not None:
         shard_hint = (int(chunk_idx), int(file_idx))
-    length = row.get('length')
+    length = row.get("length")
     if length is None:
-        start = row.get('dataset_from_index')
-        stop = row.get('dataset_to_index')
+        start = row.get("dataset_from_index")
+        stop = row.get("dataset_to_index")
         if start is not None and stop is not None:
             length = int(stop) - int(start)
     elif length is not None:
@@ -230,24 +781,26 @@ def _extract_meta_entry(row):
     return ep_id, shard_hint, length
 
 
-def _merge_meta_rows(rows):
-    index = {}
+def _merge_meta_rows(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    index: dict[int, dict[str, Any]] = {}
     for row in rows:
         ep_id, shard_hint, length = _extract_meta_entry(row)
-        entry = index.setdefault(ep_id, {'shards': [], 'length': None})
-        if shard_hint is not None and shard_hint not in entry['shards']:
-            entry['shards'].append(shard_hint)
+        entry = index.setdefault(ep_id, {"shards": [], "length": None})
+        if shard_hint is not None and shard_hint not in entry["shards"]:
+            entry["shards"].append(shard_hint)
         if length is not None and length > 0:
-            entry['length'] = length if entry['length'] is None else max(entry['length'], length)
+            entry["length"] = (
+                length if entry["length"] is None else max(entry["length"], length)
+            )
     return index
 
 
-def _read_episodes_jsonl(path):
+def _read_episodes_jsonl(path: Path) -> dict[int, dict[str, Any]]:
     rows = []
     try:
-        text = Path(path).read_text(encoding='utf8')
+        text = Path(path).read_text(encoding="utf8")
     except OSError as exc:
-        raise ValueError(f'Failed to read {path}: {exc}') from exc
+        raise ValueError(f"Failed to read {path}: {exc}") from exc
     for lineno, line in enumerate(text.splitlines(), 1):
         stripped = line.strip()
         if not stripped:
@@ -255,53 +808,61 @@ def _read_episodes_jsonl(path):
         try:
             obj = json.loads(stripped)
         except json.JSONDecodeError as exc:
-            raise ValueError(f'Invalid JSON on line {lineno} of {path}: {exc}') from exc
+            raise ValueError(f"Invalid JSON on line {lineno} of {path}: {exc}") from exc
         if not isinstance(obj, dict):
-            raise ValueError(f'Expected JSON object on line {lineno} of {path}')
+            raise ValueError(f"Expected JSON object on line {lineno} of {path}")
         rows.append(obj)
     return _merge_meta_rows(rows)
 
 
-def _read_episodes_parquet(paths):
-    import pyarrow.parquet as pq
+def _read_episodes_parquet(paths: list[Path]) -> dict[int, dict[str, Any]]:
+    pq = _require_extra("pyarrow.parquet", "logs", "the 'lerobot' adapter")
     wanted = {
-        'episode_index', 'data/chunk_index', 'data/file_index',
-        'chunk_index', 'file_index', 'data', 'length',
-        'dataset_from_index', 'dataset_to_index',
+        "episode_index",
+        "data/chunk_index",
+        "data/file_index",
+        "chunk_index",
+        "file_index",
+        "data",
+        "length",
+        "dataset_from_index",
+        "dataset_to_index",
     }
     rows = []
     for meta_path in paths:
         pf = pq.ParquetFile(str(meta_path))
         available = set(pf.schema_arrow.names)
-        if 'episode_index' not in available:
-            raise ValueError(f'Missing episode_index column in LeRobot metadata: {meta_path}')
+        if "episode_index" not in available:
+            raise ValueError(
+                f"Missing episode_index column in LeRobot metadata: {meta_path}"
+            )
         cols = [c for c in wanted if c in available]
         rows.extend(pq.read_table(str(meta_path), columns=cols).to_pylist())
     return _merge_meta_rows(rows)
 
 
-def _load_episode_index(dataset):
-    if dataset['layout'] == 'v3':
-        if dataset['meta_parquet']:
-            return _read_episodes_parquet(dataset['meta_parquet'])
-        if dataset['meta_jsonl'] is not None:
-            return _read_episodes_jsonl(dataset['meta_jsonl'])
+def _load_episode_index(dataset: dict[str, Any]) -> dict[int, dict[str, Any]] | None:
+    if dataset["layout"] == "v3":
+        if dataset["meta_parquet"]:
+            return _read_episodes_parquet(dataset["meta_parquet"])
+        if dataset["meta_jsonl"] is not None:
+            return _read_episodes_jsonl(dataset["meta_jsonl"])
         return None
-    if dataset['meta_jsonl'] is not None:
-        return _read_episodes_jsonl(dataset['meta_jsonl'])
-    if dataset['meta_parquet']:
-        return _read_episodes_parquet(dataset['meta_parquet'])
+    if dataset["meta_jsonl"] is not None:
+        return _read_episodes_jsonl(dataset["meta_jsonl"])
+    if dataset["meta_parquet"]:
+        return _read_episodes_parquet(dataset["meta_parquet"])
     return None
 
 
-def _shard_may_contain_episode(pf, episode):
+def _shard_may_contain_episode(pf: Any, episode: int) -> bool:
     meta = pf.metadata
     if meta is None or meta.num_row_groups == 0:
         return False
     parquet_paths = [pf.schema.column(i).path for i in range(len(pf.schema))]
-    if 'episode_index' not in parquet_paths:
+    if "episode_index" not in parquet_paths:
         return True
-    col_idx = parquet_paths.index('episode_index')
+    col_idx = parquet_paths.index("episode_index")
     for rg_idx in range(meta.num_row_groups):
         stats = meta.row_group(rg_idx).column(col_idx).statistics
         if stats is None or not stats.has_min_max:
@@ -314,22 +875,38 @@ def _shard_may_contain_episode(pf, episode):
     return False
 
 
-def _read_shard_rows(shard_path, episode, shard_order):
-    import pyarrow.parquet as pq
+def _read_shard_rows(
+    shard_path: Path,
+    episode: int,
+    shard_order: int,
+    *,
+    state_cols: list[str] | None = None,
+    action_cols: list[str] | None = None,
+):
+    pq = _require_extra("pyarrow.parquet", "logs", "the 'lerobot' adapter")
     pf = pq.ParquetFile(str(shard_path))
     names = set(pf.schema_arrow.names)
-    for required in ('episode_index', 'observation.state', 'action'):
-        if required not in names:
-            raise ValueError(f'Missing required column {required!r} in {shard_path}')
+    s_cols = state_cols or ["observation.state"]
+    a_cols = action_cols or ["action"]
+    required = ["episode_index", *s_cols, *a_cols]
+    missing = [c for c in required if c not in names]
+    if missing:
+        if len(missing) == 1 and state_cols is None and action_cols is None:
+            raise ValueError(
+                f"Missing required column {missing[0]!r} in {shard_path}"
+            )
+        raise ValueError(
+            f"Missing column(s) in {shard_path}: {', '.join(missing)}. Available: {', '.join(sorted(names))}"
+        )
     if not _shard_may_contain_episode(pf, episode):
         return []
-    cols = ['observation.state', 'action']
-    for optional in ('timestamp', 'frame_index', 'index'):
+    cols = list(dict.fromkeys([*s_cols, *a_cols]))
+    for optional in ("timestamp", "frame_index", "index", "next.reward"):
         if optional in names:
             cols.append(optional)
     table = pq.read_table(
         str(shard_path),
-        filters=[('episode_index', '=', episode)],
+        filters=[("episode_index", "=", episode)],
         columns=cols,
     )
     if table.num_rows == 0:
@@ -337,31 +914,40 @@ def _read_shard_rows(shard_path, episode, shard_order):
     return [((shard_order, i), row) for i, row in enumerate(table.to_pylist())]
 
 
-def _resolve_v3_shard(dataset, chunk_idx, file_idx, shard_lookup):
-    info = dataset['info']
-    root = dataset['root']
-    data_path = info.get('data_path')
+def _resolve_v3_shard(
+    dataset: dict[str, Any], chunk_idx: int, file_idx: int, shard_lookup: dict[tuple[int, int], Path]
+) -> Path | None:
+    info = dataset["info"]
+    root = dataset["root"]
+    data_path = info.get("data_path")
     if isinstance(data_path, str) and data_path:
         try:
-            candidate = root / data_path.format(chunk_index=chunk_idx, file_index=file_idx)
+            candidate = root / data_path.format(
+                chunk_index=chunk_idx, file_index=file_idx
+            )
         except (KeyError, ValueError, IndexError):
             candidate = None
         if candidate is not None and candidate.is_file():
             return candidate
-    default = root / 'data' / f'chunk-{chunk_idx:03d}' / f'file-{file_idx:03d}.parquet'
+    default = root / "data" / f"chunk-{chunk_idx:03d}" / f"file-{file_idx:03d}.parquet"
     if default.is_file():
         return default
     return shard_lookup.get((chunk_idx, file_idx))
 
 
-def _resolve_v2_shards(dataset, episode):
-    info = dataset['info']
-    root = dataset['root']
-    matches = []
-    chunks_size = info.get('chunks_size', 1000)
-    data_path = info.get('data_path')
-    if (isinstance(data_path, str) and data_path
-            and isinstance(chunks_size, int) and not isinstance(chunks_size, bool) and chunks_size > 0):
+def _resolve_v2_shards(dataset: dict[str, Any], episode: int) -> list[Path]:
+    info = dataset["info"]
+    root = dataset["root"]
+    matches: list[Path] = []
+    chunks_size = info.get("chunks_size", 1000)
+    data_path = info.get("data_path")
+    if (
+        isinstance(data_path, str)
+        and data_path
+        and isinstance(chunks_size, int)
+        and not isinstance(chunks_size, bool)
+        and chunks_size > 0
+    ):
         try:
             candidate = root / data_path.format(
                 episode_chunk=episode // chunks_size,
@@ -371,40 +957,54 @@ def _resolve_v2_shards(dataset, episode):
             candidate = None
         if candidate is not None and candidate.is_file():
             matches.append(candidate)
-    for shard in dataset['shards']:
+    for shard in dataset["shards"]:
         m = _V2_SHARD_RE.match(shard.name)
         if m and int(m.group(1)) == episode and shard not in matches:
             matches.append(shard)
     return matches
 
 
-def _collect_dataset_rows(dataset, episode):
-    shards = dataset['shards']
+def _collect_dataset_rows(
+    dataset: dict[str, Any],
+    episode: int,
+    *,
+    state_cols: list[str] | None = None,
+    action_cols: list[str] | None = None,
+):
+    shards = dataset["shards"]
     shard_pos = {p.resolve(): i for i, p in enumerate(shards)}
-    visited = set()
+    visited: set[Path] = set()
     rows = []
 
-    def read_once(path):
+    def read_once(path: Path) -> int:
         key = path.resolve()
         if key in visited:
             return 0
         visited.add(key)
-        found = _read_shard_rows(path, episode, shard_pos.get(key, len(shards)))
+        found = _read_shard_rows(
+            path,
+            episode,
+            shard_pos.get(key, len(shards)),
+            state_cols=state_cols,
+            action_cols=action_cols,
+        )
         rows.extend(found)
         return len(found)
 
     ep_index = _load_episode_index(dataset)
     if ep_index is not None and episode not in ep_index:
-        raise ValueError(f'Episode {episode} not found in LeRobot dataset {dataset["root"]}')
+        raise ValueError(
+            f'Episode {episode} not found in LeRobot dataset {dataset["root"]}'
+        )
 
-    if dataset['layout'] == 'v2':
+    if dataset["layout"] == "v2":
         for shard in _resolve_v2_shards(dataset, episode):
             read_once(shard)
         if not rows:
             for shard in shards:
                 read_once(shard)
     else:
-        shard_lookup = {}
+        shard_lookup: dict[tuple[int, int], Path] = {}
         for shard in shards:
             fm = _V3_SHARD_RE.match(shard.name)
             cm = _CHUNK_DIR_RE.match(shard.parent.name)
@@ -413,8 +1013,8 @@ def _collect_dataset_rows(dataset, episode):
 
         entry = ep_index.get(episode) if ep_index is not None else None
         hinted_positions = []
-        if entry and entry['shards']:
-            for chunk_idx, file_idx in entry['shards']:
+        if entry and entry["shards"]:
+            for chunk_idx, file_idx in entry["shards"]:
                 resolved = _resolve_v3_shard(dataset, chunk_idx, file_idx, shard_lookup)
                 if resolved is not None:
                     read_once(resolved)
@@ -428,170 +1028,555 @@ def _collect_dataset_rows(dataset, episode):
                     if added == 0:
                         break
                     pos += 1
-        expected_len = entry['length'] if entry else None
+        expected_len = entry["length"] if entry else None
         if not rows or (expected_len is not None and len(rows) < expected_len):
             for shard in shards:
                 read_once(shard)
 
     if not rows:
-        raise ValueError(f'Episode {episode} not found in LeRobot dataset {dataset["root"]}')
+        raise ValueError(
+            f'Episode {episode} not found in LeRobot dataset {dataset["root"]}'
+        )
     return rows
 
 
-def _build_lerobot_run(indexed_rows, name, source, info=None):
-    has_timestamp = all('timestamp' in row and row['timestamp'] is not None for _, row in indexed_rows)
-    has_frame_index = all('frame_index' in row and row['frame_index'] is not None for _, row in indexed_rows)
-    has_index = all('index' in row and row['index'] is not None for _, row in indexed_rows)
+def _build_lerobot_run(
+    indexed_rows: list[tuple[tuple[int, int], dict[str, Any]]],
+    name: str,
+    source: str,
+    info: dict[str, Any] | None = None,
+    *,
+    field_mapping: FieldMapping | None = None,
+) -> tuple[Run, float]:
+    has_timestamp = all(
+        "timestamp" in row and row["timestamp"] is not None for _, row in indexed_rows
+    )
+    has_frame_index = all(
+        "frame_index" in row and row["frame_index"] is not None
+        for _, row in indexed_rows
+    )
+    has_index = all(
+        "index" in row and row["index"] is not None for _, row in indexed_rows
+    )
 
     if has_timestamp and has_frame_index:
-        indexed_rows.sort(key=lambda item: (item[1]['timestamp'], item[1]['frame_index'], item[0]))
+        indexed_rows.sort(
+            key=lambda item: (item[1]["timestamp"], item[1]["frame_index"], item[0])
+        )
     elif has_timestamp:
-        indexed_rows.sort(key=lambda item: (item[1]['timestamp'], item[0]))
+        indexed_rows.sort(key=lambda item: (item[1]["timestamp"], item[0]))
     elif has_frame_index:
-        indexed_rows.sort(key=lambda item: (item[1]['frame_index'], item[0]))
+        indexed_rows.sort(key=lambda item: (item[1]["frame_index"], item[0]))
     elif has_index:
-        indexed_rows.sort(key=lambda item: (item[1]['index'], item[0]))
+        indexed_rows.sort(key=lambda item: (item[1]["index"], item[0]))
     else:
         indexed_rows.sort(key=lambda item: item[0])
 
     rows = [row for _, row in indexed_rows]
-    first_state = rows[0]['observation.state']
-    first_action = rows[0]['action']
-    if not isinstance(first_state, (list, tuple)) or not isinstance(first_action, (list, tuple)):
-        raise ValueError('Expected sequence values for observation.state and action')
-    if not first_state or not first_action:
-        raise ValueError('Include state and action signals')
+    use_default_state = field_mapping is None or field_mapping.state is None
+    use_default_action = field_mapping is None or field_mapping.action is None
 
-    state_names = _lerobot_feature_names(info, 'observation.state', 'State', len(first_state))
-    action_names = _lerobot_feature_names(info, 'action', 'Action', len(first_action))
-
-    result = Run(name, source)
-    for row in rows:
-        state_vals = row['observation.state']
-        action_vals = row['action']
-        if (not isinstance(state_vals, (list, tuple)) or not isinstance(action_vals, (list, tuple))
-                or len(state_vals) != len(state_names) or len(action_vals) != len(action_names)):
-            raise ValueError('Inconsistent state or action width in LeRobot episode')
-        result.log(
-            {k: float(v) for k, v in zip(state_names, state_vals, strict=True)},
-            {k: float(v) for k, v in zip(action_names, action_vals, strict=True)},
+    state_names: list[str] | None = None
+    action_names: list[str] | None = None
+    if use_default_state:
+        first_state = rows[0]["observation.state"]
+        if not isinstance(first_state, (list, tuple)):
+            raise ValueError("Expected sequence values for observation.state and action")
+        if not first_state:
+            raise ValueError("Include state and action signals")
+        state_names = _lerobot_feature_names(
+            info, "observation.state", "State", len(first_state)
+        )
+    if use_default_action:
+        first_action = rows[0]["action"]
+        if not isinstance(first_action, (list, tuple)):
+            raise ValueError("Expected sequence values for observation.state and action")
+        if not first_action:
+            raise ValueError("Include state and action signals")
+        action_names = _lerobot_feature_names(
+            info, "action", "Action", len(first_action)
         )
 
-    has_any_timestamp_col = any('timestamp' in row for row in rows)
-    times = [row.get('timestamp') for row in rows] if has_any_timestamp_col else None
+    result = Run(name, source)
+    has_reward = any("next.reward" in row and row["next.reward"] is not None for row in rows)
+    for row in rows:
+        if use_default_state:
+            assert state_names is not None
+            state_vals = row["observation.state"]
+            if (
+                not isinstance(state_vals, (list, tuple))
+                or len(state_vals) != len(state_names)
+            ):
+                raise ValueError("Inconsistent state or action width in LeRobot episode")
+            state = {k: float(v) for k, v in zip(state_names, state_vals, strict=True)}
+        else:
+            assert field_mapping is not None and field_mapping.state is not None
+            state = _expand_parquet_fields(row, field_mapping.state)
+
+        if use_default_action:
+            assert action_names is not None
+            action_vals = row["action"]
+            if (
+                not isinstance(action_vals, (list, tuple))
+                or len(action_vals) != len(action_names)
+            ):
+                raise ValueError("Inconsistent state or action width in LeRobot episode")
+            action = {
+                k: float(v) for k, v in zip(action_names, action_vals, strict=True)
+            }
+        else:
+            assert field_mapping is not None and field_mapping.action is not None
+            action = _expand_parquet_fields(row, field_mapping.action)
+
+        if field_mapping is not None:
+            state, action = field_mapping.apply(state, action)
+        reward = (
+            float(row["next.reward"])
+            if has_reward and row.get("next.reward") is not None
+            else 0.0
+        )
+        result.log(state, action, reward=reward)
+
+    has_any_timestamp_col = any("timestamp" in row for row in rows)
+    times = [row.get("timestamp") for row in rows] if has_any_timestamp_col else None
     dt = _lerobot_interval(times, fps=_lerobot_fps(info), sample_count=len(rows))
     return result, dt
 
 
-def lerobot_episodes(path):
+def lerobot_episodes(path: str | Path) -> list[int]:
     """List sorted episode indices in a LeRobot parquet shard or v2/v3 dataset directory."""
     p = Path(path)
     if not p.exists():
-        raise FileNotFoundError(f'LeRobot path not found: {p}')
+        raise FileNotFoundError(f"LeRobot path not found: {p}")
     if p.is_dir():
         dataset = _lerobot_layout(p)
         ep_index = _load_episode_index(dataset)
         if ep_index is not None:
             return sorted(ep_index)
-        import pyarrow.parquet as pq
-        episodes = set()
-        for shard in dataset['shards']:
+        pq = _require_extra("pyarrow.parquet", "logs", "the 'lerobot' adapter")
+        episodes: set[int] = set()
+        for shard in dataset["shards"]:
             pf = pq.ParquetFile(str(shard))
-            if 'episode_index' not in pf.schema_arrow.names:
-                raise ValueError(f'Missing required column "episode_index" in {shard}')
-            col = pq.read_table(str(shard), columns=['episode_index'])['episode_index']
+            if "episode_index" not in pf.schema_arrow.names:
+                raise ValueError(
+                    f'Missing required column "episode_index" in {shard}'
+                )
+            col = pq.read_table(str(shard), columns=["episode_index"])[
+                "episode_index"
+            ]
             episodes.update(int(x) for x in col.to_pylist() if x is not None)
         return sorted(episodes)
     if p.is_file():
-        import pyarrow.parquet as pq
+        pq = _require_extra("pyarrow.parquet", "logs", "the 'lerobot' adapter")
         pf = pq.ParquetFile(str(p))
-        if 'episode_index' not in pf.schema_arrow.names:
+        if "episode_index" not in pf.schema_arrow.names:
             raise ValueError(f'Missing required column "episode_index" in {p}')
-        col = pq.read_table(str(p), columns=['episode_index'])['episode_index']
+        col = pq.read_table(str(p), columns=["episode_index"])["episode_index"]
         return sorted({int(x) for x in col.to_pylist() if x is not None})
-    raise ValueError(f'Unsupported LeRobot path: {p}')
+    raise ValueError(f"Unsupported LeRobot path: {p}")
 
 
-def lerobot(path, episode, name, source='Hardware'):
-    """Read one episode from a LeRobot parquet shard or v2/v3 dataset directory."""
-    ep = _episode_id(episode)
-    p = Path(path)
-    if not p.exists():
-        raise FileNotFoundError(f'LeRobot path not found: {p}')
-    if p.is_dir():
-        dataset = _lerobot_layout(p)
-        indexed_rows = _collect_dataset_rows(dataset, ep)
-        return _build_lerobot_run(indexed_rows, name, source, info=dataset['info'])
-    if p.is_file():
-        indexed_rows = _read_shard_rows(p, ep, 0)
+class LeRobotAdapter:
+    """Adapter for LeRobot Parquet shards and v2/v3 dataset directories."""
+
+    name: str = "lerobot"
+    extra: str | None = "logs"
+
+    def detect(self, path: str | Path) -> bool:
+        p = Path(path)
+        if p.is_dir():
+            if not (p / "meta" / "info.json").is_file() or not (p / "data").is_dir():
+                return False
+            try:
+                _lerobot_layout(p)
+                return True
+            except ValueError:
+                return False
+        if not p.is_file():
+            return False
+        try:
+            with p.open("rb") as fh:
+                head = fh.read(4)
+        except OSError:
+            return False
+        is_parquet = head == _PARQUET_MAGIC
+        if not is_parquet and p.suffix.lower() != ".parquet":
+            return False
+        pq = _try_import("pyarrow.parquet")
+        if pq is None:
+            return is_parquet or p.suffix.lower() == ".parquet"
+        if not is_parquet:
+            return False
+        try:
+            schema = pq.read_schema(p)
+        except Exception:
+            return False
+        return {"episode_index", "timestamp"}.issubset(schema.names)
+
+    def episodes(self, path: str | Path) -> list[EpisodeRef]:
+        pq = _require_extra("pyarrow.parquet", self.extra, f"the {self.name!r} adapter")
+        p = Path(path)
+        if p.is_dir():
+            return [
+                EpisodeRef(
+                    id=ep_id,
+                    task=p.name,
+                    seed=ep_id,
+                    source="Hardware",
+                    meta={"episode_index": ep_id},
+                )
+                for ep_id in lerobot_episodes(p)
+            ]
+        schema_names = set(pq.read_schema(p).names)
+        if "episode_index" not in schema_names:
+            raise ValueError(f"Expected 'episode_index' column in {p}")
+        cols = ["episode_index"]
+        has_task = "task" in schema_names
+        has_task_index = "task_index" in schema_names
+        if has_task:
+            cols.append("task")
+        elif has_task_index:
+            cols.append("task_index")
+        table = pq.read_table(p, columns=cols)
+        counts: dict[int, int] = {}
+        tasks: dict[int, str] = {}
+        for row in table.to_pylist():
+            ep_id = int(row["episode_index"])
+            counts[ep_id] = counts.get(ep_id, 0) + 1
+            if ep_id not in tasks:
+                if has_task and row["task"] is not None:
+                    tasks[ep_id] = str(row["task"])
+                elif has_task_index and row["task_index"] is not None:
+                    tasks[ep_id] = f"task_{row['task_index']}"
+                else:
+                    tasks[ep_id] = p.stem
+        return [
+            EpisodeRef(
+                id=ep_id,
+                task=tasks[ep_id],
+                seed=ep_id,
+                source="Hardware",
+                meta={"episode_index": ep_id, "frames": counts[ep_id]},
+            )
+            for ep_id in sorted(counts)
+        ]
+
+    def load(
+        self,
+        path: str | Path,
+        ref: EpisodeRef,
+        mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+    ) -> tuple[Run, float]:
+        p = Path(path)
+        field_mapping = load_mapping(mapping)
+        ep_id = _episode_id(ref.meta.get("episode_index", ref.id))
+        state_cols = (
+            field_mapping.state
+            if field_mapping is not None and field_mapping.state is not None
+            else None
+        )
+        action_cols = (
+            field_mapping.action
+            if field_mapping is not None and field_mapping.action is not None
+            else None
+        )
+        name = ref.name or f"episode_{ep_id}"
+        source = ref.source or "Hardware"
+        if p.is_dir():
+            dataset = _lerobot_layout(p)
+            _require_extra("pyarrow.parquet", self.extra, f"the {self.name!r} adapter")
+            indexed_rows = _collect_dataset_rows(
+                dataset, ep_id, state_cols=state_cols, action_cols=action_cols
+            )
+            return _build_lerobot_run(
+                indexed_rows,
+                name,
+                source,
+                info=dataset["info"],
+                field_mapping=field_mapping,
+            )
+        _require_extra("pyarrow.parquet", self.extra, f"the {self.name!r} adapter")
+        if not p.exists():
+            raise FileNotFoundError(f"LeRobot path not found: {p}")
+        if not p.is_file():
+            raise ValueError(f"Unsupported LeRobot path: {p}")
+        indexed_rows = _read_shard_rows(
+            p, ep_id, 0, state_cols=state_cols, action_cols=action_cols
+        )
         if not indexed_rows:
-            raise ValueError(f'Episode {ep} not found in {p}')
-        return _build_lerobot_run(indexed_rows, name, source, info=None)
-    raise ValueError(f'Unsupported LeRobot path: {p}')
+            raise ValueError(f"Episode {ep_id} not found in {p}")
+        return _build_lerobot_run(
+            indexed_rows, name, source, info=None, field_mapping=field_mapping
+        )
 
 
-def interval(times):
-    if len(times)<2:
-        raise ValueError('Need at least two samples')
-    dt=(times[-1]-times[0])/(len(times)-1)
-    if dt<=0 or any(abs(t-times[0]-i*dt) > dt*.1 for i,t in enumerate(times)):
-        raise ValueError('Resample irregular timestamps before comparison')
-    return dt
+def _extract_joint_state_group(
+    msg: Any,
+    names: list[str],
+    sorted_names: list[str],
+    fields: list[str] | None,
+    default_field: str,
+) -> dict[str, float]:
+    def _array_map(attr: str) -> dict[str, float]:
+        values = getattr(msg, attr, None)
+        if values is None or len(values) != len(names):
+            raise ValueError(
+                f"JointState field {attr!r} missing or length does not match joint names"
+            )
+        return dict(zip(names, values, strict=True))
+
+    if fields is None:
+        arr = _array_map(default_field)
+        if default_field == "position":
+            return {k: float(arr[k]) for k in sorted_names}
+        return {f"{k} {default_field}": float(arr[k]) for k in sorted_names}
+
+    out: dict[str, float] = {}
+    cache: dict[str, dict[str, float]] = {}
+
+    def _get_map(attr: str) -> dict[str, float]:
+        if attr not in cache:
+            cache[attr] = _array_map(attr)
+        return cache[attr]
+
+    for selector in fields:
+        if selector in ("position", "velocity", "effort"):
+            arr = _get_map(selector)
+            for k in sorted_names:
+                label = k if selector == "position" else f"{k} {selector}"
+                out[label] = float(arr[k])
+        elif "." in selector:
+            attr, joint = selector.split(".", 1)
+            if attr not in ("position", "velocity", "effort"):
+                raise ValueError(
+                    f"Unknown JointState field {selector!r}; expected position, velocity, or effort"
+                )
+            arr = _get_map(attr)
+            if joint not in arr:
+                raise ValueError(
+                    f"Unknown joint {joint!r} in JointState. Available: {', '.join(sorted_names)}"
+                )
+            out[selector] = float(arr[joint])
+        else:
+            arr = _get_map(default_field)
+            if selector not in arr:
+                raise ValueError(
+                    f"Unknown JointState field or joint {selector!r}. Available: position, velocity, effort, {', '.join(sorted_names)}"
+                )
+            label = selector if default_field == "position" else f"{selector} {default_field}"
+            out[label] = float(arr[selector])
+    return out
 
 
-def ros2_mcap(path, name, topic='/joint_states', source='Hardware'):
+class Ros2McapAdapter:
+    """Adapter for ROS 2 MCAP recordings (CDR JointState messages)."""
+
+    name: str = "ros2_mcap"
+    extra: str | None = "logs"
+
+    def detect(self, path: str | Path) -> bool:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        try:
+            with p.open("rb") as fh:
+                head = fh.read(len(_MCAP_MAGIC))
+        except OSError:
+            return False
+        return head == _MCAP_MAGIC or (not head and p.suffix.lower() == ".mcap")
+
+    def episodes(self, path: str | Path) -> list[EpisodeRef]:
+        mcap_decoder = _require_extra(
+            "mcap_ros2.decoder", self.extra, f"the {self.name!r} adapter"
+        )
+        mcap_reader = _require_extra(
+            "mcap.reader", self.extra, f"the {self.name!r} adapter"
+        )
+        p = Path(path)
+        joint_topics: dict[str, dict[str, Any]] = {}
+        all_topics: dict[str, dict[str, Any]] = {}
+        with p.open("rb") as fh:
+            reader = mcap_reader.make_reader(
+                fh, decoder_factories=[mcap_decoder.DecoderFactory()]
+            )
+            summary = reader.get_summary()
+            if summary is not None and summary.channels:
+                counts = (
+                    summary.statistics.channel_message_counts
+                    if summary.statistics is not None
+                    else {}
+                )
+                for ch_id, channel in summary.channels.items():
+                    schema = summary.schemas.get(channel.schema_id)
+                    schema_name = schema.name if schema is not None else ""
+                    info = {
+                        "topic": channel.topic,
+                        "schema": schema_name,
+                        "messages": counts.get(ch_id, 0),
+                    }
+                    all_topics[channel.topic] = info
+                    if schema_name == "sensor_msgs/msg/JointState":
+                        joint_topics[channel.topic] = info
+            if not all_topics:
+                fh.seek(0)
+                reader = mcap_reader.make_reader(
+                    fh, decoder_factories=[mcap_decoder.DecoderFactory()]
+                )
+                for schema, channel, _message, _ros_msg in reader.iter_decoded_messages():
+                    topic = channel.topic
+                    schema_name = schema.name if schema is not None else ""
+                    info = all_topics.setdefault(
+                        topic, {"topic": topic, "schema": schema_name, "messages": 0}
+                    )
+                    info["messages"] += 1
+                    if schema_name == "sensor_msgs/msg/JointState":
+                        joint_topics[topic] = info
+        selected = joint_topics or all_topics
+        return [
+            EpisodeRef(
+                id=topic,
+                task=p.stem,
+                seed=0,
+                source="Hardware",
+                meta=dict(selected[topic]),
+            )
+            for topic in sorted(selected)
+        ]
+
+    def load(
+        self,
+        path: str | Path,
+        ref: EpisodeRef,
+        mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+    ) -> tuple[Run, float]:
+        mcap_decoder = _require_extra(
+            "mcap_ros2.decoder", self.extra, f"the {self.name!r} adapter"
+        )
+        mcap_reader = _require_extra(
+            "mcap.reader", self.extra, f"the {self.name!r} adapter"
+        )
+        field_mapping = load_mapping(mapping)
+        topic = ref.meta.get("topic")
+        if topic is None:
+            topic = (
+                ref.id
+                if isinstance(ref.id, str) and ref.id.startswith("/")
+                else "/joint_states"
+            )
+        result = Run(ref.name or str(ref.id), ref.source or "Hardware")
+        times: list[int] = []
+        state_fields = field_mapping.state if field_mapping is not None else None
+        action_fields = field_mapping.action if field_mapping is not None else None
+        with Path(path).open("rb") as fh:
+            reader = mcap_reader.make_reader(
+                fh, decoder_factories=[mcap_decoder.DecoderFactory()]
+            )
+            for _schema, _channel, message, msg in reader.iter_decoded_messages(
+                topics=[topic]
+            ):
+                names = list(msg.name)
+                if len(set(names)) != len(names) or not names:
+                    raise ValueError("Expected unique joint names")
+                sorted_names = sorted(names)
+                state = _extract_joint_state_group(
+                    msg, names, sorted_names, state_fields, "position"
+                )
+                action = _extract_joint_state_group(
+                    msg, names, sorted_names, action_fields, "effort"
+                )
+                if field_mapping is not None:
+                    state, action = field_mapping.apply(state, action)
+                result.log(state, action)
+                times.append(message.log_time)
+        return result, interval(times) * 1e-9
+
+
+register_adapter(NativeAdapter())
+register_adapter(LeRobotAdapter())
+register_adapter(Ros2McapAdapter())
+
+
+def isaac_sample(run, env, actions, index=0, reward=0, robot="robot"):
+    """Log one environment from Isaac Lab before applying the next action."""
+    obj = env.unwrapped.scene[robot]
+    q = obj.data.joint_pos[index].detach().cpu().tolist()
+    run.log(
+        dict(zip(obj.joint_names, q, strict=True)),
+        vector("Action", actions[index].detach().cpu().tolist()),
+        reward,
+    )
+
+
+def lerobot(path, episode, name, source="Hardware", *, mapping=None):
+    """Read one episode from a LeRobot parquet shard or v2/v3 dataset directory."""
+    return get_adapter("lerobot").load(
+        path,
+        EpisodeRef(id=episode, name=name, source=source),
+        mapping=mapping,
+    )
+
+
+def ros2_mcap(path, name, topic="/joint_states", source="Hardware", *, mapping=None):
     """Read CDR JointState packets with effort measurements, using MCAP log time."""
-    from mcap_ros2.reader import read_ros2_messages
-    result = Run(name,source)
-    times = []
-    for event in read_ros2_messages(str(path),topics=[topic]):
-        msg=event.ros_msg
-        names=list(msg.name)
-        if len(set(names))!=len(names) or not names:
-            raise ValueError('Expected unique joint names')
-        state=dict(zip(names,msg.position,strict=True))
-        effort=dict(zip(names,msg.effort,strict=True))
-        result.log(dict(sorted(state.items())),{f'{k} effort':effort[k] for k in sorted(names)})
-        times.append(event.log_time_ns)
-    return result, interval(times)*1e-9
+    return get_adapter("ros2_mcap").load(
+        path,
+        EpisodeRef(id=topic, name=name, source=source, meta={"topic": topic}),
+        mapping=mapping,
+    )
 
 
 def sb3(path, algo, env, name, seed, steps=1000):
     """Load a trusted local Stable-Baselines3 archive in a flat Box environment."""
     from stable_baselines3 import PPO, SAC, TD3
-    model={'ppo':PPO,'sac':SAC,'td3':TD3}[algo.lower()].load(path,device='cpu')
-    return record_gym(env,lambda obs:model.predict(obs,deterministic=True)[0],name,seed,steps)
+
+    model = {"ppo": PPO, "sac": SAC, "td3": TD3}[algo.lower()].load(path, device="cpu")
+    return record_gym(
+        env, lambda obs: model.predict(obs, deterministic=True)[0], name, seed, steps
+    )
 
 
 def skeleton(run, model_path, qpos):
     """Compute animated body origins from full MuJoCo qpos rows (world frame)."""
     import mujoco
-    model=mujoco.MjModel.from_xml_path(str(model_path))
-    data=mujoco.MjData(model)
-    positions=[]
+
+    model = mujoco.MjModel.from_xml_path(str(model_path))
+    data = mujoco.MjData(model)
+    positions = []
     for row in qpos:
-        if len(row)!=model.nq:
-            raise ValueError(f'Expected {model.nq} qpos values')
-        data.qpos[:]=row
-        mujoco.mj_forward(model,data)
+        if len(row) != model.nq:
+            raise ValueError(f"Expected {model.nq} qpos values")
+        data.qpos[:] = row
+        mujoco.mj_forward(model, data)
         positions.append(data.xpos[1:].round(6).tolist())
-    if len(positions)!=len(run.frames) or model.nbody<3:
-        raise ValueError('Expected one pose per frame and at least two moving bodies')
-    run.skeleton=dict(parents=(model.body_parentid[1:]-1).tolist(), poses=positions)
+    if len(positions) != len(run.frames) or model.nbody < 3:
+        raise ValueError(
+            "Expected one pose per frame and at least two moving bodies"
+        )
+    run.skeleton = dict(parents=(model.body_parentid[1:] - 1).tolist(), poses=positions)
     return run
 
 
 def tracking(a, b, signal, dt, max_shift=20):
     """Estimate B's lag vs A by minimizing RMSE over a fixed central window."""
     from math import sqrt
-    if a.schema != b.schema or dt<=0 or max_shift<0:
-        raise ValueError('Check signal schemas, interval and lag range')
-    index = a.schema[0].index(signal)+1
-    length = min(len(a.frames),len(b.frames))-2*max_shift
-    if length<3:
-        raise ValueError('Reduce max_shift or supply more samples')
+
+    if a.schema != b.schema or dt <= 0 or max_shift < 0:
+        raise ValueError("Check signal schemas, interval and lag range")
+    index = a.schema[0].index(signal) + 1
+    length = min(len(a.frames), len(b.frames)) - 2 * max_shift
+    if length < 3:
+        raise ValueError("Reduce max_shift or supply more samples")
+
     def rmse(shift):
-        return sqrt(sum((a.frames[i][index]-b.frames[i+shift][index])**2
-                        for i in range(max_shift,max_shift+length))/length)
-    lag=min(range(-max_shift,max_shift+1),key=lambda i:(rmse(i),abs(i)))
-    return dict(lag_seconds=lag*dt,rmse=rmse(0),aligned_rmse=rmse(lag),samples=length)
+        return sqrt(
+            sum(
+                (a.frames[i][index] - b.frames[i + shift][index]) ** 2
+                for i in range(max_shift, max_shift + length)
+            )
+            / length
+        )
+
+    lag = min(range(-max_shift, max_shift + 1), key=lambda i: (rmse(i), abs(i)))
+    return dict(
+        lag_seconds=lag * dt, rmse=rmse(0), aligned_rmse=rmse(lag), samples=length
+    )
