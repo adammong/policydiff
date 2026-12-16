@@ -9,6 +9,8 @@ import base64
 import gzip
 import json
 import math
+import pickle
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -925,3 +927,90 @@ def tracking(a, b, signal, dt, max_shift=20):
     return dict(
         lag_seconds=lag * dt, rmse=rmse(0), aligned_rmse=rmse(lag), samples=length
     )
+
+
+class TorchScriptRunner:
+    """Run a trusted TorchScript policy archive on CPU under torch.no_grad()."""
+
+    def __init__(self, path, *, allow_torchscript=False, dtype=None):
+        path = Path(path)
+        if not allow_torchscript:
+            raise ValueError(
+                f"{path.name} is a TorchScript archive, which loads executable code. "
+                "Only load trusted exports, and pass allow_torchscript=True to opt in"
+            )
+        try:
+            import torch
+        except ImportError as exc:
+            raise ValueError("Install the weights extra for TorchScript policies") from exc
+        try:
+            module = torch.jit.load(str(path), map_location="cpu")
+        except (
+            RuntimeError,
+            OSError,
+            zipfile.BadZipFile,
+            pickle.UnpicklingError,
+        ) as exc:
+            raise ValueError(f"Cannot load TorchScript policy {path}") from exc
+        module.eval()
+        self._torch = torch
+        self.path = path
+        self.module = module
+        if dtype is None:
+            self.dtype = next(
+                (p.dtype for p in module.parameters() if p.is_floating_point()),
+                torch.float32,
+            )
+        elif isinstance(dtype, str):
+            resolved = getattr(torch, dtype, None)
+            if not isinstance(resolved, torch.dtype):
+                raise ValueError(f"Unknown torch dtype {dtype!r}")
+            self.dtype = resolved
+        else:
+            self.dtype = dtype
+
+    def reset(self):
+        """Reset recurrent state if the exported module defines reset() or reset_memory()."""
+        for name in ("reset", "reset_memory"):
+            fn = getattr(self.module, name, None)
+            if callable(fn):
+                with self._torch.no_grad():
+                    fn()
+                return
+
+    def predict(self, obs):
+        """Compute deterministic policy action on CPU without gradients."""
+        torch = self._torch
+        tensor = torch.as_tensor(obs, dtype=self.dtype, device="cpu")
+        unbatched = tensor.ndim == 1
+        inp = tensor.unsqueeze(0) if unbatched else tensor
+        with torch.no_grad():
+            try:
+                out = self.module(inp)
+            except RuntimeError as first_err:
+                if not unbatched:
+                    raise
+                try:
+                    out = self.module(tensor)
+                except RuntimeError:
+                    raise first_err from None
+        if isinstance(out, (tuple, list)):
+            out = out[0]
+        if not torch.is_tensor(out):
+            raise TypeError(
+                f"Expected tensor output from TorchScript module, got {type(out).__name__}"
+            )
+        out = out.detach().cpu()
+        if out.dtype == torch.bfloat16:
+            out = out.float()
+        if unbatched and out.ndim > 1 and out.shape[0] == 1:
+            out = out.squeeze(0)
+        return out.numpy()
+
+    def __call__(self, obs):
+        return self.predict(obs)
+
+
+def torchscript_runner(path, *, allow_torchscript=False, dtype=None):
+    """Load a trusted TorchScript policy archive as a callable runner."""
+    return TorchScriptRunner(path, allow_torchscript=allow_torchscript, dtype=dtype)
