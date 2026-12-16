@@ -161,8 +161,10 @@ b_on_a = onnx_same_input("b.onnx", a)
 
 ### TorchScript policies
 
+PyTorch 2.16 removed the TorchScript loader. Use the dedicated extra for a compatible PyTorch version.
+
 ```bash
-python -m pip install '.[weights]'
+python -m pip install '.[torchscript]'
 policydiff diff baseline/policy.pt candidate/policy.pt --weights --allow-torchscript
 policydiff doctor candidate/policy.pt --allow-torchscript
 ```
