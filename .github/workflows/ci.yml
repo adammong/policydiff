@@ -41,7 +41,7 @@ jobs:
         run: |
           python -m pip install '.[sim,onnx,yaml,analysis,logs,urdf,jax,mjx,schema,ros,hdf5]' mujoco-mjx==3.3.7
           if [ "${{ matrix.torch }}" = "true" ]; then
-            python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu '.[weights,sb3]'
+            python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu '.[weights,sb3,torchscript]'
           fi
       - name: Run unit tests
         run: python -m unittest -v $UNIT_TESTS

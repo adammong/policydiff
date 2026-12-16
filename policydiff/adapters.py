@@ -940,10 +940,9 @@ class TorchScriptRunner:
                 f"{path.name} is a TorchScript archive, which loads executable code. "
                 "Only load trusted exports, and pass allow_torchscript=True to opt in"
             )
-        try:
-            import torch
-        except ImportError as exc:
-            raise ValueError("Install the weights extra for TorchScript policies") from exc
+        from .artifacts import _torchscript_runtime
+
+        torch = _torchscript_runtime()
         try:
             module = torch.jit.load(str(path), map_location="cpu")
         except (
