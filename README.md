@@ -143,8 +143,10 @@ Matching shapes do not guarantee matching meaning. Two policies with the same 61
 
 ### TorchScript policies
 
+PyTorch 2.16 removed the TorchScript loader. Use the dedicated extra for a compatible PyTorch version.
+
 ```bash
-python -m pip install '.[weights]'
+python -m pip install '.[torchscript]'
 policydiff diff baseline/policy.pt candidate/policy.pt --weights --allow-torchscript
 policydiff doctor candidate/policy.pt --allow-torchscript
 ```

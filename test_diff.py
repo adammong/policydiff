@@ -347,6 +347,17 @@ def _write_fake_zip(path, entries):
 class TorchScriptSafetyTests(unittest.TestCase):
     setUp, call = DiffCLI.setUp, DiffCLI.call
 
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "numpy required")
+    def test_missing_jit_loader(self):
+        from types import SimpleNamespace
+
+        path = self.root / "policy.pt"
+        _write_fake_zip(path, {"policy/constants.pkl": b""})
+        with patch.dict("sys.modules", {"torch": SimpleNamespace(jit=SimpleNamespace())}):
+            for load in (weights, torchscript_runner):
+                with self.assertRaisesRegex(ValueError, r"policydiff\[torchscript\]"):
+                    load(path, allow_torchscript=True)
+
     def test_is_torchscript_detection(self):
         with_code = self.root / "with_code.pt"
         _write_fake_zip(with_code, {"policy/code/__torch__/model.py": b"pass"})
