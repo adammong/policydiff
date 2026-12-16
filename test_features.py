@@ -2,7 +2,7 @@ import importlib.util
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from policydiff import report, Run, save
+from policydiff import PolicyRunner, SB3Runner, evaluate_runners, report, Run, save
 from policydiff.adapters import tracking, ros2_mcap, lerobot, skeleton, sb3
 from policydiff.cli import render
 
@@ -64,4 +64,10 @@ class Features(unittest.TestCase):
         env=gym.make('Pendulum-v1')
         PPO('MlpPolicy',env,n_steps=8,batch_size=8).save(self.path)
         self.assertEqual(len(sb3(self.path,'ppo',env,'A',42,5).frames),5)
+        runner=SB3Runner.load(self.path,'ppo',name='PPO')
+        self.assertIsInstance(runner,PolicyRunner)
+        eps=evaluate_runners(env,runner,runner,seeds=[42],steps=5,same_input=True)
+        self.assertEqual(len(eps[0]['same_input']),5)
+        for frame,alt in zip(eps[0]['runs'][0]['frames'],eps[0]['same_input']):
+            self.assertAlmostEqual(frame[4],alt[0],places=6)
         env.close()

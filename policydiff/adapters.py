@@ -1,5 +1,14 @@
 """Optional adapters. All paired runs must share signal definitions and sampling interval."""
 from .recorder import Run, record_gym
+from .runners import (
+    CallableRunner,
+    HopperActorRunner,
+    PolicyRunner,
+    SB3Runner,
+    as_runner,
+    evaluate_runners,
+    same_input_actions,
+)
 
 
 def vector(prefix, values):
@@ -54,9 +63,7 @@ def ros2_mcap(path, name, topic='/joint_states', source='Hardware'):
 
 def sb3(path, algo, env, name, seed, steps=1000):
     """Load a trusted local Stable-Baselines3 archive in a flat Box environment."""
-    from stable_baselines3 import PPO, SAC, TD3
-    model={'ppo':PPO,'sac':SAC,'td3':TD3}[algo.lower()].load(path,device='cpu')
-    return record_gym(env,lambda obs:model.predict(obs,deterministic=True)[0],name,seed,steps)
+    return record_gym(env, SB3Runner(path, algo, device='cpu'), name, seed, steps)
 
 
 def skeleton(run, model_path, qpos):

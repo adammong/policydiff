@@ -182,6 +182,31 @@ save('pair.json', a, b, dt=0.02, task='Arm reach')
 
 Choose **Import** and select pair.json. Supply at least two frames per run. Use identical signal names, ordering, units, frames of reference, time origin and sampling intervals. Align different clocks and sample rates before recording. JPEG bytes are optional. Without images, each panel displays the selected signal. Start with short clips since images are embedded in JSON.
 
+### Common policy runner interface
+
+To roll out and compare policies from any framework (SB3, ONNX, TorchScript, JAX, LeRobot, or custom code) through one interface, implement `PolicyRunner` (`reset(seed=None)` and `predict(obs) -> action`) or pass a plain `predict(obs)` callable:
+
+```python
+from policydiff import CallableRunner, SB3Runner, evaluate_runners, same_input_actions
+
+runner_a = SB3Runner.load("baseline.zip", "ppo")
+runner_b = CallableRunner(my_predict, reset_fn=my_reset, name="Candidate")
+
+episodes = evaluate_runners(
+    env,
+    runner_a,
+    runner_b,
+    seeds=[0, 1, 2],
+    steps=500,
+    task="Reach",
+    same_input=True,
+    output="pair.json",
+)
+alt_actions = same_input_actions(runner_b, recorded_observations, seed=0)
+```
+
+`record_gym(env, policy, name, seed)` accepts either a `PolicyRunner` (calling `reset` at episode start) or a plain callable. With `same_input=True`, `evaluate_runners` also records B's counterfactual predictions on A's observations so `policydiff diff pair.json --same-input` works on generic recordings. `HopperActorRunner("sac")` wraps the bundled Hopper actors behind the same protocol.
+
 ## Compare VLAs and other LeRobot policies in simulation
 
 ```bash
@@ -214,7 +239,7 @@ policydiff serve skeleton.json
 
 - **MuJoCo**. Drag either 3D view in the skeleton example to orbit both. `policydiff.adapters.skeleton(run, model_path, qpos)` takes MJCF or MuJoCo-compatible URDF and one full qpos vector per frame in the compiled model order. It draws body origins and parent links, centered on the first body. Fixed links may be fused by MuJoCo. This view omits meshes. The original Hopper overlay and same-input mode use the specialized demo format.
 - **MuJoCo Playground and MJX**. See [MuJoCo Playground and MJX](#mujoco-playground-and-mjx) below.
-- **Gymnasium and Stable-Baselines3**. Install `python -m pip install '.[sb3]'`. Use `from policydiff.adapters import sb3` then `a = sb3('baseline.zip', 'ppo', env, 'Baseline', seed=42)`. Repeat for B and call save with the environment control interval. Only load trusted checkpoints. Supports PPO, SAC and TD3 for flat Box observations and actions with deterministic predictions. Supply the same preprocessing and wrappers used during training. For other actors use `policydiff.record_gym(env, predict, name, seed)`.
+- **Gymnasium and Stable-Baselines3**. Install `python -m pip install '.[sb3]'`. Use `from policydiff.adapters import sb3` then `a = sb3('baseline.zip', 'ppo', env, 'Baseline', seed=42)`, or wrap checkpoints with `policydiff.SB3Runner(path, 'ppo')` for `record_gym` and `evaluate_runners`. Repeat for B and call save with the environment control interval. Only load trusted checkpoints. Supports PPO, SAC and TD3 for flat Box observations and actions with deterministic predictions. Supply the same preprocessing and wrappers used during training. For other actors use `policydiff.record_gym(env, predict, name, seed)`.
 - **LeRobot and ROS 2**. Install `python -m pip install '.[logs]'`. Use `from policydiff.adapters import lerobot, ros2_mcap`. Call `a, dt = lerobot('part.parquet', 0, 'A')` on a single shard with timestamp, episode_index, observation.state and action columns. Or call `a, dt = ros2_mcap('a.mcap', 'A')` for CDR JointState data on /joint_states with position and effort arrays. Effort is a measured signal displayed in Actions, not a command. Neither adapter decodes videos. Use two matching runs and verify intervals and time origins before saving. Irregular logs need external resampling.
 - **Isaac Lab**. Call `policydiff.adapters.isaac_sample(run, env, actions, index=0)` before stepping a batched scene with a robot articulation. This hook expects joint_names and joint_pos. It has not been verified on an Isaac installation.
 - **Sim-to-real**. Use `policydiff.adapters.tracking(a, b, 'Joint 1 (rad)', dt, max_shift=20)` on aligned runs to estimate B's lag in seconds and compare raw and shifted RMSE. This searches whole-sample shifts on a fixed interior window. Periodic signals can have ambiguous matches. The estimate alone does not identify the cause of a delay.

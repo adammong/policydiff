@@ -129,6 +129,26 @@ def validate(ep):
                     raise ValueError(
                         f"Non-finite or invalid value at frame {i}, column {j}"
                     )
+    if generic and "same_input" in ep:
+        alt = ep["same_input"]
+        act_dim = len(groups[1])
+        a_frames = ep["runs"][0]["frames"]
+        if (
+            not isinstance(alt, list)
+            or len(alt) != len(a_frames)
+            or any(
+                not isinstance(row, list)
+                or len(row) != act_dim
+                or any(
+                    not isinstance(v, (float, int))
+                    or isinstance(v, bool)
+                    or not isfinite(v)
+                    for v in row
+                )
+                for row in alt
+            )
+        ):
+            raise ValueError("Expected finite same_input actions matching run A frames")
 
 
 def traces(path, count):
