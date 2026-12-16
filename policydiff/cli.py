@@ -2,6 +2,7 @@ import argparse
 import gzip
 import json
 import math
+import sys
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -284,7 +285,12 @@ def main():
     pg.add_argument("--names", nargs=2, default=None, metavar=("A", "B"))
     pg.add_argument("--observations", action="store_true", help="Also record observations")
     pg.add_argument("--no-model", action="store_true", help="Skip 3D geometry")
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    if argv[:1] == ["export-site"]:
+        args = site.parse_intermixed_args(argv[1:])
+        args.command = "export-site"
+    else:
+        args = parser.parse_args(argv)
     try:
         if args.command in ("diff", "doctor", "test"):
             return diff.run(args)
