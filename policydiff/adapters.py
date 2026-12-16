@@ -1,4 +1,5 @@
 """Optional adapters. All paired runs must share signal definitions and sampling interval."""
+from .hdf5 import hdf5, hdf5_episodes
 from .recorder import Run, record_gym
 
 
