@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from .artifacts import validate
+from .onnx_runner import OnnxRunner, onnx_runner, onnx_same_input
 from .recorder import Run, record_gym
 
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
