@@ -8,11 +8,33 @@ let generic=false,signals,states,commands
 const hopper={1:['Torso height','m'],0:['Position X','m'],6:['Forward speed','m/s'],2:['Torso angle','rad'],3:['Hip angle','rad'],4:['Knee angle','rad'],5:['Ankle angle','rad'],12:['Hip action',''],13:['Knee action',''],14:['Ankle action',''],34:['Reward','']}
 for(const [i,label] of ['X','Z','Pitch','Hip','Knee','Ankle'].entries())
  hopper[36+i]=[label+' velocity (observation)',i<2?'m/s':'rad/s']
+const assetUrls=typeof sources!=='undefined'&&sources?sources:{}
+let demoData=demo,armData=armDemo,initialData=initial,switching=false
+const hasHopper=()=>!!(demoData||assetUrls.demo),hasArm=()=>!!(armData||assetUrls.arm)
+const isDemo=()=>!!(demoData&&episodes===demoData),isArm=()=>!!(armData&&episodes===armData)
+async function decodeJson(buf){
+ const bytes=new Uint8Array(buf)
+ if(bytes.length>=2&&bytes[0]===0x1f&&bytes[1]===0x8b){
+  const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))
+  return JSON.parse(await new Response(stream).text())
+ }
+ return JSON.parse(new TextDecoder().decode(bytes))
+}
+async function fetchJson(url){
+ const res=await fetch(url)
+ if(!res.ok)throw Error('HTTP '+res.status+' loading '+url)
+ return decodeJson(await res.arrayBuffer())
+}
+async function loadSource(kind){
+ if(kind==='demo'){if(!demoData&&assetUrls.demo)demoData=await fetchJson(assetUrls.demo);return demoData}
+ if(kind==='arm'){if(!armData&&assetUrls.arm)armData=await fetchJson(assetUrls.arm);return armData}
+ return null
+}
 function showPeaks(index){
  for(const el of document.querySelectorAll('#diffReport section'))el.hidden=el.id!=='peak-'+index
 }
 function inspectPeak(i,modeName,column,step){
- if(episodes!==initial){episodes=initial;populate(i)}else if(ep!==initial[i])init(i)
+ if(episodes!==initialData){episodes=initialData;populate(i)}else if(ep!==initialData[i])init(i)
  if($('workspace').hidden)page(false)
  $('signal').value=!generic&&column>=6&&column<=11?column+30:column
  setMode(modeName);jump(step)
@@ -23,7 +45,8 @@ function configure(){
  generic=!!ep.signals
  document.querySelector('h1').textContent=generic?ep.task:'Hopper'
  $('overlay').disabled=generic&&!ep.model;$('trail').disabled=generic&&!ep.model
- $('changeRobot').textContent=episodes===armDemo?'Hopper demo':'UR5e demo'
+ $('changeRobot').textContent=isArm()?'Hopper demo':'UR5e demo'
+ $('changeRobot').hidden=isArm()?!hasHopper():!hasArm()
  $('trail').title=ep.model?'Toggle last body paths':'Toggle torso paths'
  document.title='PolicyDiff · '+document.querySelector('h1').textContent
  if(generic){overlay=false;mode='state'}
@@ -34,7 +57,31 @@ function configure(){
  $('signal').replaceChildren()
  for(const j of generic?[...states,...commands,0]:[1,0,6,2,3,4,5,12,13,14,34,36,37,38,39,40,41]) $('signal').add(new Option(signals[j][0],j))
 }
-let episodes=initial||demo,ep,runs,names,last,common,idx,peak,peakDelta,playing=false,overlay=false,trails=true,mode='state',full=false,focus=-1,origin,start
+let episodes=initialData||demoData,ep,runs,names,last,common,idx,peak,peakDelta,playing=false,overlay=false,trails=true,mode='state',full=false,focus=-1,origin,start
+const workspaceParts=[...$('workspace').children]
+const emptyEl=document.createElement('div')
+emptyEl.id='emptyState';emptyEl.className='panel';emptyEl.hidden=true
+emptyEl.style.cssText='padding:36px 24px;margin:28px 0;text-align:center'
+emptyEl.innerHTML='<h2 id="emptyTitle" style="margin-bottom:8px">No recording loaded</h2><p id="emptyDesc" class="sub" style="margin:0 0 18px">Import a paired PolicyDiff JSON recording to compare policies.</p><button id="emptyImport" style="margin:auto">Import JSON</button>'
+$('workspace').append(emptyEl)
+$('emptyImport').onclick=()=>$('importBtn').click()
+function setEmpty(empty,loadingText){
+ for(const el of workspaceParts){
+  if(empty)el.hidden=true
+  else if(el.id!=='modelBar'&&el.id!=='heatPanel')el.hidden=false
+ }
+ emptyEl.hidden=!empty
+ $('exportBtn').disabled=empty
+ $('evals').disabled=empty
+ if(empty){
+  stop();ep=null;runs=null
+  $('env').hidden=true;$('changeRobot').hidden=true
+  $('emptyTitle').textContent=loadingText||'No recording loaded'
+  $('emptyDesc').hidden=!!loadingText
+  $('emptyImport').hidden=!!loadingText
+  document.title='PolicyDiff'
+ }
+}
 const frame=(k,i=idx)=>runs[k].frames[i], sec=i=>(ep.dt*i).toFixed(3), num=x=>x==null?'—':x.toFixed(3)
 const sig=()=>+$('signal').value
 const values=(i,j)=>{
@@ -46,19 +93,21 @@ function init(index){
  stop(); ep=episodes[index];runs=ep.runs;configure();names=runs.map(r=>r.name)
  common=Math.min(...runs.map(r=>r.frames.length))-1
  last=Math.max(...runs.map(r=>r.frames.length))-1
- idx=episodes===demo?Math.min(270,common):episodes===armDemo?58:0
+ idx=isDemo()?Math.min(270,common):isArm()?58:0
  modelView.prepare()
- if($('peakEpisode')&&episodes===initial){$('peakEpisode').value=index;showPeaks(index)}
+ if($('peakEpisode')&&episodes===initialData){$('peakEpisode').value=index;showPeaks(index)}
  $('seek').max=last;$('seed').value=index
  $('la').textContent=names[0];$('lb').textContent=names[1]
  $('type').textContent=[...new Set(runs.map(r=>r.source))].join(' / ')
- $('env').hidden=episodes!==demo&&episodes!==armDemo
- $('source').textContent=(episodes===demo?'Stable-Baselines3  ·  Hopper-v4':episodes===armDemo?'MuJoCo · Target tracking · 180 ms command delay':'Imported traces')+'  ·  '+(1/ep.dt).toFixed(1)+' Hz  ·  '+runs.map(r=>r.frames.length).join(' / ')+' steps'
+ $('env').hidden=!isDemo()&&!isArm()
+ $('source').textContent=(isDemo()?'Stable-Baselines3  ·  Hopper-v4':isArm()?'MuJoCo · Target tracking · 180 ms command delay':'Imported traces')+'  ·  '+(1/ep.dt).toFixed(1)+' Hz  ·  '+runs.map(r=>r.frames.length).join(' / ')+' steps'
  $('replay').disabled=generic||runs[0].frames.some(f=>f.slice(15,18).includes(null))
  if($('replay').disabled&&mode==='replay') mode='state'
  layout();setMode(mode)
 }
 function populate(index=0){
+ if(!episodes||!episodes.length){setEmpty(true);return}
+ setEmpty(false)
  $('regress').checked=false
  $('seed').replaceChildren(...episodes.map((e,i)=>new Option('Episode '+String(i+1).padStart(2,'0')+'   ·   Seed '+e.seed,i)))
  init(index)
@@ -75,7 +124,7 @@ function layout(){
   panel.className='panel '+(k?'b':'a')
   panel.innerHTML='<div class="row cap"><span class="letter">'+(k?'B':'A')+'</span><h2></h2><small></small><span class="push status"></span><button class="bare" title="Toggle large view">'+icon('expand')+'</button></div><div class="scene"><canvas></canvas><div class="hud"></div></div>'
   panel.querySelector('h2').textContent=overlay?names.join(' + '):names[k]
-  panel.querySelector('small').textContent=overlay?'World coordinates':episodes===demo?'Hopper-v3':runs[k].source
+  panel.querySelector('small').textContent=overlay?'World coordinates':isDemo()?'Hopper-v3':runs[k].source
   panel.querySelector('button').onclick=()=>{focus=focus>=0?-1:k;layout();draw()}
   panel.querySelector('canvas').id='c'+k;$('views').append(panel)
  }
@@ -262,7 +311,7 @@ function plot(){
  }
 }
 function draw(){
- if($('workspace').hidden)return
+ if($('workspace').hidden||!ep)return
  $('time').innerHTML=sec(idx)+' <span class="sub">/ '+sec(last)+' s</span>'
  $('frame').textContent='Step '+idx
  $('seek').value=idx;$('seek').style.setProperty('--p',100*idx/last+'%')
@@ -301,7 +350,7 @@ $('rate').onchange=()=>{origin=idx;start=performance.now()}
 $('seek').oninput=e=>jump(+e.target.value)
 $('peak').onclick=()=>jump(peak)
 $('back').onclick=()=>jump(idx-1);$('next').onclick=()=>jump(idx+1)
-$('seed').onchange=e=>init(+e.target.value)
+$('seed').onchange=e=>{if(episodes?.length)init(+e.target.value)}
 $('signal').onchange=()=>{analyze();draw()}
 $('scope').onclick=()=>{full=!full;analyze();jump(Math.min(idx,limit()))}
 for(const m of ['state','actions','replay'])$(m).onclick=()=>setMode(m)
@@ -311,11 +360,12 @@ function onPlot(e){jump(Math.round((e.offsetX-50)/($('plot').clientWidth-69)*lim
 $('plot').onpointerdown=e=>{$('plot').setPointerCapture(e.pointerId);onPlot(e)}
 $('plot').onpointermove=e=>{if(e.buttons===1)onPlot(e)}
 onkeydown=e=>{
- if($('modal').open||$('workspace').hidden||['SELECT','INPUT'].includes(e.target.tagName))return
+ if(!ep||$('modal').open||$('workspace').hidden||['SELECT','INPUT'].includes(e.target.tagName))return
  const btn={ArrowLeft:'back',ArrowRight:'next',Space:'play'}[e.code]
  if(btn){e.preventDefault();$(btn).click()}
 }
 function page(list){
+ if(list&&(!episodes||!episodes.length))return
  stop();$('workspace').hidden=list;$('results').hidden=!list
  $('compare').classList.toggle('on',!list);$('evals').classList.toggle('on',list)
  if(!list)return draw()
@@ -333,23 +383,55 @@ function page(list){
 }
 $('evals').onclick=()=>page(true);$('compare').onclick=()=>page(false)
 function modal(title,html){stop();$('heading').textContent=title;$('body').innerHTML=html;$('modal').showModal()}
-$('details').onclick=()=>modal('Episode data',episodes===demo?'<p>Public <a href="https://huggingface.co/sb3/sac-Hopper-v3">SAC</a> and <a href="https://huggingface.co/sb3/td3-Hopper-v3">TD3</a> Hopper-v3 actors evaluated deterministically in Gymnasium Hopper-v4 with MuJoCo 3.3.7. Both runs start from the same seed. The 3D viewer uses the recorded capsule endpoints.</p><p>The gold marker is the largest absolute difference for the selected signal across comparable steps. Same input uses the SAC observation history. A prediction alone cannot establish a different outcome.</p>':episodes===armDemo?'<p>UR5e in MuJoCo. Both position controllers follow the same sinusoidal targets. The second receives targets 180 ms later. Each reward is negative joint tracking error relative to the current target. These are scripted controllers.</p><small>'+escaped(ep.model.attribution)+'</small>':'<p>Imported recordings. Results and coordinate conventions are supplied by the file.</p>')
+$('details').onclick=()=>modal('Episode data',!ep?'<p>No recording loaded. Use Import to open a PolicyDiff JSON file.</p>':isDemo()?'<p>Public <a href="https://huggingface.co/sb3/sac-Hopper-v3">SAC</a> and <a href="https://huggingface.co/sb3/td3-Hopper-v3">TD3</a> Hopper-v3 actors evaluated deterministically in Gymnasium Hopper-v4 with MuJoCo 3.3.7. Both runs start from the same seed. The 3D viewer uses the recorded capsule endpoints.</p><p>The gold marker is the largest absolute difference for the selected signal across comparable steps. Same input uses the SAC observation history. A prediction alone cannot establish a different outcome.</p>':isArm()?'<p>UR5e in MuJoCo. Both position controllers follow the same sinusoidal targets. The second receives targets 180 ms later. Each reward is negative joint tracking error relative to the current target. These are scripted controllers.</p><small>'+escaped(ep.model.attribution)+'</small>':'<p>Imported recordings. Results and coordinate conventions are supplied by the file.</p>')
 $('exportBtn').onclick=()=>{
+ if(!ep)return
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify($('workspace').hidden?episodes:[ep])],{type:'application/json'}));a.download='policy-traces.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
 }
 $('importBtn').onclick=()=>{
  modal('Import traces','<p>Open paired simulation or hardware recordings in PolicyDiff JSON. Use recorder.py for other robots or export a Hopper episode for a template. Files stay in this browser tab.</p><div class="row"><button id="choose">Choose JSON file</button><button id="reset">Restore demo</button></div>')
  $('choose').onclick=()=>$('file').click()
- $('reset').onclick=()=>{episodes=demo;$('modal').close();populate();page(false)}
+ $('reset').hidden=!hasHopper()
+ $('reset').onclick=()=>{
+  if(demoData){episodes=demoData;$('modal').close();populate();page(false);return}
+  if(!hasHopper()||switching)return
+  switching=true;$('reset').disabled=true;$('reset').textContent='Loading…'
+  loadSource('demo').then(d=>{if(!d)return;episodes=d;$('modal').close();populate();page(false)},err=>{$('body').insertAdjacentHTML('beforeend','<p class="warn">'+escaped(String(err))+'</p>');if($('reset'))$('reset').textContent='Restore demo'}).finally(()=>{switching=false;if($('reset'))$('reset').disabled=false})
+ }
 }
 $('file').onchange=async e=>{
  const f=e.target.files[0];e.target.value='';if(!f)return
  try{
-  const data=JSON.parse(await f.text())
+  const data=await decodeJson(await f.arrayBuffer())
   const valid=(r,e)=>validRig(r)&&['name','outcome','source'].every(k=>typeof r[k]==='string'&&r[k].length>0&&r[k].length<60)&&Number.isFinite(r.score)&&Array.isArray(r.frames)&&r.frames.length>=2&&r.frames.every(row=>Array.isArray(row)&&(e.signals?row.length===e.signals.flat().length+2&&row.slice(0,-1).every(Number.isFinite)&&(row.at(-1)===null||typeof row.at(-1)==='string'):row.length===35&&row.every((x,j)=>Number.isFinite(x)&&Math.abs(x)<1e7||j>=15&&j<=17&&x===null)))
   if(!Array.isArray(data)||!data.length||!data.every(e=>(e.format===undefined||e.format===1)&&validGeometry(e)&&Number.isInteger(e.seed)&&e.dt>=.00001&&e.dt<=60&&Number.isFinite(e.dt)&&Array.isArray(e.runs)&&e.runs.length===2&&(!e.signals||typeof e.task==='string'&&Array.isArray(e.signals)&&e.signals.length===2&&e.signals.every(a=>Array.isArray(a)&&a.length&&a.every(x=>typeof x==='string'&&x.length<100)))&&e.runs.every(r=>valid(r,e))))throw Error()
   episodes=data;$('modal').close();populate();page(false)
  }catch{$('body').insertAdjacentHTML('beforeend','<p class="warn">Invalid trace. Expected two aligned runs from recorder.py or the Hopper export format.</p>')}
 }
-$('changeRobot').onclick=()=>{episodes=episodes===armDemo?demo:armDemo;populate();page(false)}
-$('regress').onchange=()=>page(true);onresize=draw;if(!episodes.every(validGeometry)){alert("Invalid geometry. Showing Hopper demo.");episodes=demo}populate()
+$('changeRobot').onclick=()=>{
+ if(switching)return
+ const target=isArm()?'demo':'arm'
+ const cached=target==='demo'?demoData:armData
+ if(cached){episodes=cached;populate();page(false);return}
+ if(target==='demo'?!hasHopper():!hasArm())return
+ switching=true
+ const btn=$('changeRobot'),prev=btn.textContent
+ btn.disabled=true;btn.textContent='Loading…'
+ loadSource(target).then(d=>{if(!d)return;episodes=d;populate();page(false)},err=>{modal('Failed to load demo','<p class="warn">'+escaped(String(err))+'</p>');btn.textContent=prev}).finally(()=>{switching=false;btn.disabled=false})
+}
+$('regress').onchange=()=>page(true);onresize=draw
+async function boot(){
+ if(initialData){episodes=initialData}
+ else if(assetUrls.initial==='arm'){setEmpty(true,'Loading UR5e demo…');episodes=initialData=await loadSource('arm')}
+ else if(assetUrls.initial){setEmpty(true,'Loading recording…');episodes=initialData=await fetchJson(assetUrls.initial)}
+ else if(demoData){episodes=demoData}
+ else if(assetUrls.demo){setEmpty(true,'Loading demo…');episodes=await loadSource('demo')}
+ else{setEmpty(true);return}
+ if(!episodes||!episodes.length){setEmpty(true);return}
+ if(!episodes.every(validGeometry)){
+  if(hasHopper()){alert('Invalid geometry. Showing Hopper demo.');episodes=await loadSource('demo')}
+  else{alert('Invalid geometry.');episodes=null;setEmpty(true);return}
+ }
+ populate()
+}
+boot().catch(err=>{setEmpty(true);modal('Failed to load recording','<p class="warn">'+escaped(String(err))+'</p>')})

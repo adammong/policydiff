@@ -1,7 +1,7 @@
 from .description import load_model
 from .geometry import attach_model
 from .recorder import Run, episode, record_gym, save, save_episodes, save_run
-from .cli import __version__, get_version, report
+from .cli import __version__, get_version, render, render_site, report
 
 __all__ = [
     "__version__",
@@ -11,6 +11,8 @@ __all__ = [
     "load_model",
     "Run",
     "record_gym",
+    "render",
+    "render_site",
     "save",
     "save_episodes",
     "save_run",
