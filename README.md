@@ -4,6 +4,18 @@ Compare paired robot recordings locally. The default demo includes six seeded SA
 
 ## Demo
 
+### π0.5 vs SmolVLA on a real SO-101 arm
+
+Both policies pick up the purple cube and place it in the wire basket. Watch the wrist cameras side by side, compare gripper movements with `policydiff diff --milestones`, and see the viewer align the first close at 5.57 s for π0.5 and 8.33 s for SmolVLA.
+
+[![Watch π0.5 and SmolVLA move a purple cube with an SO-101 arm, with wrist cameras and gripper traces](walkthrough/so101/preview.jpg)](https://raw.githubusercontent.com/adammong/policydiff/main/walkthrough/so101/pi05-vs-smolvla.mp4)
+
+[Watch the 66-second walkthrough (MP4)](https://raw.githubusercontent.com/adammong/policydiff/main/walkthrough/so101/pi05-vs-smolvla.mp4) · [Footage and data sources](walkthrough/so101/SOURCES.md)
+
+These are two independently recorded trials with different starting positions. The timing comparison applies to these trials only.
+
+### SAC vs TD3 in MuJoCo Hopper
+
 Watch SAC and TD3 hop side by side on seed 42. **Peak Δ** jumps to the largest gap in torso height. **Overlay** shows where the robots diverge, and **Same input** compares the actions both policies predict from SAC’s observations.
 
 [![PolicyDiff replay comparing SAC and TD3 in MuJoCo Hopper](https://raw.githubusercontent.com/adammong/policydiff/main/demo.gif)](https://raw.githubusercontent.com/adammong/policydiff/main/demo.mp4)
