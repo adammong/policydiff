@@ -191,7 +191,20 @@ b = capture('Candidate', 'Hardware', robot_samples)
 save('pair.json', a, b, dt=0.02, task='Arm reach')
 ```
 
-Choose **Import**, drop a `.json` or `.json.gz` file onto the viewer, or open `?url=https://...` for a CORS-enabled recording URL (such as Hugging Face `resolve/` or GitHub raw). Files are processed in your browser and never uploaded. Supply at least two frames per run. Use identical signal names, ordering, units, frames of reference, time origin and sampling intervals. Align different clocks and sample rates before recording. JPEG bytes are optional. Without images, each panel displays the selected signal. Start with short clips since images are embedded in JSON.
+Choose **Import**, drop a `.json` or `.json.gz` file onto the viewer, or open `?url=https://...` for a CORS-enabled recording URL (such as Hugging Face `resolve/` or GitHub raw). Files are processed in your browser and never uploaded. Supply at least two frames per run. Use identical signal names, ordering, units, frames of reference, time origin and sampling intervals. Align different clocks and sample rates before recording. JPEG bytes are optional. Without images, each panel displays the selected signal. When runs were recorded independently, as with real-robot evaluations, pick **Sync: motion start** to line up the moment each run first leaves its starting pose and skip the later run's leading idle, **Sync: milestones** to line up task events such as grasp and release, or **Sync: phase (DTW)** to match corresponding phases with dynamic time warping when one run is faster. The chart and frame inspector then compare matched samples, the clock shows each run's own time, and Peak Δ reflects the alignment. Phase sync can match genuinely different motions to each other, so treat it as a viewing aid rather than evidence. Sync is available for imported recordings without a 3D model.
+
+### Milestones
+
+When policies behave differently, compare task milestones instead of poses. The **Milestones** panel under the playback bar detects switches in a two-level signal, by default the first signal whose name contains grip, claw or finger. Events are named by direction: for gripper signals a drop is **Close** and a rise is **Open**, assuming lower values are more closed as on SO-100/101 arms; other signals use Fall and Rise. Runs may start with the gripper open or closed. Thresholds use hysteresis around the midpoint of both runs' 5th to 95th percentile range, and a switch must last 0.3 s, so brief chatter is ignored. Pick any other state or action signal from the panel's menu.
+
+Each run's events appear on its own lane, positioned when that run reached them; click one to jump there. Events pair in order by direction, skipping an unmatched leading event such as one run opening a closed gripper before the other's first close. Extra events, such as re-grasps, and events one run never reaches are listed rather than forced into a match. The table gives each run's time per segment from motion start to the first milestone, between milestones and to the end. **Sync: milestones** plays both runs in real time between matched events, and the run that arrives first waits, shown as "Waiting at Close 1" on its panel.
+
+```bash
+policydiff diff pair.json --milestones
+policydiff diff pair.json --milestone-signal action:gripper --json
+```
+
+The CLI reports the same events and segment timings. Milestones describe when a signal switched, not whether the grasp succeeded: a gripper that closes on nothing still counts. A gripper that holds an object part-way closed can sit near the threshold, so check the lanes against the camera when timings look off. Start with short clips since images are embedded in JSON.
 
 Writing recordings from another language or custom logger? See the [recording format specification](docs/format.md) and its [JSON Schema](docs/format.schema.json) (with conformance fixtures under `tests/fixtures/format/`).
 
@@ -270,7 +283,7 @@ MJX must be the same release as MuJoCo, so with the `sim` extra install `'.[sim,
 
 ## Development
 
-Run `python -m unittest test_recorder test_features test_diff test_geometry test_vla test_description test_jax test_mjx`. Optional integration tests skip when dependencies are absent. Run `python test_report_browser.py` for report navigation. Run `python test_browser.py` and `python test_mesh_browser.py` with Playwright and Chromium installed while serving the default demo on port 8765. Build a wheel with `python -m pip wheel . --no-deps -w dist`.
+Run `python -m unittest test_recorder test_features test_diff test_geometry test_vla test_description test_jax test_mjx test_milestones`. Optional integration tests skip when dependencies are absent. Run `python test_report_browser.py` for report navigation. Run `python test_sync_browser.py` for sync modes and camera playback. Run `python test_browser.py` and `python test_mesh_browser.py` with Playwright and Chromium installed while serving the default demo on port 8765. Build a wheel with `python -m pip wheel . --no-deps -w dist`.
 
 The bundled data was generated with Gymnasium 1.2.2, NumPy 2.5.5 and MuJoCo 3.3.7. The evaluate command downloads the two public archives in SOURCES.md unless sac.zip and td3.zip exist locally. It verifies their hashes and reads specific raw actor tensors into NumPy. Each actor uses two ReLU layers and a tanh output. SAC uses the deterministic mean. No pickle is executed by this command.
 

@@ -82,7 +82,214 @@ function setEmpty(empty,loadingText){
   document.title='PolicyDiff'
  }
 }
-const frame=(k,i=idx)=>runs[k].frames[i], sec=i=>(ep.dt*i).toFixed(3), num=x=>x==null?'—':x.toFixed(3)
+// Timeline position i maps to a row per run: identity in time sync, a DTW path in motion sync.
+let sync='time',warp=null
+const warps=new WeakMap()
+const pos=(k,i=idx)=>warp?warp[k][Math.max(0,Math.min(i,warp[k].length-1))]:i
+const frame=(k,i=idx)=>runs[k].frames[pos(k,i)], sec=i=>(ep.dt*pos(0,i)).toFixed(3), num=x=>x==null?'—':x.toFixed(3)
+const sec2=r=>(ep.dt*r).toFixed(2)
+const canSync=()=>generic&&!ep.model&&!runs.some(r=>r.skeleton||r.motion)
+function dtw(A,B){
+ // A, B: arrays of feature vectors. Returns [rowsA, rowsB] along the optimal monotonic path.
+ let s=1;while(Math.ceil(A.length/s)*Math.ceil(B.length/s)>4e6)s++
+ const a=A.filter((_,i)=>i%s===0),b=B.filter((_,i)=>i%s===0),N=a.length,M=b.length,D=new Float32Array(N*M)
+ const dist=(x,y)=>{let d=0;for(let q=0;q<x.length;q++){const e=x[q]-y[q];d+=e*e}return Math.sqrt(d)}
+ for(let i=0;i<N;i++)for(let j=0;j<M;j++){
+  const prev=i&&j?Math.min(D[(i-1)*M+j],D[i*M+j-1],D[(i-1)*M+j-1]):i?D[(i-1)*M]:j?D[j-1]:0
+  D[i*M+j]=dist(a[i],b[j])+prev
+ }
+ const path=[];let i=N-1,j=M-1
+ while(i||j){
+  path.push([i,j])
+  if(!i)j--;else if(!j)i--;else{
+   const d=D[(i-1)*M+j-1],u=D[(i-1)*M+j],l=D[i*M+j-1]
+   if(d<=u&&d<=l){i--;j--}else if(u<l)i--;else j--
+  }
+ }
+ path.push([0,0]);path.reverse()
+ const ra=[],rb=[]
+ for(let p=0;p<path.length;p++){
+  const [i0,j0]=path[p],[i1,j1]=path[p+1]||[i0+1,j0+1]
+  for(let q=0;q<s;q++){
+   const x=Math.min(A.length-1,Math.round((i0+(i1-i0)*q/s)*s)),y=Math.min(B.length-1,Math.round((j0+(j1-j0)*q/s)*s))
+   if(ra.length&&x===ra.at(-1)&&y===rb.at(-1))continue
+   ra.push(x);rb.push(y)
+  }
+ }
+ if(ra.at(-1)!==A.length-1||rb.at(-1)!==B.length-1){ra.push(A.length-1);rb.push(B.length-1)}
+ return [Int32Array.from(ra),Int32Array.from(rb)]
+}
+function stateFeatures(){
+ // z-normalize each varying state signal over both runs so joints in different units weigh equally
+ const out=[]
+ for(const j of states){
+  const all=runs.flatMap(r=>r.frames.map(f=>f[j])),m=all.reduce((s,v)=>s+v,0)/all.length
+  const sd=Math.sqrt(all.reduce((s,v)=>s+(v-m)**2,0)/all.length)
+  if(sd>1e-9)out.push([j,m,sd])
+ }
+ return out.length?runs.map(r=>r.frames.map(f=>Float64Array.from(out,([j,m,sd])=>(f[j]-m)/sd))):null
+}
+function onset(feat,fraction=.2,holdSeconds=.3){
+ // first sample where the distance from the starting pose stays above a fraction of the run's
+ // largest displacement for holdSeconds; relative so small twitches don't count as starting
+ const d=feat.map(v=>Math.hypot(...v.map((x,q)=>x-feat[0][q]))),limit=fraction*Math.max(...d)
+ const hold=Math.max(1,Math.round(holdSeconds/ep.dt))
+ for(let i=0,run=0;i<d.length;i++){run=d[i]>limit?run+1:0;if(run>=hold)return i-hold+1}
+ return 0
+}
+function syncWarp(kind){
+ const key=kind+':'+(kind==='milestone'?msSignal:'')+':'+runs.map(r=>r.frames.length).join(',')
+ let cache=warps.get(ep);if(!cache)warps.set(ep,cache={})
+ if(key in cache)return cache[key]
+ const feat=stateFeatures();let w=null
+ if(feat&&kind==='phase')w=dtw(feat[0],feat[1])
+ if(kind==='milestone')w=milestoneWarp()
+ if(feat&&kind==='start'){
+  // skip the leading idle of whichever run starts moving later
+  const on=feat.map(f=>onset(f)),lead=Math.min(...on),off=on.map(o=>o-lead)
+  const len=Math.max(...runs.map((r,k)=>r.frames.length-off[k]))
+  w=off.map(o=>Int32Array.from({length:len},(_,i)=>i+o))
+  w.off=off;w.onset=on
+ }
+ return cache[key]=w
+}
+// ---- milestones: events where a two-level signal (usually the gripper) switches state
+const GRIP=/grip|claw|finger/i
+let msChoice='auto',msSignal=null
+function defaultMilestoneSignal(){return [...states,...commands].find(j=>GRIP.test(signals[j][0]))??null}
+function resolveMilestoneSignal(){
+ const ok=j=>j!=null&&[...states,...commands].includes(j)
+ msSignal=msChoice==='auto'?defaultMilestoneSignal():msChoice===''?null:ok(+msChoice)?+msChoice:defaultMilestoneSignal()
+}
+function detectEvents(j){
+ // Hysteresis around the midpoint of the pooled 5th–95th percentile range, and a switch must
+ // persist for 0.3 s, so gripper chatter does not count. Events are named by direction: for
+ // gripper signals a drop is Close and a rise is Open (lower values assumed more closed).
+ const all=runs.flatMap(r=>r.frames.map(f=>f[j])).sort((a,b)=>a-b),q=p=>all[Math.round(p*(all.length-1))]
+ const lo=q(.05),hi=q(.95);if(!(hi-lo>1e-9))return [[],[]]
+ const mid=(lo+hi)/2,band=.1*(hi-lo),hold=Math.max(1,Math.round(.3/ep.dt)),grip=GRIP.test(signals[j][0])
+ return runs.map(r=>{
+  const v=r.frames.map(f=>f[j]),out=[],n={true:0,false:0};let high=v[0]>mid,run=0
+  for(let i=1;i<v.length;i++){
+   run=(high?v[i]<mid-band:v[i]>mid+band)?run+1:0
+   if(run>=hold){
+    high=!high;run=0
+    out.push({row:i-hold+1,high,label:(high?(grip?'Open ':'Rise '):(grip?'Close ':'Fall '))+(++n[high])})
+   }
+  }
+  return out
+ })
+}
+function pairEvents([a,b]){
+ // pair in order by direction; on a mismatch skip the earlier event, e.g. when one run starts
+ // with the gripper closed and opens it before the other run's first close
+ const pairs=[];let i=0,j=0
+ while(i<a.length&&j<b.length){
+  if(a[i].high===b[j].high)pairs.push([a[i++],b[j++]])
+  else if(a[i].row<=b[j].row)i++
+  else j++
+ }
+ return pairs
+}
+function milestoneInfo(){
+ if(msSignal==null)return null
+ let cache=warps.get(ep);if(!cache)warps.set(ep,cache={})
+ const key='ms:'+msSignal
+ if(key in cache)return cache[key]
+ const events=detectEvents(msSignal),pairs=pairEvents(events),feat=stateFeatures()
+ const starts=feat?feat.map(f=>onset(f)):[0,0]
+ return cache[key]={events,pairs,starts}
+}
+function milestoneWarp(){
+ const info=milestoneInfo();if(!info?.pairs.length)return null
+ const lead=Math.min(...info.starts),anchors=[{label:'Start',rows:info.starts.map(o=>o-lead),i:0}]
+ for(const [a,b] of info.pairs){
+  const prev=anchors.at(-1).rows
+  if(a.row>prev[0]&&b.row>prev[1])anchors.push({label:a.label,rows:[a.row,b.row]})
+ }
+ // Between anchors both runs play in real time; whichever reaches the next anchor first waits there.
+ const ra=[],rb=[],wait=[[],[]]
+ for(let s=0;s+1<anchors.length;s++){
+  const [a0,b0]=anchors[s].rows,[a1,b1]=anchors[s+1].rows,L=Math.max(a1-a0,b1-b0)
+  for(let q=0;q<L;q++){
+   ra.push(a0+Math.min(q,a1-a0));rb.push(b0+Math.min(q,b1-b0))
+   wait[0].push(q>=a1-a0?anchors[s+1].label:'');wait[1].push(q>=b1-b0?anchors[s+1].label:'')
+  }
+  anchors[s+1].i=ra.length
+ }
+ const [aL,bL]=anchors.at(-1).rows,T=Math.max(runs[0].frames.length-aL,runs[1].frames.length-bL)
+ for(let q=0;q<T;q++){ra.push(aL+q);rb.push(bL+q);wait[0].push('');wait[1].push('')}
+ const w=[Int32Array.from(ra),Int32Array.from(rb)],end=ra.findIndex((r,i)=>r>=runs[0].frames.length||rb[i]>=runs[1].frames.length)
+ w.wait=wait;w.anchors=anchors;w.common=end<0?ra.length-1:end-1
+ return w
+}
+const tlIndex=(k,row)=>{if(!warp)return row;const i=warp[k].findIndex(r=>r>=row);return i<0?warp[k].length-1:i}
+function renderMilestones(){
+ const box=$('ms'),show=canSync()
+ box.hidden=!show;if(!show)return
+ const sel=$('msig'),all=[...states,...commands]
+ sel.replaceChildren(new Option('Milestones: off',''),...all.map(j=>new Option((states.includes(j)?'State · ':'Action · ')+signals[j][0],j)))
+ sel.value=msSignal==null?'':msSignal
+ const info=milestoneInfo(),opt=$('sync').querySelector('[value=milestone]')
+ opt.disabled=!info?.pairs.length
+ $('lanes').hidden=!info;$('msTable').hidden=!info
+ if(!info){$('msSummary').textContent='Pick a signal that switches between two levels, such as a gripper, to mark task milestones.';return}
+ const paired=new Set(info.pairs.flat()),t=r=>(ep.dt*r).toFixed(1)
+ ;[0,1].forEach(k=>{
+  $(k?'laneB':'laneA').replaceChildren(...info.events[k].map(e=>{
+   const b=document.createElement('button');b.className='mk'+(paired.has(e)?'':' extra');b.textContent=e.label
+   b.style.left=100*tlIndex(k,e.row)/last+'%';b.title=e.label+' at '+t(e.row)+' s'+(paired.has(e)?'':' · no match in the other run')
+   b.onclick=()=>jump(tlIndex(k,e.row));return b
+  }))
+ })
+ const n=info.events.map(e=>e.length),extra=n.map(c=>c-info.pairs.length)
+ const never=[0,1].filter(k=>!n[k]).map(k=>names[k])
+ $('msSummary').textContent=(info.pairs.length?info.pairs.length+' matched':'No matched milestones')+(extra[0]&&n[0]?' · '+names[0]+' has '+extra[0]+' more':'')+(extra[1]&&n[1]?' · '+names[1]+' has '+extra[1]+' more':'')+(never.length===2?' · '+signals[msSignal][0]+' never switches':never.length?' · '+never[0]+' never switches '+signals[msSignal][0]:'')
+ // per-segment durations between matched milestones
+ const bounds=[['Motion start',info.starts[0],info.starts[1]],...info.pairs.map(([a,b])=>[a.label,a.row,b.row]),['End',runs[0].frames.length-1,runs[1].frames.length-1]]
+ const rows=['<tr><th>Segment</th><th>'+escaped(names[0])+'</th><th>'+escaped(names[1])+'</th><th>Δ B − A</th></tr>']
+ for(let s=0;s+1<bounds.length;s++){
+  const da=ep.dt*(bounds[s+1][1]-bounds[s][1]),db=ep.dt*(bounds[s+1][2]-bounds[s][2]),d=db-da
+  rows.push('<tr><td>'+bounds[s][0]+' → '+bounds[s+1][0]+'</td><td>'+da.toFixed(1)+' s</td><td>'+db.toFixed(1)+' s</td><td class="'+(Math.abs(d)>=1?'gap':'')+'">'+(d>0?'+':'')+d.toFixed(1)+' s</td></tr>')
+ }
+ ;[0,1].forEach(k=>{
+  const rest=info.events[k].filter(e=>!paired.has(e))
+  if(rest.length)rows.push('<tr><td colspan="4">Only in '+escaped(names[k])+': '+rest.map(e=>e.label+' at '+t(e.row)+' s').join(', ')+'</td></tr>')
+ })
+ $('msTable').innerHTML=rows.join('')
+}
+function timeline(){
+ warp=sync!=='time'&&canSync()?syncWarp(sync):null
+ if(warp?.off){
+  common=Math.min(...runs.map((r,k)=>r.frames.length-1-warp.off[k]));last=warp[0].length-1
+ }else if(warp?.common!=null){
+  common=warp.common;last=warp[0].length-1
+ }else{
+  common=warp?warp[0].length-1:Math.min(...runs.map(r=>r.frames.length))-1
+  last=warp?common:Math.max(...runs.map(r=>r.frames.length))-1
+ }
+ $('seek').max=last
+}
+function setSync(value){
+ const rowA=pos(0)
+ if(value==='milestone'&&!milestoneInfo()?.pairs.length)value='time'
+ $('sync').value=value
+ sync=value;stop();timeline();full=false
+ idx=warp?Math.max(0,warp[0].findIndex(r=>r>=rowA)):Math.min(rowA,last)
+ renderMilestones();setMode(mode)
+}
+// Decoded JPEGs are cached so a frame can be painted synchronously; repainting a canvas while an
+// image decodes asynchronously would flash the empty background between frames.
+const jpegs=new WeakMap(),shown=[null,null]
+function jpeg(run,row){
+ let cache=jpegs.get(run);if(!cache)jpegs.set(run,cache=new Map())
+ let img=cache.get(row)
+ if(!img){
+  img=new Image();img.decoding='async';img.src='data:image/jpeg;base64,'+run.frames[row].at(-1)
+  cache.set(row,img);if(cache.size>600)cache.delete(cache.keys().next().value)
+ }
+ return img
+}
 const sig=()=>+$('signal').value
 const values=(i,j)=>{
  const a=frame(0,i),b=frame(1,i)
@@ -91,19 +298,21 @@ const values=(i,j)=>{
 }
 function init(index){
  stop(); ep=episodes[index];runs=ep.runs;configure();names=runs.map(r=>r.name)
- common=Math.min(...runs.map(r=>r.frames.length))-1
- last=Math.max(...runs.map(r=>r.frames.length))-1
+ $('sync').hidden=!canSync();if(!canSync())sync='time'
+ resolveMilestoneSignal()
+ if(sync==='milestone'&&!milestoneInfo()?.pairs.length)sync='time'
+ $('sync').value=sync;timeline()
  idx=isDemo()?Math.min(270,common):isArm()?58:0
  modelView.prepare()
  if($('peakEpisode')&&episodes===initialData){$('peakEpisode').value=index;showPeaks(index)}
- $('seek').max=last;$('seed').value=index
+ $('seed').value=index
  $('la').textContent=names[0];$('lb').textContent=names[1]
  $('type').textContent=[...new Set(runs.map(r=>r.source))].join(' / ')
  $('env').hidden=!isDemo()&&!isArm()
  $('source').textContent=(isDemo()?'Stable-Baselines3  ·  Hopper-v4':isArm()?'MuJoCo · Target tracking · 180 ms command delay':'Imported traces')+'  ·  '+(1/ep.dt).toFixed(1)+' Hz  ·  '+runs.map(r=>r.frames.length).join(' / ')+' steps'
  $('replay').disabled=generic||runs[0].frames.some(f=>f.slice(15,18).includes(null))
  if($('replay').disabled&&mode==='replay') mode='state'
- layout();setMode(mode)
+ layout();renderMilestones();setMode(mode)
 }
 function populate(index=0){
  if(!episodes||!episodes.length){setEmpty(true);return}
@@ -175,28 +384,30 @@ function rig(k,el){
 }
 function camera(k,el){
  const [c,w,h]=canvas(el),row=frame(k),j=sig(),color=colors[k]
- el.parentElement.previousElementSibling.querySelector('.status').textContent=row?runs[k].outcome:'Ended'
+ el.parentElement.previousElementSibling.querySelector('.status').textContent=row?(warp?.wait?.[k][idx]?'Waiting at '+warp.wait[k][idx]:runs[k].outcome):'Ended'
  el.nextElementSibling.textContent=''
  c.fillStyle='#11161f';c.fillRect(0,0,w,h)
  c.textAlign='center';c.fillStyle=color;c.font='18px monospace'
  if(!row){c.fillText('Recording ended',w/2,h/2);return}
  if(row.at(-1)){
-  const img=new Image(),at=idx,run=runs[k]
-  img.onload=()=>{
-   if(at!==idx||run!==runs[k])return
-   const s=Math.min(w/img.width,h/img.height)
-   c.drawImage(img,(w-img.width*s)/2,(h-img.height*s)/2,img.width*s,img.height*s)
+  const run=runs[k],img=jpeg(run,pos(k))
+  const paint=im=>{const s=Math.min(w/im.width,h/im.height);c.drawImage(im,(w-im.width*s)/2,(h-im.height*s)/2,im.width*s,im.height*s)}
+  if(img.complete&&img.naturalWidth){paint(img);shown[k]={run,img}}
+  else{
+   // keep the previous picture on screen until this one is decoded
+   if(shown[k]?.run===run)paint(shown[k].img)
+   img.onload=()=>{if(runs[k]===run&&frame(k)===row&&$('c'+k)===el)scene(k)}
   }
-  img.src='data:image/jpeg;base64,'+row.at(-1)
+  for(let q=1;q<=12;q++){const r=pos(k,idx+q);if(run.frames[r]?.at(-1))jpeg(run,r)}
   return
  }
  c.fillText(signals[j][0]+'   '+num(row[j]),w/2,36)
  let lo=Infinity,hi=-Infinity
  for(const r of runs)for(const f of r.frames){lo=Math.min(lo,f[j]);hi=Math.max(hi,f[j])}
- const x=i=>20+(w-40)*i/last,y=v=>h-30-(h-100)*(v-lo)/(hi-lo||1)
+ const span=warp?runs[k].frames.length-1:last,x=i=>20+(w-40)*i/span,y=v=>h-30-(h-100)*(v-lo)/(hi-lo||1)
  c.beginPath();c.strokeStyle=color;c.lineWidth=2
  runs[k].frames.forEach((f,i)=>c.lineTo(x(i),y(f[j])));c.stroke()
- line(c,x(idx),55,x(idx),h-15,'#ddd');disc(c,x(idx),y(row[j]),5,color)
+ line(c,x(pos(k)),55,x(pos(k)),h-15,'#ddd');disc(c,x(pos(k)),y(row[j]),5,color)
 }
 function scene(k){
  const el=$('c'+k);if(!el)return
@@ -312,9 +523,10 @@ function plot(){
 }
 function draw(){
  if($('workspace').hidden||!ep)return
- $('time').innerHTML=sec(idx)+' <span class="sub">/ '+sec(last)+' s</span>'
- $('frame').textContent='Step '+idx
- $('seek').value=idx;$('seek').style.setProperty('--p',100*idx/last+'%')
+ const t=k=>(ep.dt*Math.min(pos(k),runs[k].frames.length-1)).toFixed(3)
+ $('time').innerHTML=warp?'A '+t(0)+' · B '+t(1)+' <span class="sub">s</span>':sec(idx)+' <span class="sub">/ '+sec(last)+' s</span>'
+ $('frame').textContent=warp?'Steps '+[0,1].map(k=>frame(k)?pos(k):'end').join(' · '):'Step '+idx
+ $('seek').value=idx;$('seek').style.setProperty('--p',100*idx/last+'%');$('msCursor').style.setProperty('--p',last?idx/last:0)
  modelView.updateHeat();scene(0);scene(1);plot()
  const rows=mode==='state'?states:commands
  $('tbl').innerHTML='<tr><th>Signal</th><th></th><th></th><th>Δ B − A</th></tr>'+rows.map(j=>{
@@ -329,7 +541,7 @@ function setMode(m){
  for(const opt of $('signal').options)opt.disabled=m==='replay'&&![12,13,14].includes(+opt.value)
  if(m!=='state'&&!commands.includes(sig()))$('signal').value=commands[0]
  if(m==='state'&&commands.includes(sig()))$('signal').value=states[0]
- $('note').textContent=generic?'Recorded signals at matching sample indices.':m==='replay'?'Both actors on A’s observations. The chart and table show predictions. The scenes keep their original motion.':m==='state'?'Measured at the start of each step. Angles in radians.':'Executed commands on each policy’s own trajectory, normalized to [−1, 1].'
+ $('note').textContent=generic?(warp?.anchors?'Milestone sync on '+signals[msSignal][0]+': both runs play in real time between matched events, and the run that gets there first waits.':warp?.off?'Motion start sync: each run starts where its state first leaves the initial pose (A at '+sec2(warp.onset[0])+' s, B at '+sec2(warp.onset[1])+' s). The later run’s leading idle is skipped.':warp?'Phase sync: samples matched by dynamic time warping on the state signals. Playback speed varies per run.':'Recorded signals at matching sample indices.'):m==='replay'?'Both actors on A’s observations. The chart and table show predictions. The scenes keep their original motion.':m==='state'?'Measured at the start of each step. Angles in radians.':'Executed commands on each policy’s own trajectory, normalized to [−1, 1].'
  analyze();draw()
 }
 function stop(){playing=false;$('play').innerHTML=icon('play')}
@@ -346,6 +558,8 @@ $('play').onclick=()=>{
  if(idx===last)seek(0)
  playing=true;origin=idx;start=performance.now();$('play').innerHTML=icon('pause');requestAnimationFrame(tick)
 }
+$('sync').onchange=e=>setSync(e.target.value)
+$('msig').onchange=e=>{msChoice=e.target.value;resolveMilestoneSignal();if(sync==='milestone'&&!milestoneInfo()?.pairs.length){$('sync').value='time';setSync('time')}else setSync(sync)}
 $('rate').onchange=()=>{origin=idx;start=performance.now()}
 $('seek').oninput=e=>jump(+e.target.value)
 $('peak').onclick=()=>jump(peak)
