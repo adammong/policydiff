@@ -24,10 +24,12 @@ Alternatively install the wheel with `python -m pip install policydiff-0.5.0-py3
 ```bash
 policydiff serve pair.json --no-browser --port 8765
 policydiff export comparison.html --file pair.json
+policydiff export comparison.html --file pair.json --no-demos
+policydiff export-site site_dir pair.json
 policydiff check pair.json --tolerance 5
 ```
 
-Exports embed both the demo and the requested data. Keep exports private when recordings are sensitive. The check command prints paired B minus A returns and duration differences. It exits 1 if any B return drops more than the tolerance in absolute reward units, 0 on pass and 2 for an input error. The demo has one lower return at seed 7. This is a screening threshold, not a significance test. Logs without rewards default to zero and cannot establish a reward regression.
+Exports embed both the demos and the requested data by default; pass `--no-demos` to omit the bundled demos, or use `export-site` to write split static assets with lazy-loaded `arm.json.gz`. Keep exports private when recordings are sensitive. The check command prints paired B minus A returns and duration differences. It exits 1 if any B return drops more than the tolerance in absolute reward units, 0 on pass and 2 for an input error. The demo has one lower return at seed 7. This is a screening threshold, not a significance test. Logs without rewards default to zero and cannot establish a reward regression.
 
 ## 3D playback and joint heatmaps
 

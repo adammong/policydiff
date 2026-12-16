@@ -48,9 +48,10 @@ def report(path=None, tolerance=0):
     return result
 
 
-def render(path=None, *, episodes=None):
+def render(path=None, *, episodes=None, demos=True):
+    if not demos and episodes == "arm":
+        raise ValueError("Cannot select --arm when demos are disabled")
     html = (ROOT / "index.html").read_text(encoding="utf8")
-    demo = (ROOT / "episodes.json").read_text(encoding="utf8")
     js = (ROOT / "app.js").read_text(encoding="utf8")
     vendor = (ROOT / "three.min.js").read_text(encoding="utf8")
     license_text = (ROOT / "three-LICENSE.txt").read_text(encoding="utf8")
@@ -63,22 +64,70 @@ def render(path=None, *, episodes=None):
         + "\n;"
         + js.replace("// MODEL_VIEW", viewer)
     )
-    arm = gzip.decompress((ROOT / "arm.json.gz").read_bytes()).decode()
     extra = (
         json.dumps(episodes if episodes is not None else read(path), allow_nan=False)
         if path or episodes is not None
         else "null"
     )
-    payload = (
-        demo
-        + ";const armDemo="
-        + arm.replace("<", r"\u003c")
-        + ";const initial="
-        + ("armDemo" if episodes == "arm" else extra.replace("<", r"\u003c"))
-    )
+    if demos:
+        demo = (ROOT / "episodes.json").read_text(encoding="utf8")
+        arm = gzip.decompress((ROOT / "arm.json.gz").read_bytes()).decode()
+        payload = (
+            demo
+            + ";const armDemo="
+            + arm.replace("<", r"\u003c")
+            + ";const initial="
+            + ("armDemo" if episodes == "arm" else extra.replace("<", r"\u003c"))
+        )
+    else:
+        payload = "null;const armDemo=null;const initial=" + extra.replace(
+            "<", r"\u003c"
+        )
     return html.replace(
         '<script src="app.js"></script>', "<script>" + js + "</script>"
     ).replace("DATA_HERE", payload, 1)
+
+
+def render_site(out_dir, *, path=None, episodes=None, demos=True):
+    if not demos and episodes == "arm":
+        raise ValueError("Cannot select --arm when demos are disabled")
+    initial_data = None
+    if episodes != "arm" and (path or episodes is not None):
+        initial_data = episodes if episodes is not None else read(path)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for name in ("app.js", "three.min.js", "three-LICENSE.txt", "viewer3d.js"):
+        (out / name).write_bytes((ROOT / name).read_bytes())
+    sources = {}
+    if demos:
+        for name in ("episodes.json", "arm.json.gz"):
+            (out / name).write_bytes((ROOT / name).read_bytes())
+        sources["demo"] = "episodes.json"
+        sources["arm"] = "arm.json.gz"
+    if episodes == "arm":
+        sources["initial"] = "arm"
+    elif initial_data is not None:
+        (out / "initial.json").write_text(
+            json.dumps(initial_data, allow_nan=False), encoding="utf8"
+        )
+        sources["initial"] = "initial.json"
+    html = (ROOT / "index.html").read_text(encoding="utf8")
+    sources_js = json.dumps(sources).replace("<", r"\u003c")
+    scripts = (
+        f"<script>const demo=null,armDemo=null,initial=null,sources={sources_js};</script>"
+        '<script src="three.min.js"></script>'
+        '<script src="viewer3d.js"></script>'
+        '<script src="app.js"></script>'
+    )
+    (out / "index.html").write_text(
+        html.replace(
+            '<script>const demo=DATA_HERE;</script><script src="app.js"></script>',
+            scripts,
+            1,
+        ),
+        encoding="utf8",
+    )
+    return out
 
 
 def serve(html, port, launch):
@@ -161,7 +210,16 @@ def main():
     export.add_argument("output")
     export.add_argument("--file")
     export.add_argument("--arm", action="store_true")
-    for target in (view, export):
+    export.add_argument(
+        "--no-demos", action="store_true", help="Skip embedding built-in demos"
+    )
+    site = cmd.add_parser("export-site", help="Write a split-asset viewer directory")
+    site.add_argument("output", metavar="DIR")
+    site.add_argument("file", nargs="?")
+    site.add_argument("--file", dest="file_opt", help=argparse.SUPPRESS)
+    site.add_argument("--arm", action="store_true", help="Open the UR5e mesh demo")
+    site.add_argument("--no-demos", action="store_true", help="Skip built-in demos")
+    for target in (view, export, site):
         target.add_argument(
             "--model",
             type=Path,
@@ -231,8 +289,15 @@ def main():
         if args.command in ("diff", "doctor", "test"):
             return diff.run(args)
         arm = getattr(args, "arm", False)
+        no_demos = getattr(args, "no_demos", False)
+        if getattr(args, "file_opt", None):
+            if getattr(args, "file", None):
+                parser.error("Provide at most one recording file")
+            args.file = args.file_opt
         if arm and args.file:
             parser.error("Choose --arm or a recording")
+        if arm and no_demos:
+            parser.error("Cannot combine --arm and --no-demos")
         selected = "arm" if arm else None
         if args.command == "playground":
             return playground(args)
@@ -287,7 +352,15 @@ def main():
             evaluate(args.output, args.seeds, args.reverse)
         elif args.command == "export":
             Path(args.output).write_text(
-                render(args.file, episodes=selected), encoding="utf8"
+                render(args.file, episodes=selected, demos=not no_demos),
+                encoding="utf8",
+            )
+        elif args.command == "export-site":
+            render_site(
+                args.output,
+                path=args.file,
+                episodes=selected,
+                demos=not no_demos,
             )
         else:
             serve(
