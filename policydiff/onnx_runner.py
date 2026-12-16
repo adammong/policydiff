@@ -116,6 +116,7 @@ class OnnxRunner:
 
         input_specs = {s["name"]: s for s in self.interface["inputs"].values()}
         self._extra_feed = {}
+        self._expand_batch = set()
         for name, value in (extra_inputs or {}).items():
             if name == self.input_name:
                 raise ValueError(
@@ -134,6 +135,8 @@ class OnnxRunner:
                 arr = arr[np.newaxis, :]
             _validate_dims(arr, spec["shape"], name, orig)
             self._extra_feed[name] = arr
+            if len(spec["shape"]) >= 2 and not _static_dim(spec["shape"][0]):
+                self._expand_batch.add(name)
 
         missing_inputs = [
             name
@@ -171,7 +174,7 @@ class OnnxRunner:
         feed = {self.input_name: arr}
         batch = arr.shape[0] if arr.ndim >= 2 else 1
         for name, extra in self._extra_feed.items():
-            if extra.ndim >= 2 and extra.shape[0] == 1 and batch > 1:
+            if name in self._expand_batch and extra.shape[0] == 1 and batch > 1:
                 feed[name] = self._np.repeat(extra, batch, axis=0)
             else:
                 feed[name] = extra
@@ -220,6 +223,8 @@ class OnnxRunner:
             if out.ndim >= 2 and out.shape[0] == 1:
                 out = out[0]
             return out.reshape(1) if out.ndim == 0 else out
+        if arr.ndim == 2 and out.ndim == 1 and out.shape[0] == arr.shape[0]:
+            return out[:, np.newaxis]
         return out
 
     def __call__(self, obs):
