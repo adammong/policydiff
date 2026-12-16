@@ -1,14 +1,65 @@
 import argparse
 import gzip
+import importlib.metadata
 import json
 import math
+import re
+import sys
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
+from .artifacts import check_format
 from .geometry import bind_recordings, check_geometry
 
 ROOT = Path(__file__).parent
+
+
+def _parse_pyproject_version(text):
+    in_project = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            in_project = re.fullmatch(r"\[\s*project\s*\]", line) is not None
+            continue
+        if in_project:
+            match = re.match(r'^version\s*=\s*["\']([^"\']+)["\']$', line)
+            if match:
+                return match.group(1)
+    return None
+
+
+def _read_pyproject_version(pyproject=None):
+    path = Path(pyproject) if pyproject is not None else ROOT.parent / "pyproject.toml"
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf8")
+    except OSError:
+        return None
+    try:
+        import tomllib
+    except ImportError:
+        return _parse_pyproject_version(text)
+    try:
+        data = tomllib.loads(text)
+    except ValueError:
+        return None
+    version = data.get("project", {}).get("version")
+    return version if isinstance(version, str) else None
+
+
+def get_version():
+    try:
+        return importlib.metadata.version("policydiff")
+    except importlib.metadata.PackageNotFoundError:
+        return _read_pyproject_version() or "0.0.0+unknown"
+
+
+__version__ = get_version()
 
 
 def read(path):
@@ -16,11 +67,22 @@ def read(path):
     if not isinstance(data, list) or not data:
         raise ValueError("Expected a nonempty list of episodes")
     for ep in data:
+        check_format(ep)
         check_geometry(ep)
-        if len(ep["runs"]) != 2 or not 0.00001 <= ep["dt"] <= 60:
+        dt = ep["dt"]
+        if (
+            len(ep["runs"]) != 2
+            or type(dt) not in (int, float)
+            or not math.isfinite(dt)
+            or not 0.00001 <= dt <= 60
+        ):
             raise ValueError("Expected paired runs at a shared positive timestep")
         for r in ep["runs"]:
-            if len(r["frames"]) < 2 or not math.isfinite(r["score"]):
+            if (
+                len(r["frames"]) < 2
+                or type(r["score"]) not in (int, float)
+                or not math.isfinite(r["score"])
+            ):
                 raise ValueError("Expected at least two frames and a finite score")
     return data
 
@@ -48,9 +110,10 @@ def report(path=None, tolerance=0):
     return result
 
 
-def render(path=None, *, episodes=None):
+def render(path=None, *, episodes=None, demos=True):
+    if not demos and episodes == "arm":
+        raise ValueError("Cannot select --arm when demos are disabled")
     html = (ROOT / "index.html").read_text(encoding="utf8")
-    demo = (ROOT / "episodes.json").read_text(encoding="utf8")
     js = (ROOT / "app.js").read_text(encoding="utf8")
     vendor = (ROOT / "three.min.js").read_text(encoding="utf8")
     license_text = (ROOT / "three-LICENSE.txt").read_text(encoding="utf8")
@@ -63,30 +126,78 @@ def render(path=None, *, episodes=None):
         + "\n;"
         + js.replace("// MODEL_VIEW", viewer)
     )
-    arm = gzip.decompress((ROOT / "arm.json.gz").read_bytes()).decode()
     extra = (
         json.dumps(episodes if episodes is not None else read(path), allow_nan=False)
         if path or episodes is not None
         else "null"
     )
-    payload = (
-        demo
-        + ";const armDemo="
-        + arm.replace("<", r"\u003c")
-        + ";const initial="
-        + ("armDemo" if episodes == "arm" else extra.replace("<", r"\u003c"))
-    )
+    if demos:
+        demo = (ROOT / "episodes.json").read_text(encoding="utf8")
+        arm = gzip.decompress((ROOT / "arm.json.gz").read_bytes()).decode()
+        payload = (
+            demo
+            + ";const armDemo="
+            + arm.replace("<", r"\u003c")
+            + ";const initial="
+            + ("armDemo" if episodes == "arm" else extra.replace("<", r"\u003c"))
+        )
+    else:
+        payload = "null;const armDemo=null;const initial=" + extra.replace(
+            "<", r"\u003c"
+        )
     return html.replace(
         '<script src="app.js"></script>', "<script>" + js + "</script>"
     ).replace("DATA_HERE", payload, 1)
 
 
-def serve(html, port, launch):
+def render_site(out_dir, *, path=None, episodes=None, demos=True):
+    if not demos and episodes == "arm":
+        raise ValueError("Cannot select --arm when demos are disabled")
+    initial_data = None
+    if episodes != "arm" and (path or episodes is not None):
+        initial_data = episodes if episodes is not None else read(path)
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    for name in ("app.js", "three.min.js", "three-LICENSE.txt", "viewer3d.js"):
+        (out / name).write_bytes((ROOT / name).read_bytes())
+    sources = {}
+    if demos:
+        for name in ("episodes.json", "arm.json.gz"):
+            (out / name).write_bytes((ROOT / name).read_bytes())
+        sources["demo"] = "episodes.json"
+        sources["arm"] = "arm.json.gz"
+    if episodes == "arm":
+        sources["initial"] = "arm"
+    elif initial_data is not None:
+        (out / "initial.json").write_text(
+            json.dumps(initial_data, allow_nan=False), encoding="utf8"
+        )
+        sources["initial"] = "initial.json"
+    html = (ROOT / "index.html").read_text(encoding="utf8")
+    sources_js = json.dumps(sources).replace("<", r"\u003c")
+    scripts = (
+        f"<script>const demo=null,armDemo=null,initial=null,sources={sources_js};</script>"
+        '<script src="three.min.js"></script>'
+        '<script src="viewer3d.js"></script>'
+        '<script src="app.js"></script>'
+    )
+    (out / "index.html").write_text(
+        html.replace(
+            '<script>const demo=DATA_HERE;</script><script src="app.js"></script>',
+            scripts,
+            1,
+        ),
+        encoding="utf8",
+    )
+    return out
+
+
+def _viewer_handler(html):
     content = html.encode()
 
     class Viewer(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path not in ("/", "/index.html"):
+            if urlsplit(self.path).path not in ("/", "/index.html"):
                 return self.send_error(404)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -95,7 +206,11 @@ def serve(html, port, launch):
             self.end_headers()
             self.wfile.write(content)
 
-    with ThreadingHTTPServer(("127.0.0.1", port), Viewer) as server:
+    return Viewer
+
+
+def serve(html, port, launch):
+    with ThreadingHTTPServer(("127.0.0.1", port), _viewer_handler(html)) as server:
         url = f"http://127.0.0.1:{server.server_port}/"
         print(f"PolicyDiff at {url} (Ctrl+C to stop)", flush=True)
         if launch:
@@ -147,7 +262,9 @@ def playground(args):
 
 def main():
     parser = argparse.ArgumentParser(description="Compare two robot policy recordings")
-    parser.add_argument("--version", action="version", version="%(prog)s 0.5.0")
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {get_version()}"
+    )
     cmd = parser.add_subparsers(dest="command")
     from . import diff
 
@@ -161,11 +278,20 @@ def main():
     export.add_argument("output")
     export.add_argument("--file")
     export.add_argument("--arm", action="store_true")
-    for target in (view, export):
+    export.add_argument(
+        "--no-demos", action="store_true", help="Skip embedding built-in demos"
+    )
+    site = cmd.add_parser("export-site", help="Write a split-asset viewer directory")
+    site.add_argument("output", metavar="DIR")
+    site.add_argument("file", nargs="?")
+    site.add_argument("--file", dest="file_opt", help=argparse.SUPPRESS)
+    site.add_argument("--arm", action="store_true", help="Open the UR5e mesh demo")
+    site.add_argument("--no-demos", action="store_true", help="Skip built-in demos")
+    for target in (view, export, site):
         target.add_argument(
             "--model",
             type=Path,
-            help="Local MJCF/URDF with joint names matching state columns",
+            help="Local MJCF/URDF/xacro/SDF with joint names matching state columns",
         )
         target.add_argument(
             "--action-unit", help="Unit of corresponding named joint commands"
@@ -175,7 +301,7 @@ def main():
             action="append",
             default=[],
             metavar="NAME=DIR",
-            help="ROS package directory for package:// URIs and $(find NAME)",
+            help="ROS package or Gazebo model directory for package://, model:// and $(find NAME)",
         )
         target.add_argument(
             "--xacro-arg",
@@ -226,13 +352,25 @@ def main():
     pg.add_argument("--names", nargs=2, default=None, metavar=("A", "B"))
     pg.add_argument("--observations", action="store_true", help="Also record observations")
     pg.add_argument("--no-model", action="store_true", help="Skip 3D geometry")
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    if argv[:1] == ["export-site"]:
+        args = site.parse_intermixed_args(argv[1:])
+        args.command = "export-site"
+    else:
+        args = parser.parse_args(argv)
     try:
         if args.command in ("diff", "doctor", "test"):
             return diff.run(args)
         arm = getattr(args, "arm", False)
+        no_demos = getattr(args, "no_demos", False)
+        if getattr(args, "file_opt", None):
+            if getattr(args, "file", None):
+                parser.error("Provide at most one recording file")
+            args.file = args.file_opt
         if arm and args.file:
             parser.error("Choose --arm or a recording")
+        if arm and no_demos:
+            parser.error("Cannot combine --arm and --no-demos")
         selected = "arm" if arm else None
         if args.command == "playground":
             return playground(args)
@@ -259,21 +397,25 @@ def main():
 
             if any("=" not in r for r in args.rename or []):
                 parser.error("Use --rename SIM_KEY=POLICY_KEY")
-            rows = compare(
-                args.policy_a,
-                args.policy_b,
-                args.output,
-                env=args.env,
-                task=args.task,
-                task_ids=args.task_ids,
-                episodes=args.episodes,
-                seed=args.seed,
-                device=args.device,
-                rename_map=dict(r.split("=", 1) for r in args.rename) if args.rename else None,
-                image_size=args.image_size,
-                max_steps=args.max_steps,
-                names=args.names,
-            )
+            try:
+                rows = compare(
+                    args.policy_a,
+                    args.policy_b,
+                    args.output,
+                    env=args.env,
+                    task=args.task,
+                    task_ids=args.task_ids,
+                    episodes=args.episodes,
+                    seed=args.seed,
+                    device=args.device,
+                    rename_map=dict(r.split("=", 1) for r in args.rename) if args.rename else None,
+                    image_size=args.image_size,
+                    max_steps=args.max_steps,
+                    names=args.names,
+                )
+            except ImportError as exc:
+                print(exc, file=sys.stderr)
+                return 2
             for name, key in (("A", "a"), ("B", "b")):
                 wins = sum(r[key] for r in rows)
                 print(f"{name}: {wins}/{len(rows)} successful episodes")
@@ -287,7 +429,15 @@ def main():
             evaluate(args.output, args.seeds, args.reverse)
         elif args.command == "export":
             Path(args.output).write_text(
-                render(args.file, episodes=selected), encoding="utf8"
+                render(args.file, episodes=selected, demos=not no_demos),
+                encoding="utf8",
+            )
+        elif args.command == "export-site":
+            render_site(
+                args.output,
+                path=args.file,
+                episodes=selected,
+                demos=not no_demos,
             )
         else:
             serve(

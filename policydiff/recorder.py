@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 from .geometry import model_fields
 
+FORMAT_VERSION = 1
+
 
 class Run:
     def __init__(self, name, source="Simulation"):
@@ -49,6 +51,7 @@ def episode(a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorded")
             "Supply at least two samples per run with matching schemas and a positive dt"
         )
     return dict(
+        format=FORMAT_VERSION,
         task=task,
         signals=a.schema,
         seed=seed,
@@ -64,10 +67,14 @@ def save(path, a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorde
 
 def save_episodes(path, episodes):
     """Write several paired episodes, for example one per seed, to one file."""
-    keys = [(e["task"], e["seed"]) for e in episodes]
-    if not episodes or len(set(keys)) != len(keys):
+    items = list(episodes)
+    keys = [(e["task"], e["seed"]) for e in items]
+    if not items or len(set(keys)) != len(keys):
         raise ValueError("Supply at least one episode and unique task and seed pairs")
-    Path(path).write_text(json.dumps(list(episodes), allow_nan=False))
+    payload = [
+        e if "format" in e else {"format": FORMAT_VERSION, **e} for e in items
+    ]
+    Path(path).write_text(json.dumps(payload, allow_nan=False), encoding="utf8")
 
 
 def record_gym(env, predict, name, seed, steps=1000):
@@ -83,6 +90,7 @@ def save_run(path, run, *, dt, seed=0, task="Robot", outcome="Recorded"):
     if len(run.frames) < 2 or not 0.00001 <= dt <= 60:
         raise ValueError("Expected at least two frames and a valid timestep")
     episode = dict(
+        format=FORMAT_VERSION,
         task=task,
         signals=run.schema,
         seed=seed,

@@ -15,7 +15,7 @@ permissions:
 
 env:
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
-  UNIT_TESTS: test_recorder test_features test_diff test_geometry test_vla test_description test_jax test_mjx
+  UNIT_TESTS: test_recorder test_features test_diff test_geometry test_vla test_description test_jax test_mjx test_milestones
 
 jobs:
   tests:
@@ -39,7 +39,7 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install with optional extras
         run: |
-          python -m pip install '.[sim,onnx,yaml,analysis,logs,urdf,jax,mjx]' mujoco-mjx==3.3.7
+          python -m pip install '.[sim,onnx,yaml,analysis,logs,urdf,jax,mjx,schema]' mujoco-mjx==3.3.7
           if [ "${{ matrix.torch }}" = "true" ]; then
             python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu '.[weights,sb3]'
           fi
@@ -73,10 +73,12 @@ jobs:
           cache-dependency-path: pyproject.toml
       - name: Install package and Playwright
         run: |
-          python -m pip install . playwright
+          python -m pip install . playwright pillow
           python -m playwright install --with-deps chromium
       - name: Report navigation
         run: python test_report_browser.py
+      - name: Sync modes and camera playback
+        run: python test_sync_browser.py
       - name: Viewer and 3D demos
         run: |
           policydiff serve --no-browser --port 8765 &
@@ -95,8 +97,9 @@ jobs:
           python-version: "3.12"
       - name: Build wheel and sdist
         run: |
-          python -m pip install build
+          python -m pip install build twine
           python -m build
+          twine check dist/*
       - name: Install the wheel outside the checkout
         run: |
           python -m venv /tmp/wheel-env

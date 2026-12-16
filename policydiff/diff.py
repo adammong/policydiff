@@ -6,15 +6,17 @@ from html import escape
 from pathlib import Path
 from statistics import fmean
 
+from .milestones import analyze as analyze_milestones, format_lines as format_milestones
 from .artifacts import (
     DEMO,
+    check,
+    check_pair,
     compare_weights,
     config,
     config_diff,
     discover,
     onnx_interface,
     paired,
-    traces,
     weights,
 )
 
@@ -125,7 +127,10 @@ def compare(args):
     selected = {k for k in ("config", "weights") if getattr(args, k)}
     if args.interface:
         selected.add("weights")
-    explicit = args.actions or args.observations or args.same_input or args.frequency
+    milestones = args.milestones or args.milestone_signal is not None
+    explicit = (
+        args.actions or args.observations or args.same_input or args.frequency or milestones
+    )
     if explicit or args.failures_only:
         selected.add("trace")
     sources = args.inputs or [DEMO]
@@ -186,6 +191,8 @@ def compare(args):
                     row["same_input"] = signal_stats(ep, False, True, args.frequency)
                 if args.observations or not explicit:
                     row["observations"] = signal_stats(ep, True, False, args.frequency)
+                if milestones:
+                    row["milestones"] = analyze_milestones(ep, args.milestone_signal)
             details.append(row)
         out["summary"] = {
             "total": len(all_eps),
@@ -205,13 +212,23 @@ def compare(args):
     return out, episodes
 
 
+def _format_issue_error(issue):
+    loc = f" {issue['location']}" if issue.get("location") else ""
+    return f"[{issue['code']}]{loc}: {issue['message']}"
+
+
 def doctor(args):
+    second = getattr(args, "second", None)
     files = discover(args.input or DEMO, KINDS)
+    second_files = discover(second, KINDS) if second is not None else None
+    all_files = [files] + ([second_files] if second_files is not None else [])
     messages = []
     errors = []
+    issues = []
     configs = []
-    if "config" in files:
-        configs.append(config(files["config"]))
+    for f in all_files:
+        if "config" in f:
+            configs.append(config(f["config"]))
     if args.deployment:
         configs.append(config(Path(args.deployment)))
     for c in configs:
@@ -269,45 +286,83 @@ def doctor(args):
                 and configs[0][key] != configs[1][key]
             ):
                 errors.append(f"Deployment mismatch in {key}")
-    if "weights" in files:
-        tensors = weights(files["weights"])
-        messages.append(f"{len(tensors)} finite tensors")
-        if files["weights"].suffix.lower() == ".onnx":
-            io = onnx_interface(files["weights"])
-            for side, key in (("inputs", "observation_dim"), ("outputs", "action_dim")):
-                rows = list(io[side].values())
-                messages.append(
-                    f"ONNX {side}: "
-                    + ", ".join(f"{r['name']} {r['dtype']} {r['shape']}" for r in rows)
-                )
-                # Only a single tensor with a fixed last axis has an unambiguous width.
-                last = rows[0]["shape"][-1] if len(rows) == 1 and rows[0]["shape"] else None
-                for c in configs:
-                    if isinstance(last, int) and key in c and c[key] != last:
-                        errors.append(f"{key} {c[key]} differs from ONNX {side} width {last}")
-    if "trace" in files:
-        data = json.loads(files["trace"].read_text(encoding="utf8"))
-        first = data[0] if isinstance(data, list) and data else data
-        count = len(first["runs"])
-        if count not in (1, 2):
-            raise ValueError("Expected one or two runs")
-        eps = traces(files["trace"], count)
-        for ep in eps.values():
-            obs, act = map(len, ep.get("signals", [OBS, range(3)]))
+    for f in all_files:
+        if "weights" in f:
+            tensors = weights(f["weights"])
+            messages.append(f"{len(tensors)} finite tensors")
+            if f["weights"].suffix.lower() == ".onnx":
+                io = onnx_interface(f["weights"])
+                for side, key in (("inputs", "observation_dim"), ("outputs", "action_dim")):
+                    rows = list(io[side].values())
+                    messages.append(
+                        f"ONNX {side}: "
+                        + ", ".join(f"{r['name']} {r['dtype']} {r['shape']}" for r in rows)
+                    )
+                    # Only a single tensor with a fixed last axis has an unambiguous width.
+                    last = rows[0]["shape"][-1] if len(rows) == 1 and rows[0]["shape"] else None
+                    for c in configs:
+                        if isinstance(last, int) and key in c and c[key] != last:
+                            errors.append(f"{key} {c[key]} differs from ONNX {side} width {last}")
+
+    def check_trace_configs(eps_list):
+        for ep in eps_list:
+            if not isinstance(ep, dict):
+                continue
+            dt = ep.get("dt")
+            if not isinstance(dt, (int, float)) or isinstance(dt, bool) or not math.isfinite(dt) or dt <= 0:
+                continue
+            signals = ep.get("signals")
+            if signals is not None:
+                if not isinstance(signals, list) or len(signals) != 2 or not all(isinstance(g, list) for g in signals):
+                    continue
+                obs, act = len(signals[0]), len(signals[1])
+            else:
+                obs, act = len(OBS), 3
             for c in configs:
                 for key, value in [
                     ("observation_dim", obs),
                     ("action_dim", act),
-                    ("control_hz", 1 / ep["dt"]),
+                    ("control_hz", 1 / dt),
                 ]:
                     if key in c and not math.isclose(c[key], value, rel_tol=0.0001):
                         errors.append(
-                            f"Seed {ep['seed']} {key} differs from trace ({value:g})"
+                            f"Seed {ep.get('seed')} {key} differs from trace ({value:g})"
                         )
-        messages.append(f"{len(eps)} valid episode(s)")
+
+    if second_files is not None:
+        has_a, has_b = "trace" in files, "trace" in second_files
+        if has_a != has_b:
+            errors.append("Only one input contains a trace file")
+        elif has_a and has_b:
+            data_a = json.loads(files["trace"].read_text(encoding="utf8"))
+            data_b = json.loads(second_files["trace"].read_text(encoding="utf8"))
+            found = check_pair(data_a, data_b)
+            for issue in found:
+                item = issue.to_dict()
+                issues.append(item)
+                if issue.severity == "error":
+                    errors.append(_format_issue_error(item))
+            list_a = [data_a] if isinstance(data_a, dict) else (data_a if isinstance(data_a, list) else [])
+            list_b = [data_b] if isinstance(data_b, dict) else (data_b if isinstance(data_b, list) else [])
+            check_trace_configs(list_a + list_b)
+            if not any(i.severity == "error" for i in found):
+                messages.append(f"{len(list_a)} valid paired episode(s)")
+    elif "trace" in files:
+        data = json.loads(files["trace"].read_text(encoding="utf8"))
+        eps_list = [data] if isinstance(data, dict) else data
+        found = check(eps_list)
+        for issue in found:
+            item = issue.to_dict()
+            issues.append(item)
+            if issue.severity == "error":
+                errors.append(_format_issue_error(item))
+        if isinstance(eps_list, list):
+            check_trace_configs(eps_list)
+        if not any(i.severity == "error" for i in found) and isinstance(eps_list, list):
+            messages.append(f"{len(eps_list)} valid episode(s)")
     if not configs:
         messages.append("No configuration supplied. Deployment checks skipped.")
-    return {"checks": messages, "errors": errors}
+    return {"checks": messages, "errors": errors, "issues": issues}
 
 
 def fmt(v):
@@ -366,6 +421,8 @@ def terminal(data):
                     f"  {row['signal']:20} "
                     + " ".join(f"{fmt(row[k]):>9}" for k in keys)
                 )
+        if "milestones" in r:
+            lines.extend(format_milestones(r["milestones"], (r["a"], r["b"])))
     return "\n".join(lines)
 
 
@@ -384,6 +441,7 @@ def register(cmd):
         "same_input": "Use both actors on A observations",
         "frequency": "Estimate dominant non-DC frequency",
         "failures_only": "Only show lower candidate returns",
+        "milestones": "Gripper grasp/release events and per-segment timings",
         "json": "Machine-readable output",
         "visual": "Launch browser report",
         "no_browser": "Disable browser launch",
@@ -391,21 +449,32 @@ def register(cmd):
         d.add_argument(
             "--" + flag.replace("_", "-"), action="store_true", help=helptext
         )
+    d.add_argument(
+        "--milestone-signal",
+        metavar="NAME",
+        help="Signal whose two-level switches mark milestones (NAME, state:NAME or action:NAME)",
+    )
     d.add_argument("--html", type=Path, help="Save self-contained HTML")
     d.add_argument("--port", type=int, default=8765)
     p = cmd.add_parser(
         "doctor", help="Validate recordings, checkpoints and deployment metadata"
     )
     p.add_argument("input", nargs="?", type=Path)
+    p.add_argument(
+        "second",
+        nargs="?",
+        type=Path,
+        help="Optional second recording or directory to check pairing compatibility",
+    )
     p.add_argument("--deployment", type=Path)
     p.add_argument(
         "--robot", type=Path, help="Check declared joint names against URDF order"
     )
+    p.add_argument("--json", action="store_true")
     suite = cmd.add_parser("test", help="Run offline behavioral thresholds")
     suite.add_argument("suite", type=Path)
     suite.add_argument("trace", type=Path, nargs="?")
     suite.add_argument("--json", action="store_true")
-    p.add_argument("--json", action="store_true")
 
 
 def run(args):
@@ -433,16 +502,32 @@ def run(args):
         try:
             result = doctor(args)
         except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
-            result = {"checks": [], "errors": [str(exc)]}
+            result = {"checks": [], "errors": [str(exc)], "issues": []}
         if args.json:
             print(json.dumps(result))
         else:
             for s in result["checks"]:
                 print("  ", s)
+            issue_error_msgs = set()
+            for issue in result.get("issues", []):
+                tag = issue["severity"].upper()
+                loc = f" ({issue['location']})" if issue.get("location") else ""
+                print(f"{tag} [{issue['code']}]{loc}: {issue['message']}")
+                if issue.get("fix") is not None:
+                    print(f"  fix: {json.dumps(issue['fix'])}")
+                if issue["severity"] == "error":
+                    issue_error_msgs.add(_format_issue_error(issue))
             for s in result["errors"]:
-                print("ERROR", s)
-            print("FAIL" if result["errors"] else "PASS")
-        return int(bool(result["errors"]))
+                if s not in issue_error_msgs:
+                    print("ERROR", s)
+            has_errors = bool(result["errors"]) or any(
+                i["severity"] == "error" for i in result.get("issues", [])
+            )
+            print("FAIL" if has_errors else "PASS")
+        has_errors = bool(result["errors"]) or any(
+            i["severity"] == "error" for i in result.get("issues", [])
+        )
+        return int(has_errors)
     if args.stat and (args.same_input or args.frequency):
         raise ValueError("Remove --stat for signal metrics")
     if args.json and args.visual:
