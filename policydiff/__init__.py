@@ -1,6 +1,7 @@
 from .artifacts import Issue, check, check_pair
 from .description import load_model
 from .geometry import attach_model
+from .onnx_runner import OnnxRunner, onnx_runner, onnx_same_input
 from .recorder import Run, episode, record_gym, save, save_episodes, save_run
 from .cli import __version__, get_version, render, render_site, report
 from .runners import (
@@ -27,6 +28,9 @@ __all__ = [
     "get_version",
     "load_model",
     "PolicyRunner",
+    "OnnxRunner",
+    "onnx_runner",
+    "onnx_same_input",
     "Run",
     "record_gym",
     "render",
