@@ -95,8 +95,9 @@ jobs:
           python-version: "3.12"
       - name: Build wheel and sdist
         run: |
-          python -m pip install build
+          python -m pip install build twine
           python -m build
+          twine check dist/*
       - name: Install the wheel outside the checkout
         run: |
           python -m venv /tmp/wheel-env

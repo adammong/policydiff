@@ -1,7 +1,9 @@
 import argparse
 import gzip
+import importlib.metadata
 import json
 import math
+import re
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -9,6 +11,52 @@ from pathlib import Path
 from .geometry import bind_recordings, check_geometry
 
 ROOT = Path(__file__).parent
+
+
+def _parse_pyproject_version(text):
+    in_project = False
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            in_project = re.fullmatch(r"\[\s*project\s*\]", line) is not None
+            continue
+        if in_project:
+            match = re.match(r'^version\s*=\s*["\']([^"\']+)["\']$', line)
+            if match:
+                return match.group(1)
+    return None
+
+
+def _read_pyproject_version(pyproject=None):
+    path = Path(pyproject) if pyproject is not None else ROOT.parent / "pyproject.toml"
+    if not path.is_file():
+        return None
+    try:
+        text = path.read_text(encoding="utf8")
+    except OSError:
+        return None
+    try:
+        import tomllib
+    except ImportError:
+        return _parse_pyproject_version(text)
+    try:
+        data = tomllib.loads(text)
+    except ValueError:
+        return None
+    version = data.get("project", {}).get("version")
+    return version if isinstance(version, str) else None
+
+
+def get_version():
+    try:
+        return importlib.metadata.version("policydiff")
+    except importlib.metadata.PackageNotFoundError:
+        return _read_pyproject_version() or "0.0.0+unknown"
+
+
+__version__ = get_version()
 
 
 def read(path):
@@ -147,7 +195,9 @@ def playground(args):
 
 def main():
     parser = argparse.ArgumentParser(description="Compare two robot policy recordings")
-    parser.add_argument("--version", action="version", version="%(prog)s 0.5.0")
+    parser.add_argument(
+        "--version", action="version", version=f"%(prog)s {get_version()}"
+    )
     cmd = parser.add_subparsers(dest="command")
     from . import diff
 

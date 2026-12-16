@@ -6,20 +6,27 @@ Compare paired robot recordings locally. The default demo includes six seeded SA
 
 Watch SAC and TD3 hop side by side on seed 42. **Peak Δ** jumps to the largest gap in torso height. **Overlay** shows where the robots diverge, and **Same input** compares the actions both policies predict from SAC’s observations.
 
-[![PolicyDiff replay comparing SAC and TD3 in MuJoCo Hopper](demo.gif)](demo.mp4)
+[![PolicyDiff replay comparing SAC and TD3 in MuJoCo Hopper](https://raw.githubusercontent.com/adammong/policydiff/main/demo.gif)](https://raw.githubusercontent.com/adammong/policydiff/main/demo.mp4)
 
-[Watch the full 17-second demo (MP4)](demo.mp4)
+[Watch the full 17-second demo (MP4)](https://raw.githubusercontent.com/adammong/policydiff/main/demo.mp4)
 
 ## Install and launch
 
-From the source checkout, run these commands in a virtual environment.
+Once published on PyPI, run it directly or install it as an isolated CLI tool:
+
+```bash
+uvx policydiff
+pipx install policydiff
+```
+
+From a source checkout, run these commands in a virtual environment.
 
 ```bash
 python -m pip install .
 policydiff
 ```
 
-Alternatively install the wheel with `python -m pip install policydiff-0.5.0-py3-none-any.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
+Alternatively install a built wheel with `python -m pip install policydiff-*.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
 
 ```bash
 policydiff serve pair.json --no-browser --port 8765
@@ -31,9 +38,9 @@ Exports embed both the demo and the requested data. Keep exports private when re
 
 ## 3D playback and joint heatmaps
 
-[![UR5e arm replay with per-joint differences and aligned heatmap strips](arm-preview.jpg)](arm-demo.mp4)
+[![UR5e arm replay with per-joint differences and aligned heatmap strips](https://raw.githubusercontent.com/adammong/policydiff/main/arm-preview.jpg)](https://raw.githubusercontent.com/adammong/policydiff/main/arm-demo.mp4)
 
-[Watch the arm walkthrough](arm-demo.mp4) or run `policydiff serve --arm`. Switch between Hopper and UR5e in the viewer. Both demos run offline in the base install. The UR5e example compares a nominal controller with a scripted 180 ms delay in MuJoCo. Hopper uses the trained SAC and TD3 checkpoints.
+[Watch the arm walkthrough](https://raw.githubusercontent.com/adammong/policydiff/main/arm-demo.mp4) or run `policydiff serve --arm`. Switch between Hopper and UR5e in the viewer. Both demos run offline in the base install. The UR5e example compares a nominal controller with a scripted 180 ms delay in MuJoCo. Hopper uses the trained SAC and TD3 checkpoints.
 
 1. Drag either view to orbit both cameras, scroll to zoom, and double-click to reset. **Overlay** shows A solid and B translucent in world coordinates. Disable **Joint heatmap** for original material colors in split view.
 2. Click a link to inspect its joint in the chart when its name matches a signal. Drag across a heat strip to scrub or use the peak button to seek the earliest maximum. For example, the arm's elbow peaks at 3.280 seconds.
