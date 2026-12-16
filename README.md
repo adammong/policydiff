@@ -191,6 +191,8 @@ save('pair.json', a, b, dt=0.02, task='Arm reach')
 
 Choose **Import** and select pair.json. Supply at least two frames per run. Use identical signal names, ordering, units, frames of reference, time origin and sampling intervals. Align different clocks and sample rates before recording. JPEG bytes are optional. Without images, each panel displays the selected signal. Start with short clips since images are embedded in JSON.
 
+Writing recordings from another language or custom logger? See the [recording format specification](docs/format.md) and its [JSON Schema](docs/format.schema.json) (with conformance fixtures under `tests/fixtures/format/`).
+
 ## Compare VLAs and other LeRobot policies in simulation
 
 ```bash
