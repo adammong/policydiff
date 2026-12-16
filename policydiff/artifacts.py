@@ -1187,6 +1187,19 @@ def is_torchscript(path):
     return False
 
 
+def _torchscript_runtime():
+    try:
+        import torch
+        if callable(getattr(getattr(torch, "jit", None), "load", None)):
+            return torch
+    except ImportError:
+        pass
+    raise ValueError(
+        "TorchScript requires PyTorch >=2.6,<2.16. "
+        "Install with pip install 'policydiff[torchscript]'"
+    )
+
+
 def weights(path, *, allow_torchscript=False):
     from . import jax_checkpoints as jc
 
@@ -1221,7 +1234,7 @@ def weights(path, *, allow_torchscript=False):
 
             raw = load_file(str(path))
         elif torchscript:
-            import torch
+            torch = _torchscript_runtime()
 
             module = torch.jit.load(str(path), map_location="cpu")
             raw = {
