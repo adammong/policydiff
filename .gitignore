@@ -6,5 +6,7 @@ __pycache__/
 *.zip
 *.mcap
 *.parquet
+!tests/fixtures/*.mcap
+!tests/fixtures/*.parquet
 skeleton.json
 arm.json
