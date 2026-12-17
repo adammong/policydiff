@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .artifacts import check
+from .artifacts import check, read_json
 from .geometry import bind_recordings
 
 ROOT = Path(__file__).parent
@@ -63,7 +63,7 @@ __version__ = get_version()
 
 
 def read(path):
-    data = json.loads(Path(path or ROOT / "episodes.json").read_text(encoding="utf8"))
+    data = read_json(path or ROOT / "episodes.json")
     if isinstance(data, dict):
         data = [data]
     if not isinstance(data, list) or not data:

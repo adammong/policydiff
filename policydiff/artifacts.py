@@ -2,12 +2,14 @@
 
 from dataclasses import dataclass
 import difflib
+import gzip
 import io
 import json
 import math
 import pickle
 from statistics import median
 import zipfile
+import zlib
 from math import isfinite
 from pathlib import Path
 
@@ -201,9 +203,27 @@ def check_timestamps(timestamps, *, dt=None, expected_len=None, location="timest
     return issues
 
 
+def read_json(path):
+    raw = Path(path).read_bytes()
+    if raw.startswith(b"\x1f\x8b"):
+        try:
+            raw = gzip.decompress(raw)
+        except (EOFError, zlib.error, OSError) as exc:
+            raise ValueError(
+                f"{path} is a truncated or corrupt gzip file ({exc})"
+            ) from exc
+    return json.loads(raw.decode("utf8"))
+
+
+def _is_json_name(path):
+    name = Path(path).name.lower()
+    return name.endswith(".json") or name.endswith(".json.gz")
+
+
 def config(path):
-    if path.suffix.lower() == ".json":
-        value = json.loads(path.read_text(encoding="utf8"))
+    path = Path(path)
+    if _is_json_name(path):
+        value = read_json(path)
     else:
         try:
             import yaml
@@ -275,13 +295,20 @@ def discover(source, wanted):
                 continue
             elif (ext := item.suffix.lower()) in WEIGHTS:
                 kind = "weights"
-            elif item.stem in ("config", "params", "args") and ext in (
-                ".json",
-                ".yaml",
-                ".yml",
+            elif (
+                Path(item_name := item.name.lower().removesuffix(".gz")).stem
+                in ("config", "params", "args")
+                and (
+                    item_name.endswith(".json")
+                    or item.name.lower().endswith((".yaml", ".yml"))
+                )
             ):
                 kind = "config"
-            elif item.name in ("episodes.json", "trace.json", "results.json"):
+            elif item.name.lower().removesuffix(".gz") in (
+                "episodes.json",
+                "trace.json",
+                "results.json",
+            ):
                 kind = "trace"
             else:
                 continue
@@ -302,8 +329,8 @@ def discover(source, wanted):
         kind = "weights"
     elif ext in (".yaml", ".yml"):
         kind = "config"
-    elif ext == ".json":
-        obj = json.loads(path.read_text(encoding="utf8"))
+    elif _is_json_name(path):
+        obj = read_json(path)
         kind = (
             "trace"
             if isinstance(obj, list) or isinstance(obj, dict) and "runs" in obj
@@ -1080,7 +1107,7 @@ def validate(ep):
 
 
 def traces(path, count):
-    data = json.loads(path.read_text(encoding="utf8"))
+    data = read_json(path)
     if isinstance(data, dict):
         data = [data]
     if not isinstance(data, list) or not data:

@@ -1,5 +1,6 @@
 from collections import OrderedDict
 import contextlib
+import gzip
 import importlib.util
 import io
 import json
@@ -18,7 +19,15 @@ from policydiff.adapters import (
     onnx_same_input as adapter_onnx_same_input,
 )
 from policydiff.adapters import TorchScriptRunner, torchscript_runner
-from policydiff.artifacts import _unwrap_state_dict, config_diff, is_torchscript, weights
+from policydiff.artifacts import (
+    _unwrap_state_dict,
+    config,
+    config_diff,
+    discover,
+    is_torchscript,
+    read_json,
+    weights,
+)
 from policydiff.cli import main
 
 
@@ -187,6 +196,130 @@ class DiffCLI(unittest.TestCase):
             )
         spec.write_text('{"tests":[{"metric":"bogus","max":2}]}')
         self.call("test", spec, self.trace, code=2)
+
+    def test_gzip_inputs_all_commands(self):
+        gz = self.root / "pair.json.gz"
+        gz.write_bytes(gzip.compress(self.trace.read_bytes()))
+        self.assertEqual(self.call("diff", gz), self.call("diff", self.trace))
+        self.assertEqual(self.call("doctor", gz)["errors"], [])
+        spec = self.root / "spec.json"
+        spec.write_text(
+            json.dumps(
+                {
+                    "tests": [
+                        {"metric": "observations.rmse", "signal": "q", "max": 2}
+                    ]
+                }
+            )
+        )
+        self.assertTrue(self.call("test", spec, gz)[0]["passed"])
+
+        left, right = self.root / "gz_a", self.root / "gz_b"
+        left.mkdir()
+        right.mkdir()
+        save_run(left / "trace.json.gz", self.a, dt=0.01)
+        save_run(right / "trace.json.gz", self.b, dt=0.01)
+        self.assertEqual(self.call("diff", left, right)["episodes"][0]["delta"], -20)
+
+        def run_cli(*args):
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                patch("sys.argv", ["policydiff", *map(str, args)]),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                try:
+                    status = main()
+                except SystemExit as exc:
+                    status = exc.code
+            return status, out.getvalue(), err.getvalue()
+
+        status, out, err = run_cli("check", gz, "--tolerance", "100")
+        self.assertEqual(status, 0, err)
+        self.assertFalse(json.loads(out)[0]["regression"])
+        status, _, err = run_cli("check", gz)
+        self.assertEqual(status, 1, err)
+
+        exported = self.root / "gz.html"
+        status, _, err = run_cli(
+            "export", exported, "--file", gz, "--no-demos"
+        )
+        self.assertIn(status, (None, 0), err)
+        self.assertIn('"name": "base"', exported.read_text(encoding="utf8"))
+
+        site = self.root / "gz_site"
+        status, _, err = run_cli("export-site", site, "--no-demos", gz)
+        self.assertIn(status, (None, 0), err)
+        self.assertEqual(
+            json.loads((site / "initial.json").read_text(encoding="utf8")),
+            json.loads(self.trace.read_text()),
+        )
+
+        with patch("policydiff.cli.serve") as serve:
+            status, _, err = run_cli("serve", gz, "--no-browser")
+            self.assertIn(status, (None, 0), err)
+            serve.assert_called_once()
+            html, port, launch = serve.call_args.args
+            self.assertEqual(port, 8765)
+            self.assertFalse(launch)
+            self.assertIn('"name": "base"', html)
+
+    def test_corrupt_gzip_fails_cleanly(self):
+        payload = gzip.compress(self.trace.read_bytes())
+        corrupt = bytearray(payload)
+        corrupt[40:80] = b"x" * 40
+        cases = {
+            "truncated": payload[: len(payload) // 2],
+            "bad_header": b"\x1f\x8b" + b"garbage" * 20,
+            "corrupt": bytes(corrupt),
+        }
+        for label, raw in cases.items():
+            path = self.root / f"{label}.json.gz"
+            path.write_bytes(raw)
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValueError, "truncated or corrupt gzip"):
+                    read_json(path)
+                for command, code in (("diff", 2), ("doctor", 1), ("check", 2)):
+                    out, err = io.StringIO(), io.StringIO()
+                    with (
+                        patch("sys.argv", ["policydiff", command, str(path)]),
+                        contextlib.redirect_stdout(out),
+                        contextlib.redirect_stderr(err),
+                    ):
+                        try:
+                            status = main()
+                        except SystemExit as exc:
+                            status = exc.code
+                    text = out.getvalue() + err.getvalue()
+                    self.assertEqual(status, code, (command, text))
+                    self.assertIn(str(path), text)
+                    self.assertIn("truncated or corrupt gzip", text)
+                    self.assertNotIn("Traceback", text)
+
+    def test_gzipped_yaml_not_discovered_as_config(self):
+        folder = self.root / "yaml_gz"
+        folder.mkdir()
+        save_run(folder / "trace.json", self.a, dt=0.01)
+        (folder / "config.yaml.gz").write_bytes(gzip.compress(b"model: base\n"))
+        (folder / "params.yml.gz").write_bytes(gzip.compress(b"model: base\n"))
+        self.assertEqual(discover(folder, {"trace", "config"}), {"trace": folder / "trace.json"})
+        (folder / "config.json.gz").write_bytes(gzip.compress(b'{"model": "base"}'))
+        found = discover(folder, {"config"})
+        self.assertEqual(found, {"config": folder / "config.json.gz"})
+        self.assertEqual(config(found["config"]), {"model": "base"})
+
+    def test_html_no_demos(self):
+        full = self.root / "full.html"
+        self.call("diff", self.trace, "--html", full)
+        slim = self.root / "slim.html"
+        self.call("diff", self.trace, "--html", slim, "--no-demos")
+        full_text = full.read_text(encoding="utf8")
+        slim_text = slim.read_text(encoding="utf8")
+        self.assertLess(len(slim_text), 1_000_000)
+        self.assertGreater(len(full_text), len(slim_text) + 6_000_000)
+        self.assertNotIn("shoulder_pan_joint", slim_text)
+        self.assertIn("const demo=null;const armDemo=null;const initial=[", slim_text)
+        self.assertIn('"task": "Robot"', slim_text)
 
     def test_suite_rejects_non_string_metric(self):
         spec = self.root / "spec.json"

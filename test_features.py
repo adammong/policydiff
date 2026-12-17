@@ -30,6 +30,8 @@ from policydiff import (
     render_site,
     report,
     save,
+    save_episodes,
+    save_run,
 )
 from policydiff.adapters import (
     _ADAPTERS,
@@ -852,6 +854,45 @@ class Features(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             render(episodes="arm", demos=False)
+
+    def test_gzip_save_helpers_and_render_inputs(self):
+        base = self.path.parent
+        plain = base / "plain.json"
+        save(plain, self.a, self.b, dt=0.02, task="Reach")
+        expected = json.loads(plain.read_text(encoding="utf8"))
+
+        for name, writer in [
+            (
+                "save.json.gz",
+                lambda p: save(p, self.a, self.b, dt=0.02, task="Reach"),
+            ),
+            ("episodes.json.gz", lambda p: save_episodes(p, expected)),
+        ]:
+            path = base / name
+            writer(path)
+            raw = path.read_bytes()
+            self.assertTrue(raw.startswith(b"\x1f\x8b"), name)
+            self.assertEqual(
+                json.loads(gzip.decompress(raw).decode("utf8")), expected
+            )
+            self.assertEqual(read(path), expected)
+            self.assertIn('"Reach"', render(path, demos=False))
+
+        single = base / "single.json.gz"
+        save_run(single, self.a, dt=0.02, seed=4, task="Reach")
+        raw = single.read_bytes()
+        self.assertTrue(raw.startswith(b"\x1f\x8b"))
+        payload = json.loads(gzip.decompress(raw).decode("utf8"))
+        self.assertEqual(payload[0]["seed"], 4)
+        self.assertEqual(payload[0]["runs"][0]["name"], "A")
+        validate(payload[0])
+
+        site = base / "site_gz"
+        render_site(site, path=base / "save.json.gz", demos=False)
+        self.assertEqual(
+            json.loads((site / "initial.json").read_text(encoding="utf8")),
+            expected,
+        )
 
     @unittest.skipUnless(shutil.which("node"), "Node.js is required for JS unit checks")
     def test_viewer_javascript_validation_and_joint_picking(self):
@@ -2489,6 +2530,46 @@ class TabularAdapterTests(unittest.TestCase):
         with patch.dict(sys.modules, {"pyarrow": None, "pyarrow.parquet": None}):
             with self.assertRaisesRegex(ImportError, r"pip install 'policydiff\[logs\]'"):
                 parquet_log(pq_path, time="t", state="q_*", action="cmd_*")
+
+    def test_cli_tabular_gzip_output(self):
+        csv_a = FIXTURES / "tabular_sample.csv"
+        out_single = self.root / "single.json.gz"
+        self._run_cli(
+            "tabular",
+            "--time", "t",
+            "--state", "q_*",
+            "--action", "cmd_*",
+            "--episode", "episode",
+            "--seed", "seed",
+            csv_a,
+            out_single,
+        )
+        raw = out_single.read_bytes()
+        self.assertTrue(raw.startswith(b"\x1f\x8b"))
+        single_data = json.loads(gzip.decompress(raw).decode("utf8"))
+        self.assertEqual(len(single_data), 2)
+        doc_out, _ = self._run_cli("doctor", out_single, "--json")
+        self.assertEqual(json.loads(doc_out)["errors"], [])
+
+        out_pair = self.root / "pair.json.gz"
+        self._run_cli(
+            "tabular",
+            csv_a,
+            csv_a,
+            "-o", out_pair,
+            "--time", "t",
+            "--state", "q_*",
+            "--action", "cmd_*",
+            "--episode", "episode",
+            "--seed", "seed",
+        )
+        raw = out_pair.read_bytes()
+        self.assertTrue(raw.startswith(b"\x1f\x8b"))
+        pair_data = json.loads(gzip.decompress(raw).decode("utf8"))
+        self.assertEqual(len(pair_data), 2)
+        self.assertTrue(all(len(ep["runs"]) == 2 for ep in pair_data))
+        diff_out, _ = self._run_cli("diff", out_pair, "--json")
+        self.assertEqual(len(json.loads(diff_out)["episodes"]), 2)
 
     def test_cli_tabular_single_and_paired_and_diff(self):
         csv_a = FIXTURES / "tabular_sample.csv"
