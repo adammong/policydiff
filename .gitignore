@@ -10,3 +10,5 @@ __pycache__/
 !tests/fixtures/*.parquet
 skeleton.json
 arm.json
+
+frontend/node_modules/

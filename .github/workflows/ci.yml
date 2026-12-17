@@ -75,6 +75,8 @@ jobs:
         run: |
           python -m pip install . playwright pillow
           python -m playwright install --with-deps chromium
+      - name: React comparison viewer
+        run: python test_compare_browser.py
       - name: Report navigation
         run: python test_report_browser.py
       - name: Sync modes and camera playback
@@ -109,6 +111,8 @@ jobs:
         run: |
           /tmp/wheel-env/bin/policydiff --version
           /tmp/wheel-env/bin/policydiff diff --stat
+          /tmp/wheel-env/bin/policydiff compare --html /tmp/compare.html
+          test -s /tmp/compare.html
           /tmp/wheel-env/bin/policydiff export /tmp/demo.html
           /tmp/wheel-env/bin/policydiff export /tmp/arm.html --arm
           /tmp/wheel-env/bin/policydiff test "$GITHUB_WORKSPACE/examples/suite.json" || [ $? -eq 1 ]

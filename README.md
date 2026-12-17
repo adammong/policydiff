@@ -22,6 +22,23 @@ Watch SAC and TD3 hop side by side on seed 42. **Peak Δ** jumps to the largest 
 
 [Watch the full 17-second demo (MP4)](https://raw.githubusercontent.com/adammong/policydiff/main/demo.mp4)
 
+## Interactive comparison
+
+Run `policydiff` or `policydiff compare` after installation for the dark 3D Hopper replay. Drag to orbit, scroll to zoom, and scrub the signal chart to move both recordings. **Peak gap** jumps to the largest absolute difference in the selected signal over the shared frames. **Inspect** shows frame values.
+
+```bash
+policydiff compare
+policydiff compare pair.json
+policydiff compare baseline.json candidate.json
+policydiff compare pair.json --html review.html
+```
+
+On recordings with detected gripper events, the viewer starts at the first close in the baseline, or the candidate if only it closes. Choose **Gripper events** to jump to a threshold crossing. A close indicates a signal drop, not confirmed contact. Other recordings start at the peak gap in the first signal.
+
+The first run is the baseline. Episodes are ordered by candidate return minus baseline return, lowest first. Two input files must each contain single-run recordings with matching task and seed. The viewer replays saved data locally and does not execute policies. Generic recordings show camera frames or signal values. Recordings with robot models or skeletons open in the existing viewer, which also remains available via `policydiff serve`.
+
+The Python package includes the compiled frontend. To rebuild after editing the React source, run `npm ci` and `npm run build` in `frontend/`, then rebuild the wheel. Include the generated JS, CSS and license notices with source changes.
+
 ## Install and launch
 
 Once published on PyPI, run it directly or install it as an isolated CLI tool:
@@ -38,7 +55,7 @@ python -m pip install .
 policydiff
 ```
 
-Alternatively install a built wheel with `python -m pip install policydiff-*.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
+Alternatively install a built wheel with `python -m pip install policydiff-*.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/. Use **Classic viewer** from the default demo for file import, evaluation summaries and the UR5e demo. Use Ctrl+C to quit.
 
 ```bash
 policydiff serve pair.json --no-browser --port 8765
