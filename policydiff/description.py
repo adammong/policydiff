@@ -743,6 +743,19 @@ def _convert_shape(urdf_link, kind, elem, inv_urdf, resolve_element_pose, lname,
         )
         urdf_geom_tag = "cylinder"
         urdf_geom_attrs = {"radius": _fmt_num(radius), "length": _fmt_num(length)}
+    elif shape.tag == "capsule":
+        (radius,) = _parse_floats(
+            shape.findtext("radius"), 1, f"SDF <capsule><radius> on link {lname!r}"
+        )
+        (length,) = _parse_floats(
+            shape.findtext("length"), 1, f"SDF <capsule><length> on link {lname!r}"
+        )
+        if radius <= 0:
+            raise ValueError(f"SDF <capsule><radius> on link {lname!r} must be positive")
+        if length <= 0:
+            raise ValueError(f"SDF <capsule><length> on link {lname!r} must be positive")
+        urdf_geom_tag = "capsule"
+        urdf_geom_attrs = {"radius": _fmt_num(radius), "length": _fmt_num(length)}
     elif shape.tag == "sphere":
         (radius,) = _parse_floats(
             shape.findtext("radius"), 1, f"SDF <sphere><radius> on link {lname!r}"
