@@ -336,6 +336,134 @@ class RecorderTests(unittest.TestCase):
         self.assertEqual(fresh.runs[0].frames, [])
         self.assertEqual(fresh.runs[1].frames, [])
 
+    def test_batched_recorder_dict_batches_with_explicit_names(self):
+        rec = recorder.BatchedRecorder(
+            "named",
+            seeds=[0, 1],
+            state_names=["x (m)", "y (m)", "v (m/s)"],
+            action_names=["tau (N m)"],
+        )
+        rec.log(
+            {"vel": [[0.1], [0.2]], "pos": [[1.0, 2.0], [3.0, 4.0]]},
+            {"torque": [[5.0], [6.0]]},
+            rewards=[1.0, 2.0],
+        )
+        rec.log(
+            {"vel": [[0.3], [0.4]], "pos": [[1.5, 2.5], [3.5, 4.5]]},
+            {"torque": [[7.0], [8.0]]},
+        )
+        self.assertEqual(
+            rec.runs[0].schema, [["x (m)", "y (m)", "v (m/s)"], ["tau (N m)"]]
+        )
+        self.assertEqual(rec.runs[0].frames, [
+            [1.0, 1.0, 2.0, 0.1, 5.0, None],
+            [0.0, 1.5, 2.5, 0.3, 7.0, None],
+        ])
+        self.assertEqual(rec.runs[1].frames[-1], [0.0, 3.5, 4.5, 0.4, 8.0, None])
+
+        frames = [list(frame) for frame in rec.runs[0].frames]
+        other_frames = [list(frame) for frame in rec.runs[1].frames]
+        bad_steps = [
+            (
+                "State signal names do not match schema",
+                {"position": [[1.0, 2.0], [3.0, 4.0]], "vel": [[0.1], [0.2]]},
+                {"torque": [[5.0], [6.0]]},
+            ),
+            (
+                "State signal names do not match schema",
+                {"pos": [[1.0], [3.0]], "vel": [[0.1, 0.5], [0.2, 0.6]]},
+                {"torque": [[5.0], [6.0]]},
+            ),
+            (
+                "Action signal names do not match schema",
+                {"pos": [[1.0, 2.0], [3.0, 4.0]], "vel": [[0.1], [0.2]]},
+                {"force": [[5.0], [6.0]]},
+            ),
+        ]
+        for message, states, actions in bad_steps:
+            with self.subTest(message=message, states=states, actions=actions):
+                with self.assertRaisesRegex(ValueError, message):
+                    rec.log(states, actions, dones=[True, True])
+        self.assertEqual(rec.runs[0].frames, frames)
+        self.assertEqual(rec.runs[1].frames, other_frames)
+        self.assertEqual(rec.done, (False, False))
+        self.assertEqual(rec.state_names, ["x (m)", "y (m)", "v (m/s)"])
+        self.assertEqual(rec.action_names, ["tau (N m)"])
+
+        short = recorder.BatchedRecorder("short", seeds=[0], state_names=["x", "y"])
+        with self.assertRaisesRegex(ValueError, "Expected 2 state values, got 3"):
+            short.log({"pos": [[1.0, 2.0]], "vel": [[0.1]]}, [[1.0]])
+        self.assertEqual(short.runs[0].frames, [])
+
+        # A rejected first step must not lock in its dict key layout.
+        first = recorder.BatchedRecorder("first", seeds=[0], state_names=["a", "b"])
+        with self.assertRaisesRegex(ValueError, "Expected 2 state values, got 3"):
+            first.log({"wrong": [[1.0, 2.0, 3.0]]}, [[1.0]])
+        first.log({"pos": [[1.0, 2.0]]}, [[1.0]])
+        self.assertEqual(first.runs[0].frames, [[0.0, 1.0, 2.0, 1.0, None]])
+
+    def test_batched_recorder_rejects_non_bytes_jpeg_atomically(self):
+        rec = recorder.BatchedRecorder("jpeg", seeds=[0, 1], state_names=["x"])
+        with self.assertRaisesRegex(ValueError, "Expected JPEG bytes"):
+            rec.log(
+                [[1.0], [2.0]],
+                [[0.1], [0.2]],
+                dones=[True, True],
+                jpegs=[b"ok", "not-bytes"],
+            )
+        self.assertEqual(rec.runs[0].frames, [])
+        self.assertEqual(rec.runs[1].frames, [])
+        self.assertEqual(rec.done, (False, False))
+        self.assertEqual(rec.outcomes, {0: "Recorded", 1: "Recorded"})
+        self.assertIsNone(rec.action_names)
+
+        rec.log([[1.0], [2.0]], [[0.1], [0.2]], jpegs=[bytearray(b"a"), memoryview(b"b")])
+        self.assertEqual(rec.runs[0].frames[0][-1], base64.b64encode(b"a").decode())
+        self.assertEqual(rec.runs[1].frames[0][-1], base64.b64encode(b"b").decode())
+
+    def test_record_vector_gym_dict_observations_with_state_names(self):
+        class DictVectorEnv:
+            num_envs = 2
+
+            def __init__(self):
+                self.t = 0
+
+            def _obs(self):
+                return {
+                    "vel": [[0.5 * self.t], [-0.5 * self.t]],
+                    "pos": [[1.0 + self.t, 2.0], [3.0 + self.t, 4.0]],
+                }
+
+            def reset(self, seed=None):
+                self.t = 0
+                return self._obs(), {}
+
+            def step(self, actions):
+                self.t += 1
+                done = [self.t >= 2, self.t >= 3]
+                return self._obs(), [1.0, 1.0], done, [False, False], {}
+
+        def predict(obs):
+            return [[row[0] * 10.0] for row in obs["pos"]]
+
+        runs = recorder.record_vector_gym(
+            DictVectorEnv(),
+            predict,
+            "dict-obs",
+            seeds=[3, 4],
+            steps=10,
+            state_names=["x (m)", "y (m)", "v (m/s)"],
+            action_names=["u"],
+        )
+        self.assertEqual(runs[3].schema, [["x (m)", "y (m)", "v (m/s)"], ["u"]])
+        self.assertEqual(runs[3].outcome, "Terminated")
+        self.assertEqual(runs[3].frames, [
+            [1.0, 1.0, 2.0, 0.0, 10.0, None],
+            [1.0, 2.0, 2.0, 0.5, 20.0, None],
+        ])
+        self.assertEqual(len(runs[4].frames), 3)
+        self.assertEqual(runs[4].frames[-1], [1.0, 5.0, 4.0, -1.0, 50.0, None])
+
     def test_record_vector_gym_mock_autoreset_modes(self):
         class FakeVectorEnv:
             def __init__(self, horizons, mode="NextStep"):

@@ -192,6 +192,13 @@ class BatchedRecorder:
         self.action_names = (
             _validate_names(action_names, "Action") if action_names is not None else None
         )
+        # Explicit names label dict-batch values by position, so the dict key
+        # layout is tracked separately to keep rejecting schema changes.
+        self._explicit_names = {
+            "State": state_names is not None,
+            "Action": action_names is not None,
+        }
+        self._dict_keys = {"State": None, "Action": None}
         self.runs = {}
         self.outcomes = {}
         for seed in self.seeds:
@@ -236,6 +243,24 @@ class BatchedRecorder:
                 f"Expected {len(names)} {prefix.lower()} values, got {len(values)}"
             )
         return dict(zip(names, values)), names
+
+    def _format_dict_batch_row(self, row, keys, names, prefix):
+        row_keys = list(row)
+        if keys is None:
+            keys = row_keys
+        elif row_keys != keys:
+            raise ValueError(f"{prefix} signal names do not match schema")
+        if self._explicit_names[prefix]:
+            formatted, names = self._format_row(list(row.values()), names, prefix)
+        else:
+            formatted, names = self._format_row(row, names, prefix)
+        return formatted, keys, names
+
+    def _format_batch_row(self, rows, is_dict, index, keys, names, prefix):
+        if is_dict:
+            return self._format_dict_batch_row(rows[index], keys, names, prefix)
+        formatted, names = self._format_row(rows[index], names, prefix)
+        return formatted, keys, names
 
     def log(
         self,
@@ -286,16 +311,27 @@ class BatchedRecorder:
             else _as_batch(jpegs, self.num_envs, "jpeg")
         )
 
+        state_is_dict = isinstance(states, Mapping)
+        action_is_dict = isinstance(actions, Mapping)
         state_names = self.state_names
         action_names = self.action_names
+        state_keys = self._dict_keys["State"]
+        action_keys = self._dict_keys["Action"]
         pending = []
         for index, seed in enumerate(self.seeds):
             if self._frozen[index]:
                 continue
-            state, state_names = self._format_row(state_rows[index], state_names, "State")
-            action, action_names = self._format_row(
-                action_rows[index], action_names, "Action"
+            state, state_keys, state_names = self._format_batch_row(
+                state_rows, state_is_dict, index, state_keys, state_names, "State"
             )
+            action, action_keys, action_names = self._format_batch_row(
+                action_rows, action_is_dict, index, action_keys, action_names, "Action"
+            )
+            jpeg = jpeg_rows[index]
+            if jpeg is not None and not isinstance(jpeg, (bytes, bytearray, memoryview)):
+                raise ValueError(
+                    f"Expected JPEG bytes or None per environment, got {type(jpeg).__name__}"
+                )
             pending.append(
                 (
                     index,
@@ -303,7 +339,7 @@ class BatchedRecorder:
                     state,
                     action,
                     reward_rows[index],
-                    jpeg_rows[index],
+                    jpeg,
                     term_rows[index],
                     trunc_rows[index],
                 )
@@ -311,6 +347,8 @@ class BatchedRecorder:
 
         self.state_names = state_names
         self.action_names = action_names
+        self._dict_keys["State"] = state_keys
+        self._dict_keys["Action"] = action_keys
         for index, seed, state, action, reward, jpeg, terminated, truncated in pending:
             run = self.runs[seed]
             run.log(state, action, reward, jpeg=jpeg)
