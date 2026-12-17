@@ -674,7 +674,12 @@ def _lerobot_interval(
         if all(t is None for t in times) and fps is not None:
             return 1.0 / fps
         raise ValueError("Missing timestamp values in LeRobot episode")
-    return interval(times)
+    dt = interval(times)
+    if fps is not None:
+        nominal = 1.0 / fps
+        if math.isclose(dt, nominal, rel_tol=1e-5, abs_tol=1e-9):
+            return nominal
+    return dt
 
 
 def _lerobot_layout(root: Path | str) -> dict[str, Any]:
@@ -1340,6 +1345,7 @@ def _extract_joint_state_group(
     sorted_names: list[str],
     fields: list[str] | None,
     default_field: str,
+    topic: str | None = None,
 ) -> dict[str, float]:
     def _array_map(attr: str) -> dict[str, float]:
         values = getattr(msg, attr, None)
@@ -1347,7 +1353,17 @@ def _extract_joint_state_group(
             raise ValueError(
                 f"JointState field {attr!r} missing or length does not match joint names"
             )
-        return dict(zip(names, values, strict=True))
+        mapped: dict[str, float] = {}
+        for name, value in zip(names, values, strict=True):
+            number = float(value)
+            if not math.isfinite(number):
+                where = f" on topic {topic!r}" if topic else ""
+                raise ValueError(
+                    f"Non-finite value {value!r} for JointState {attr} of joint "
+                    f"{name!r}{where}; remove or interpolate NaN/Inf before ingestion"
+                )
+            mapped[name] = number
+        return mapped
 
     if fields is None:
         arr = _array_map(default_field)
@@ -1503,10 +1519,10 @@ class Ros2McapAdapter:
                     raise ValueError("Expected unique joint names")
                 sorted_names = sorted(names)
                 state = _extract_joint_state_group(
-                    msg, names, sorted_names, state_fields, "position"
+                    msg, names, sorted_names, state_fields, "position", topic=topic
                 )
                 action = _extract_joint_state_group(
-                    msg, names, sorted_names, action_fields, "effort"
+                    msg, names, sorted_names, action_fields, "effort", topic=topic
                 )
                 if field_mapping is not None:
                     state, action = field_mapping.apply(state, action)
@@ -1582,7 +1598,7 @@ def lerobot(path, episode, name, source="Hardware", *, mapping=None):
     )
 
 
-def ros2_mcap(
+def _ros2_mcap(
     path,
     name,
     topic="/joint_states",
@@ -1594,14 +1610,12 @@ def ros2_mcap(
     rate_hz=None,
     clock_topic=None,
 ):
-    """Read ROS 2 MCAP logs using MCAP log time.
-
-    By default, reads CDR JointState packets with effort measurements on
-    ``topic`` via the registered ``ros2_mcap`` adapter (optionally applying a
-    :class:`FieldMapping`). Supply ``state`` and ``action`` topic/field
-    mappings to read arbitrary supported ROS 2 topics onto a synchronized
-    clock.
-    """
+    """Implementation of :func:`ros2_mcap` (which wraps MCAP format errors)."""
+    if clock_topic is not None and rate_hz is not None:
+        raise ValueError(
+            "Pass either 'rate_hz' or 'clock_topic', not both; "
+            "rate_hz samples a fixed grid while clock_topic uses message timestamps"
+        )
     if state is not None or action is not None:
         if mapping is not None:
             raise ValueError("Pass either 'mapping' or 'state'/'action', not both")
@@ -1635,6 +1649,50 @@ def ros2_mcap(
         EpisodeRef(id=topic, name=name, source=source, meta={"topic": topic}),
         mapping=mapping,
     )
+
+
+def ros2_mcap(
+    path,
+    name,
+    topic="/joint_states",
+    source="Hardware",
+    *,
+    mapping=None,
+    state=None,
+    action=None,
+    rate_hz=None,
+    clock_topic=None,
+):
+    """Read ROS 2 MCAP logs using MCAP log time.
+
+    By default, reads CDR JointState packets with effort measurements on
+    ``topic`` via the registered ``ros2_mcap`` adapter (optionally applying a
+    :class:`FieldMapping`). Supply ``state`` and ``action`` topic/field
+    mappings to read arbitrary supported ROS 2 topics onto a synchronized
+    clock.
+    """
+    try:
+        return _ros2_mcap(
+            path,
+            name,
+            topic,
+            source,
+            mapping=mapping,
+            state=state,
+            action=action,
+            rate_hz=rate_hz,
+            clock_topic=clock_topic,
+        )
+    except Exception as exc:
+        try:
+            from mcap.exceptions import InvalidMagic
+        except ImportError:
+            InvalidMagic = None
+        if InvalidMagic is not None and isinstance(exc, InvalidMagic):
+            raise ValueError(
+                f"Invalid MCAP file {path}: expected MCAP magic header ({exc})"
+            ) from exc
+        raise
 
 
 def sb3(path, algo, env, name, seed, steps=1000):

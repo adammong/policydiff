@@ -127,6 +127,19 @@ def _dt_from_attrs(groups, np) -> float | None:
     return None
 
 
+def _require_finite_array(arr, label: str, np) -> None:
+    if np.isfinite(arr).all():
+        return
+    index = tuple(int(i) for i in np.argwhere(~np.isfinite(arr))[0])
+    frame = index[0] if index else 0
+    column = f", column {index[1]}" if len(index) > 1 else ""
+    value = arr[index]
+    raise ValueError(
+        f"Non-finite value {value!r} in {label} at frame {frame}{column}; "
+        "remove or interpolate NaN/Inf before ingestion"
+    )
+
+
 def _resolve_dt(explicit_dt, layout: str, root, episode_group, np) -> float:
     if explicit_dt is not None:
         return _validate_positive(explicit_dt, "dt")
@@ -153,7 +166,7 @@ def _resolve_dt(explicit_dt, layout: str, root, episode_group, np) -> float:
     )
 
 
-def _is_lowdim_dataset(obj, h5py, np) -> bool:
+def _is_lowdim_dataset(obj, h5py, np, *, allow_uint8_1d: bool = False) -> bool:
     if not isinstance(obj, h5py.Dataset):
         return False
     if obj.ndim not in (1, 2):
@@ -161,7 +174,7 @@ def _is_lowdim_dataset(obj, h5py, np) -> bool:
     if obj.ndim == 2 and obj.shape[1] == 0:
         return False
     if obj.dtype == np.uint8:
-        return False
+        return bool(allow_uint8_1d and obj.ndim == 1)
     return obj.dtype.kind in ("f", "i", "u", "b")
 
 
@@ -183,7 +196,9 @@ def _select_obs_keys(
             seen.add(key)
             if key not in obs_group:
                 raise ValueError(f"Observation key {key!r} not found")
-            if not _is_lowdim_dataset(obs_group[key], h5py, np):
+            if not _is_lowdim_dataset(
+                obs_group[key], h5py, np, allow_uint8_1d=True
+            ):
                 raise ValueError(
                     f"Observation key {key!r} is not a 1D/2D numeric low-dim dataset"
                 )
@@ -303,6 +318,7 @@ def hdf5(
         selected_obs = _select_obs_keys(obs_group, layout, obs_keys, h5py, np)
 
         action_arr = np.asarray(action_ds[()], dtype=np.float64)
+        _require_finite_array(action_arr, f"action dataset {resolved_action_key!r}", np)
         num_steps = action_arr.shape[0]
         if num_steps == 0:
             raise ValueError("Episode contains no frames")
@@ -318,6 +334,7 @@ def hdf5(
                 raise ValueError(
                     f"Observation {key!r} has {arr.shape[0]} frames, expected {num_steps}"
                 )
+            _require_finite_array(arr, f"observation {key!r}", np)
             if arr.ndim == 1:
                 col_names = [key]
                 values = [arr.tolist()]
@@ -346,6 +363,7 @@ def hdf5(
                 raise ValueError(
                     f"Rewards dataset {rewards_key!r} must have shape ({num_steps},) or ({num_steps}, 1)"
                 )
+            _require_finite_array(rew_arr, f"rewards dataset {rewards_key!r}", np)
             rewards = rew_arr.tolist()
         else:
             rewards = [0.0] * num_steps

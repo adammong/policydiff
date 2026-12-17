@@ -939,7 +939,11 @@ def _check_pair_compat(a, b, prefix=""):
         )
 
     dt_a, dt_b = a.get("dt"), b.get("dt")
-    if _is_valid_dt(dt_a) and _is_valid_dt(dt_b) and dt_a != dt_b:
+    if (
+        _is_valid_dt(dt_a)
+        and _is_valid_dt(dt_b)
+        and not math.isclose(dt_a, dt_b, rel_tol=1e-6, abs_tol=1e-9)
+    ):
         issues.append(
             Issue(
                 "dt_mismatch",
