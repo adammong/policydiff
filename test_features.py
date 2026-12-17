@@ -954,6 +954,89 @@ console.log('js assertions ok');
         )
         self.assertNotEqual(bad_site.returncode, 0)
 
+    def test_cli_validation_and_single_episode_dict(self):
+        save(self.path, self.a, self.b, dt=0.02, task="Reach")
+        data = json.loads(self.path.read_text(encoding="utf8"))
+        single = self.path.parent / "single.json"
+        single.write_text(json.dumps(data[0]), encoding="utf8")
+        self.assertEqual(read(single), [data[0]])
+        self.assertEqual(render(single, demos=False), render(self.path, demos=False))
+
+        def invoke(argv):
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                patch("sys.argv", ["policydiff", *map(str, argv)]),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                try:
+                    status = main()
+                except SystemExit as exc:
+                    status = exc.code
+            return 0 if status is None else status, out.getvalue(), err.getvalue()
+
+        base = self.path.parent
+        status, _, err = invoke(["check", single, "--tolerance", 100])
+        self.assertEqual(status, 0, err)
+        status, _, err = invoke(
+            ["export", base / "single.html", "--file", single, "--no-demos"]
+        )
+        self.assertEqual(status, 0, err)
+        status, _, err = invoke(
+            ["export-site", base / "single_site", "--no-demos", single]
+        )
+        self.assertEqual(status, 0, err)
+        self.assertTrue((base / "single_site" / "initial.json").is_file())
+
+        captured = {}
+
+        def fake_serve(html, port, launch):
+            captured["html"] = html
+            captured["launch"] = launch
+
+        with patch("policydiff.cli.serve", fake_serve):
+            status, _, err = invoke(["serve", single, "--no-browser"])
+        self.assertEqual(status, 0, err)
+        self.assertIn("Reach", captured["html"])
+        self.assertFalse(captured["launch"])
+
+        invalid_dir = Path(__file__).parent / "tests" / "fixtures" / "format" / "invalid"
+        invalid_cases = {
+            "paired_bad_seed_bool.json": "invalid_seed",
+            "paired_bool_frame.json": "non_finite_value",
+            "paired_string_frames.json": "invalid_frames",
+            "paired_string_frame_value.json": "non_finite_value",
+            "paired_duplicate_task_seed.json": "duplicate_episode_key",
+        }
+        for name, code in invalid_cases.items():
+            fixture = invalid_dir / name
+            for argv in (
+                ["check", fixture, "--tolerance", 0],
+                ["export", base / "bad.html", "--file", fixture, "--no-demos"],
+                ["export-site", base / "bad_site", "--no-demos", fixture],
+                ["serve", fixture, "--no-browser"],
+            ):
+                with self.subTest(fixture=name, command=argv[0]):
+                    status, _, err = invoke(argv)
+                    self.assertEqual(status, 2)
+                    self.assertIn(code, err)
+
+        for value in (float("nan"), float("inf")):
+            bad = json.loads(json.dumps(data))
+            bad[0]["runs"][1]["frames"][0][1] = value
+            path = base / "nonfinite.json"
+            path.write_text(json.dumps(bad), encoding="utf8")
+            with self.subTest(value=value):
+                for argv in (
+                    ["check", path],
+                    ["export", base / "nan.html", "--file", path, "--no-demos"],
+                    ["export-site", base / "nan_site", "--no-demos", path],
+                    ["serve", path, "--no-browser"],
+                ):
+                    status, _, err = invoke(argv)
+                    self.assertEqual(status, 2)
+                    self.assertIn("non_finite_value", err)
+
     def test_tracking(self):
         metrics=tracking(self.a,self.b,'q',.02,4)
         self.assertEqual(metrics['lag_seconds'],.04)

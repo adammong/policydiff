@@ -10,8 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .artifacts import check_format
-from .geometry import bind_recordings, check_geometry
+from .artifacts import check
+from .geometry import bind_recordings
 
 ROOT = Path(__file__).parent
 
@@ -64,26 +64,21 @@ __version__ = get_version()
 
 def read(path):
     data = json.loads(Path(path or ROOT / "episodes.json").read_text(encoding="utf8"))
+    if isinstance(data, dict):
+        data = [data]
     if not isinstance(data, list) or not data:
-        raise ValueError("Expected a nonempty list of episodes")
+        raise ValueError("Expected an episode object or nonempty list of episodes")
+    errors = [issue for issue in check(data) if issue.severity == "error"]
+    if errors:
+        issue = errors[0]
+        location = f" {issue.location}" if issue.location else ""
+        message = f"[{issue.code}]{location}: {issue.message}"
+        if len(errors) > 1:
+            message += f" (and {len(errors) - 1} more error(s))"
+        raise ValueError(message)
     for ep in data:
-        check_format(ep)
-        check_geometry(ep)
-        dt = ep["dt"]
-        if (
-            len(ep["runs"]) != 2
-            or type(dt) not in (int, float)
-            or not math.isfinite(dt)
-            or not 0.00001 <= dt <= 60
-        ):
+        if len(ep["runs"]) != 2:
             raise ValueError("Expected paired runs at a shared positive timestep")
-        for r in ep["runs"]:
-            if (
-                len(r["frames"]) < 2
-                or type(r["score"]) not in (int, float)
-                or not math.isfinite(r["score"])
-            ):
-                raise ValueError("Expected at least two frames and a finite score")
     return data
 
 
