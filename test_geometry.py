@@ -184,16 +184,43 @@ class Geometry(unittest.TestCase):
         bad.write_text("""<robot name="r"><link name="base"/><link name="arm"/>
         <joint type="continuous"><parent link="base"/><child link="arm"/>
         <axis xyz="0 0 1"/></joint></robot>""")
-        with self.assertRaisesRegex(ValueError, "missing name"):
-            doctor(
-                SimpleNamespace(
-                    input=trace,
-                    second=None,
-                    deployment=dep,
-                    robot=bad,
-                    allow_torchscript=False,
-                )
+        result = doctor(
+            SimpleNamespace(
+                input=trace,
+                second=None,
+                deployment=dep,
+                robot=bad,
+                allow_torchscript=False,
             )
+        )
+        robot_issues = [i for i in result["issues"] if i["code"] == "invalid_robot"]
+        self.assertEqual(len(robot_issues), 1)
+        self.assertRegex(robot_issues[0]["message"], "missing name")
+        # Earlier deployment diagnostics survive a bad URDF.
+        self.assertIn("Configuration parsed", result["checks"])
+
+        # doctor --robot and --model binding agree on the required state columns.
+        other = Run("A")
+        for q in (0.5, 1.0):
+            other.log({"finger": q}, {"u": 0.0})
+        unbound = self.root / "finger_only.json"
+        save_run(unbound, other, dt=0.01)
+        with self.assertRaisesRegex(ValueError, r"Check \['shoulder'\]") as bind_error:
+            bind_recordings(json.loads(unbound.read_text()), urdf)
+        result = doctor(
+            SimpleNamespace(
+                input=unbound,
+                second=None,
+                deployment=dep,
+                robot=urdf,
+                allow_torchscript=False,
+            )
+        )
+        state_issues = [
+            i for i in result["issues"] if i["code"] == "robot_state_joint_mismatch"
+        ]
+        self.assertEqual(len(state_issues), 1)
+        self.assertEqual(state_issues[0]["message"], str(bind_error.exception))
 
     def test_geometry_issues_match_viewer_mesh_and_joint_checks(self):
         from policydiff.geometry import geometry_issues
@@ -297,16 +324,21 @@ class Geometry(unittest.TestCase):
                 urdf.write_text(head + tail + "</robot>")
                 with self.assertRaisesRegex(ValueError, message):
                     load_model(urdf)
-                with self.assertRaisesRegex(ValueError, message):
-                    doctor(
-                        SimpleNamespace(
-                            input=trace,
-                            second=None,
-                            deployment=dep,
-                            robot=urdf,
-                            allow_torchscript=False,
-                        )
+                result = doctor(
+                    SimpleNamespace(
+                        input=trace,
+                        second=None,
+                        deployment=dep,
+                        robot=urdf,
+                        allow_torchscript=False,
                     )
+                )
+                robot_issues = [
+                    i for i in result["issues"] if i["code"] == "invalid_robot"
+                ]
+                self.assertEqual(len(robot_issues), 1)
+                self.assertRegex(robot_issues[0]["message"], message)
+                self.assertIn(robot_issues[0]["message"], result["errors"])
 
     def test_cli_model_rejects_malformed_urdf_cleanly(self):
         import contextlib

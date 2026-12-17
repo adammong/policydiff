@@ -30,6 +30,8 @@ from policydiff.artifacts import (
 )
 from policydiff.cli import main
 
+HAS_YAML = importlib.util.find_spec("yaml") is not None
+
 
 class DiffCLI(unittest.TestCase):
     def setUp(self):
@@ -183,11 +185,246 @@ class DiffCLI(unittest.TestCase):
         dep.write_text('{"control_hz": 50, "joint_names":["shoulder"]}')
         urdf = self.root / "arm.urdf"
         urdf.write_text('<robot><joint type="revolute" name="elbow"/></robot>')
-        errors = self.call(
+        result = self.call(
             "doctor", self.left, "--deployment", dep, "--robot", urdf, code=1
-        )["errors"]
+        )
+        errors = result["errors"]
         self.assertTrue(any("control_hz" in e for e in errors))
         self.assertTrue(any("URDF" in e for e in errors))
+        joints = result["comparison"]["matrix"]["joint_names"]
+        self.assertEqual(joints["robot"], ["elbow"])
+        self.assertEqual(joints["deployment"], ["shoulder"])
+        self.assertEqual(joints["mismatched_roles"], ["robot"])
+        self.assertIn(
+            {
+                "key": "joint_names",
+                "reference": "robot",
+                "role": "deployment",
+                "expected": ["elbow"],
+                "actual": ["shoulder"],
+                "code": "robot_joint_mismatch",
+            },
+            result["comparison"]["mismatches"],
+        )
+        self.assertEqual(result["roles"]["robot"], str(urdf))
+
+    def test_doctor_roles_matrix_and_validation(self):
+        dep = self.root / "deployment.json"
+        dep.write_text(json.dumps({"control_hz": 50, "action_dim": 1}))
+        result = self.call("doctor", self.left, "--deployment", dep, code=1)
+        comparison = result["comparison"]
+        self.assertEqual(comparison["reference"], "deployment")
+        self.assertEqual(comparison["matrix"]["control_hz"]["status"], "mismatch")
+        self.assertEqual(
+            comparison["mismatches"][0]["code"], "deployment_mismatch"
+        )
+        result = self.call(
+            "doctor", self.left, self.right, "--deployment", dep, code=1
+        )
+        self.assertTrue(
+            any(m["key"] == "control_hz" for m in result["comparison"]["mismatches"])
+        )
+        out = io.StringIO()
+        with (
+            patch(
+                "sys.argv",
+                [
+                    "policydiff",
+                    "doctor",
+                    str(self.left),
+                    "--deployment",
+                    str(dep),
+                ],
+            ),
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(main(), 1)
+        self.assertIn("Configuration comparison", out.getvalue())
+        self.assertIn("DIFF control_hz", out.getvalue())
+
+        bad = self.root / "bad.json"
+        bad.write_text(json.dumps({"control_hz": "fifty", "action_dim": 1}))
+        result = self.call("doctor", self.left, "--deployment", bad, code=1)
+        codes = [issue["code"] for issue in result["issues"]]
+        self.assertIn("invalid_config_field", codes)
+        self.assertIn("deployment_mismatch", codes)
+
+        json_bad = self.root / "broken.json"
+        json_bad.write_text("{")
+        result = self.call("doctor", self.left, "--deployment", json_bad, code=1)
+        self.assertIn(
+            "config_parse_error", [issue["code"] for issue in result["issues"]]
+        )
+        yaml_bad = self.root / "bad.yaml"
+        yaml_bad.write_text("control_hz: [unclosed\n")
+        result = self.call("doctor", self.left, "--deployment", yaml_bad, code=1)
+        # Without the yaml extra the file cannot be parsed at all.
+        self.assertIn(
+            "config_parse_error" if HAS_YAML else "config_dependency_missing",
+            [issue["code"] for issue in result["issues"]],
+        )
+        result = self.call(
+            "doctor", self.left, "--deployment", self.root / "missing.json", code=1
+        )
+        self.assertIn("config_io_error", [issue["code"] for issue in result["issues"]])
+
+        ep = json.loads((self.left / "trace.json").read_text())[0]
+        two_runs = self.root / "two.json"
+        two_runs.write_text(json.dumps([dict(ep, runs=ep["runs"] * 2)]))
+        result = self.call("doctor", self.left, two_runs, code=1)
+        self.assertIn(
+            "invalid_run_count", [issue["code"] for issue in result["issues"]]
+        )
+
+    def doctor_text(self, *args):
+        out = io.StringIO()
+        with (
+            patch("sys.argv", ["policydiff", "doctor", *map(str, args)]),
+            contextlib.redirect_stdout(out),
+        ):
+            status = main()
+        return status, out.getvalue()
+
+    def test_doctor_paired_deployment_compares_every_config(self):
+        # Issue #73: a third (deployment) config must not skip units/joint_names.
+        for folder in (self.left, self.right):
+            (folder / "config.json").write_text(
+                json.dumps(
+                    {"action_dim": 1, "control_hz": 100, "units": "rad", "joint_names": ["u"]}
+                )
+            )
+        dep = self.root / "deployment.json"
+        dep.write_text(
+            json.dumps(
+                {"action_dim": 1, "control_hz": 100, "units": "deg", "joint_names": ["v"]}
+            )
+        )
+        self.call("doctor", self.left, self.right)
+        result = self.call("doctor", self.left, self.right, "--deployment", dep, code=1)
+        found = {
+            (m["role"], m["key"], m["reference"], m["code"])
+            for m in result["comparison"]["mismatches"]
+        }
+        for role in ("baseline", "candidate"):
+            for key in ("units", "joint_names"):
+                self.assertIn((role, key, "deployment", "deployment_mismatch"), found)
+        self.assertEqual(len(found), 4)
+        self.assertEqual(
+            result["comparison"]["roles"], ["baseline", "candidate", "deployment"]
+        )
+        units = result["comparison"]["matrix"]["units"]
+        self.assertEqual(
+            (units["baseline"], units["candidate"], units["deployment"]),
+            ("rad", "rad", "deg"),
+        )
+        self.assertEqual(units["reference"], "deployment")
+        self.assertEqual(units["mismatched_roles"], ["baseline", "candidate"])
+        self.assertEqual(result["comparison"]["matrix"]["control_hz"]["status"], "match")
+        locations = {
+            i["location"] for i in result["issues"] if i["code"] == "deployment_mismatch"
+        }
+        self.assertEqual(
+            locations,
+            {"baseline.units", "candidate.units", "baseline.joint_names", "candidate.joint_names"},
+        )
+
+        # Single config + deployment.
+        result = self.call("doctor", self.left, "--deployment", dep, code=1)
+        self.assertEqual(
+            {(m["role"], m["key"]) for m in result["comparison"]["mismatches"]},
+            {("baseline", "units"), ("baseline", "joint_names")},
+        )
+
+        # Keys the deployment omits are still compared between the two runs.
+        (self.right / "config.json").write_text(
+            json.dumps({"action_dim": 1, "control_hz": 100, "units": "deg", "joint_names": ["u"]})
+        )
+        dep.write_text(json.dumps({"control_hz": 100}))
+        result = self.call("doctor", self.left, self.right, "--deployment", dep, code=1)
+        self.assertEqual(
+            [
+                (m["role"], m["key"], m["reference"], m["code"])
+                for m in result["comparison"]["mismatches"]
+            ],
+            [("candidate", "units", "baseline", "config_mismatch")],
+        )
+        units = result["comparison"]["matrix"]["units"]
+        self.assertEqual(units["reference"], "baseline")
+        self.assertEqual(units["missing_roles"], ["deployment"])
+        self.assertNotIn("deployment", units)
+
+        # Human output prints the matrix and each error exactly once.
+        status, text = self.doctor_text(self.left, self.right, "--deployment", dep)
+        self.assertEqual(status, 1)
+        self.assertIn("Configuration comparison", text)
+        self.assertIn(
+            'DIFF units: baseline="rad", candidate="deg", deployment=(missing)'
+            " (reference: baseline)",
+            text,
+        )
+        self.assertIn('OK   control_hz: baseline=100, candidate=100, deployment=100', text)
+        self.assertEqual(text.count("Configuration mismatch in units"), 1)
+        self.assertTrue(text.rstrip().endswith("FAIL"))
+
+    def test_doctor_config_errors_are_coded_and_keep_diagnostics(self):
+        # Non-numeric fields neither crash nor hide the checks that follow.
+        bad = self.root / "bad.json"
+        bad.write_text(json.dumps({"control_hz": "fifty", "action_dim": 2}))
+        result = self.call("doctor", self.left, "--deployment", bad, code=1)
+        codes = [issue["code"] for issue in result["issues"]]
+        self.assertIn("invalid_config_field", codes)
+        self.assertIn("trace_config_mismatch", codes)
+        self.assertIn("Invalid control_hz", result["errors"])
+        self.assertIn("Seed 0 action_dim differs from trace (1)", result["errors"])
+        self.assertIn("1 valid episode(s)", result["checks"])
+
+        # YAML parsing needs the optional extra; without it every YAML file
+        # must surface as a coded dependency error instead.
+        missing = "config_dependency_missing"
+        cases = {
+            "missing.json": (None, "config_io_error"),
+            "broken.json": ("{", "config_parse_error"),
+            "nan.json": ('{"control_hz": NaN}', "invalid_config"),
+            "list.json": ("[1, 2]", "invalid_config"),
+            "bad.yaml": ("control_hz: [unclosed\n", "config_parse_error" if HAS_YAML else missing),
+            "nan.yaml": ("control_hz: .nan\n", "invalid_config" if HAS_YAML else missing),
+        }
+        for name, (text, code) in cases.items():
+            with self.subTest(name):
+                path = self.root / name
+                if text is not None:
+                    path.write_text(text)
+                result = self.call("doctor", self.left, "--deployment", path, code=1)
+                config_issues = [
+                    i for i in result["issues"] if i["location"] == "deployment"
+                ]
+                self.assertEqual([i["code"] for i in config_issues], [code])
+                self.assertIn(f"[{code}] deployment:", result["errors"][0])
+                # The baseline config is still parsed and reported.
+                self.assertIn("Configuration parsed", result["checks"])
+                self.assertIn("1 valid episode(s)", result["checks"])
+
+    def test_doctor_two_file_mode_requires_single_run_files(self):
+        self.call("doctor", self.left / "trace.json", self.right / "trace.json")
+        for paired_file in (self.trace,):
+            self.assertIn(
+                "Expected 1 run(s) per episode",
+                self.call("diff", paired_file, self.right / "trace.json", code=2),
+            )
+            result = self.call(
+                "doctor", paired_file, self.right / "trace.json", code=1
+            )
+            run_issues = [i for i in result["issues"] if i["code"] == "invalid_run_count"]
+            self.assertEqual([i["location"] for i in run_issues], ["a[0].runs"])
+            self.assertNotIn("1 valid paired episode(s)", result["checks"])
+        self.call("diff", self.trace, self.trace, code=2)
+        result = self.call("doctor", self.trace, self.trace, code=1)
+        self.assertEqual(
+            sorted(
+                i["location"] for i in result["issues"] if i["code"] == "invalid_run_count"
+            ),
+            ["a[0].runs", "b[0].runs"],
+        )
 
     def test_config(self):
         self.assertEqual(config_diff({"a/b": None}, {})[0]["path"], "/a~1b")
