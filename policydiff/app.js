@@ -132,8 +132,9 @@ function stateFeatures(){
 function onset(feat,fraction=.2,holdSeconds=.3){
  // first sample where the distance from the starting pose stays above a fraction of the run's
  // largest displacement for holdSeconds; relative so small twitches don't count as starting
+ if(!feat.length)return 0
  const d=feat.map(v=>Math.hypot(...v.map((x,q)=>x-feat[0][q]))),limit=fraction*Math.max(...d)
- const hold=Math.max(1,Math.round(holdSeconds/ep.dt))
+ const hold=Math.max(1,Math.floor(holdSeconds/ep.dt+.5))
  for(let i=0,run=0;i<d.length;i++){run=d[i]>limit?run+1:0;if(run>=hold)return i-hold+1}
  return 0
 }
@@ -165,11 +166,14 @@ function detectEvents(j){
  // Hysteresis around the midpoint of the pooled 5th–95th percentile range, and a switch must
  // persist for 0.3 s, so gripper chatter does not count. Events are named by direction: for
  // gripper signals a drop is Close and a rise is Open (lower values assumed more closed).
- const all=runs.flatMap(r=>r.frames.map(f=>f[j])).sort((a,b)=>a-b),q=p=>all[Math.round(p*(all.length-1))]
- const lo=q(.05),hi=q(.95);if(!(hi-lo>1e-9))return [[],[]]
- const mid=(lo+hi)/2,band=.1*(hi-lo),hold=Math.max(1,Math.round(.3/ep.dt)),grip=GRIP.test(signals[j][0])
+ const all=runs.flatMap(r=>r.frames.map(f=>f[j])).sort((a,b)=>a-b)
+ if(!all.length)return runs.map(()=>[])
+ const q=p=>all[Math.floor(p*(all.length-1)+.5)]
+ const lo=q(.05),hi=q(.95);if(!(hi-lo>1e-9))return runs.map(()=>[])
+ const mid=(lo+hi)/2,band=.1*(hi-lo),hold=Math.max(1,Math.floor(.3/ep.dt+.5)),grip=GRIP.test(signals[j][0])
  return runs.map(r=>{
-  const v=r.frames.map(f=>f[j]),out=[],n={true:0,false:0};let high=v[0]>mid,run=0
+  const v=r.frames.map(f=>f[j]),out=[],n={true:0,false:0};if(!v.length)return out
+  let high=v[0]>mid,run=0
   for(let i=1;i<v.length;i++){
    run=(high?v[i]<mid-band:v[i]>mid+band)?run+1:0
    if(run>=hold){
@@ -202,10 +206,12 @@ function milestoneInfo(){
 }
 function milestoneWarp(){
  const info=milestoneInfo();if(!info?.pairs.length)return null
- const lead=Math.min(...info.starts),anchors=[{label:'Start',rows:info.starts.map(o=>o-lead),i:0}]
+ const preMotion=info.pairs[0][0].row<info.starts[0]||info.pairs[0][1].row<info.starts[1]
+ const lead=Math.min(...info.starts),startRows=preMotion?[0,0]:info.starts.map(o=>o-lead)
+ const anchors=[{label:'Start',rows:startRows,i:0}]
  for(const [a,b] of info.pairs){
   const prev=anchors.at(-1).rows
-  if(a.row>prev[0]&&b.row>prev[1])anchors.push({label:a.label,rows:[a.row,b.row]})
+  if(a.row>=prev[0]&&b.row>=prev[1])anchors.push({label:a.label,rows:[a.row,b.row]})
  }
  // Between anchors both runs play in real time; whichever reaches the next anchor first waits there.
  const ra=[],rb=[],wait=[[],[]]
@@ -246,7 +252,8 @@ function renderMilestones(){
  const never=[0,1].filter(k=>!n[k]).map(k=>names[k])
  $('msSummary').textContent=(info.pairs.length?info.pairs.length+' matched':'No matched milestones')+(extra[0]&&n[0]?' · '+names[0]+' has '+extra[0]+' more':'')+(extra[1]&&n[1]?' · '+names[1]+' has '+extra[1]+' more':'')+(never.length===2?' · '+signals[msSignal][0]+' never switches':never.length?' · '+never[0]+' never switches '+signals[msSignal][0]:'')
  // per-segment durations between matched milestones
- const bounds=[['Motion start',info.starts[0],info.starts[1]],...info.pairs.map(([a,b])=>[a.label,a.row,b.row]),['End',runs[0].frames.length-1,runs[1].frames.length-1]]
+ const preMotion=info.pairs.length&&(info.pairs[0][0].row<info.starts[0]||info.pairs[0][1].row<info.starts[1])
+ const bounds=[preMotion?['Start',0,0]:['Motion start',info.starts[0],info.starts[1]],...info.pairs.map(([a,b])=>[a.label,a.row,b.row]),['End',runs[0].frames.length-1,runs[1].frames.length-1]]
  const rows=['<tr><th>Segment</th><th>'+escaped(names[0])+'</th><th>'+escaped(names[1])+'</th><th>Δ B − A</th></tr>']
  for(let s=0;s+1<bounds.length;s++){
   const da=ep.dt*(bounds[s+1][1]-bounds[s][1]),db=ep.dt*(bounds[s+1][2]-bounds[s][2]),d=db-da
