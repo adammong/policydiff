@@ -71,6 +71,43 @@ class FlaxMsgpack(unittest.TestCase):
         with self.assertRaises(ValueError):
             weights(path)
 
+    def test_key_collision(self):
+        import numpy as np
+
+        path = self.root / "collision.msgpack"
+        path.write_bytes(
+            flax_bytes(
+                {
+                    "pi/w": np.ones(2, np.float32),
+                    "pi": {"w": np.zeros(2, np.float32)},
+                }
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "Duplicate tensor name"):
+            weights(path)
+
+    @unittest.skipUnless(importlib.util.find_spec("ml_dtypes"), "requires ml_dtypes")
+    def test_unknown_dtype(self):
+        import msgpack
+
+        body = msgpack.packb(((3,), b"not_a_dtype", b"\x00" * 12), use_bin_type=True)
+        path = self.root / "unknown.msgpack"
+        path.write_bytes(
+            msgpack.packb({"w": msgpack.ExtType(1, body)}, use_bin_type=True)
+        )
+        with self.assertRaisesRegex(ValueError, "Unknown tensor dtype"):
+            weights(path)
+
+
+@unittest.skipUnless(importlib.util.find_spec("safetensors"), "requires safetensors")
+class Safetensors(unittest.TestCase):
+    def test_corrupt(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "bad.safetensors"
+            path.write_bytes(b"not a safetensors checkpoint")
+            with self.assertRaisesRegex(ValueError, "Cannot read tensor checkpoint"):
+                weights(path)
+
 
 class Pickles(unittest.TestCase):
     def test_refuse_pickles(self):
@@ -111,6 +148,7 @@ class Orbax(unittest.TestCase):
                 "policy/params/hidden_0/kernel",
                 "value/params/hidden_0/kernel",
             ])
+            self.assertEqual(sorted(weights(run)), names)
             ocp.PyTreeCheckpointer().save(str(run / "000000002000"), tree)
             with self.assertRaises(ValueError):
                 discover(run, {"weights"})

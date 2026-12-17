@@ -65,7 +65,16 @@ from policydiff.adapters import (
     tabular,
     tracking,
 )
-from policydiff.artifacts import DEMO, check_timestamps, paired, validate
+from policydiff.artifacts import (
+    DEMO,
+    check_timestamps,
+    compare_weights,
+    config_diff,
+    onnx_interface,
+    onnx_tensors,
+    paired,
+    validate,
+)
 from policydiff.cli import _parse_pyproject_version, _read_pyproject_version, main, read, render
 from policydiff.ros_topics import (
     TopicSpec,
@@ -541,6 +550,102 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(payload["issues"][0]["code"], "time_origin_mismatch")
         self.assertEqual(payload["issues"][0]["severity"], "warning")
         self.assertEqual(payload["issues"][0]["fix"], {"op": "align_lag"})
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("safetensors"), "weights extra"
+    )
+    def test_doctor_json_reports_corrupt_safetensors(self):
+        path = self.root / "corrupt.safetensors"
+        path.write_bytes(b"not a safetensors checkpoint")
+        status, payload = self.run_doctor(path, as_json=True)
+        self.assertEqual(status, 1)
+        self.assertTrue(payload["errors"])
+        self.assertIn("Cannot read tensor checkpoint", payload["errors"][0])
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("msgpack") and importlib.util.find_spec("ml_dtypes"),
+        "requires the jax extra",
+    )
+    def test_doctor_json_reports_unknown_msgpack_dtype(self):
+        import msgpack
+
+        body = msgpack.packb(((3,), b"not_a_dtype", b"\x00" * 12), use_bin_type=True)
+        path = self.root / "unknown.msgpack"
+        path.write_bytes(
+            msgpack.packb({"w": msgpack.ExtType(1, body)}, use_bin_type=True)
+        )
+        status, payload = self.run_doctor(path, as_json=True)
+        self.assertEqual(status, 1)
+        self.assertTrue(payload["errors"])
+        self.assertIn("Unknown tensor dtype", payload["errors"][0])
+
+
+class ArtifactInspectionTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_config_diff_distinguishes_nested_bool_and_int(self):
+        changes = config_diff({"a": [True]}, {"a": [1]})
+        self.assertEqual(changes[0]["status"], "changed")
+        changes = config_diff({"a": {"b": [True, False]}}, {"a": {"b": [1, 0]}})
+        self.assertEqual(changes[0]["path"], "/a/b")
+        self.assertEqual(changes[0]["status"], "changed")
+        self.assertEqual(config_diff({"a": [1, 2]}, {"a": [1, 2]}), [])
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "analysis extra")
+    def test_compare_weights_keeps_int64_precision(self):
+        import numpy as np
+
+        big = 2**53
+        a = {"w": np.array([big], dtype=np.int64)}
+        b = {"w": np.array([big + 1], dtype=np.int64)}
+        row = compare_weights(a, b)[0]
+        self.assertEqual(row["status"], "changed")
+        self.assertEqual(row["l2"], 1.0)
+        self.assertEqual(compare_weights(a, a)[0]["status"], "equal")
+
+    @unittest.skipUnless(importlib.util.find_spec("onnx"), "onnx extra")
+    def test_onnx_constant_attributes_and_initializer_outputs(self):
+        import numpy as np
+        from onnx import TensorProto, helper, numpy_helper, save_model
+
+        weight = numpy_helper.from_array(np.arange(3, dtype=np.float32), "weight")
+        nodes = [
+            helper.make_node("Constant", [], ["gain"], value_float=1.5),
+            helper.make_node("Constant", [], ["gains"], value_floats=[1.0, 2.0]),
+            helper.make_node("Constant", [], ["count"], value_int=7),
+            helper.make_node("Constant", [], ["counts"], value_ints=[3, 4]),
+        ]
+        graph = helper.make_graph(
+            nodes,
+            "constants",
+            [],
+            [
+                helper.make_tensor_value_info("gain", TensorProto.FLOAT, []),
+                helper.make_tensor_value_info("gains", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("count", TensorProto.INT64, []),
+                helper.make_tensor_value_info("counts", TensorProto.INT64, [2]),
+                helper.make_tensor_value_info("weight", TensorProto.FLOAT, [3]),
+            ],
+            [weight],
+        )
+        model = helper.make_model(
+            graph, ir_version=9, opset_imports=[helper.make_opsetid("", 17)]
+        )
+        path = self.root / "constants.onnx"
+        save_model(model, str(path))
+
+        tensors = onnx_tensors(path)
+        self.assertEqual(float(tensors["gain"]), 1.5)
+        np.testing.assert_array_equal(tensors["gains"], [1.0, 2.0])
+        self.assertEqual(int(tensors["count"]), 7)
+        np.testing.assert_array_equal(tensors["counts"], [3, 4])
+        np.testing.assert_array_equal(tensors["weight"], [0, 1, 2])
+
+        outputs = {row["name"] for row in onnx_interface(path)["outputs"].values()}
+        self.assertIn("weight", outputs)
 
 
 class Features(unittest.TestCase):

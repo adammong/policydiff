@@ -1230,9 +1230,13 @@ def weights(path, *, allow_torchscript=False):
             with np.load(path, allow_pickle=False) as archive:
                 raw = dict(archive)
         elif ext == ".safetensors":
+            from safetensors import SafetensorError
             from safetensors.numpy import load_file
 
-            raw = load_file(str(path))
+            try:
+                raw = load_file(str(path))
+            except SafetensorError as exc:
+                raise ValueError(f"Cannot read tensor checkpoint {path}") from exc
         elif torchscript:
             torch = _torchscript_runtime()
 
@@ -1288,16 +1292,30 @@ def load_onnx(path, tensors=True):
 
 def onnx_tensors(path):
     """Numeric initializers and Constant node values, keyed by tensor name."""
+    import numpy as np
     from onnx import numpy_helper
 
     graph = load_onnx(path).graph
-    found = [(t.name, t) for t in graph.initializer]
+    found = [(t.name, numpy_helper.to_array(t)) for t in graph.initializer]
     for node in graph.node:
-        if node.op_type == "Constant" and node.output:
-            found += [(node.output[0], a.t) for a in node.attribute if a.name == "value"]
+        if node.op_type != "Constant" or not node.output:
+            continue
+        for attribute in node.attribute:
+            if attribute.name == "value":
+                value = numpy_helper.to_array(attribute.t)
+            elif attribute.name == "value_float":
+                value = np.array(attribute.f, dtype=np.float32)
+            elif attribute.name == "value_floats":
+                value = np.array(list(attribute.floats), dtype=np.float32)
+            elif attribute.name == "value_int":
+                value = np.array(attribute.i, dtype=np.int64)
+            elif attribute.name == "value_ints":
+                value = np.array(list(attribute.ints), dtype=np.int64)
+            else:
+                continue
+            found.append((node.output[0], value))
     raw = {}
-    for name, tensor in found:
-        value = numpy_helper.to_array(tensor)
+    for name, value in found:
         # Shape scalars and empty placeholders are graph plumbing, not learned weights.
         if value.size and value.dtype.kind in "fiub":
             raw[name] = value
@@ -1311,9 +1329,9 @@ def onnx_interface(path):
     model = load_onnx(path, tensors=False)
     weights = {t.name for t in model.graph.initializer}
 
-    def describe(values):
+    def describe(values, skip=()):
         rows = {}
-        for i, v in enumerate(x for x in values if x.name not in weights):
+        for i, v in enumerate(x for x in values if x.name not in skip):
             kind = v.type.tensor_type
             rows[str(i)] = {
                 "name": v.name,
@@ -1331,12 +1349,24 @@ def onnx_interface(path):
             value = prop.value
         metadata[prop.key] = value
     return {
-        "inputs": describe(model.graph.input),
+        "inputs": describe(model.graph.input, weights),
         "outputs": describe(model.graph.output),
         "opset": {o.domain or "ai.onnx": o.version for o in model.opset_import},
         "producer": f"{model.producer_name} {model.producer_version}".strip(),
         "metadata": metadata,
     }
+
+
+def _integer_norms(x, y):
+    """Exact L2 statistics for 64-bit integer tensors, where float loses precision."""
+    import numpy as np
+
+    u, v = x.ravel().astype(object), y.ravel().astype(object)
+    delta = math.sqrt(int(np.sum((v - u) ** 2)))
+    na = math.sqrt(int(np.sum(u**2)))
+    nb = math.sqrt(int(np.sum(v**2)))
+    dot = int(np.sum(u * v))
+    return delta, na, nb, dot
 
 
 def compare_weights(a, b):
@@ -1355,17 +1385,32 @@ def compare_weights(a, b):
         elif x.shape != y.shape:
             row["status"] = "shape mismatch"
         else:
-            u, v = x.astype(float).ravel(), y.astype(float).ravel()
-            na, nb = float(np.linalg.norm(u)), float(np.linalg.norm(v))
-            delta = float(np.linalg.norm(v - u))
+            integers = x.dtype.kind in "iu" and y.dtype.kind in "iu"
+            if integers and max(x.dtype.itemsize, y.dtype.itemsize) > 4:
+                delta, na, nb, dot = _integer_norms(x, y)
+            else:
+                u, v = x.astype(float).ravel(), y.astype(float).ravel()
+                na, nb = float(np.linalg.norm(u)), float(np.linalg.norm(v))
+                delta = float(np.linalg.norm(v - u))
+                dot = float(u @ v)
             row.update(
                 status="changed" if delta else "equal",
                 l2=delta,
                 relative=delta / na if na else None,
-                cosine=float(u @ v) / (na * nb) if na and nb else None,
+                cosine=dot / (na * nb) if na and nb else None,
             )
         result.append(row)
     return result
+
+
+def _same_value(a, b):
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_value(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_same_value(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def config_diff(a, b, path=""):
@@ -1375,7 +1420,7 @@ def config_diff(a, b, path=""):
         x, y = a.get(key), b.get(key)
         if isinstance(x, dict) and isinstance(y, dict):
             changes.extend(config_diff(x, y, label))
-        elif key not in a or key not in b or x != y or type(x) != type(y):
+        elif key not in a or key not in b or not _same_value(x, y):
             changes.append(
                 {
                     "path": label,
