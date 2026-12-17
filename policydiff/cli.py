@@ -86,16 +86,18 @@ def report(path=None, tolerance=0):
     """Return paired regression records, assuming higher rewards are better."""
     if tolerance < 0 or not math.isfinite(tolerance):
         raise ValueError("Tolerance must be finite and nonnegative")
+    from .diff import score_delta
+
     result = []
     for ep in read(path):
         a, b = ep["runs"]
-        delta = b["score"] - a["score"]
+        delta = score_delta(a["score"], b["score"])
         result.append(
             {
                 "seed": ep["seed"],
                 "baseline": a["name"],
                 "candidate": b["name"],
-                "delta": round(delta, 8),
+                "delta": delta,
                 "regression": delta < -tolerance,
                 "duration_delta": round(
                     (len(b["frames"]) - len(a["frames"])) * ep["dt"], 8
@@ -483,7 +485,7 @@ def main():
             parser.error("--package and --xacro-arg require --model")
         if args.command == "check":
             rows = report(args.file, args.tolerance)
-            print(json.dumps(rows, indent=2))
+            print(json.dumps(rows, indent=2, allow_nan=False))
             return int(any(r["regression"] for r in rows))
         if args.command == "vla":
             from .vla import compare

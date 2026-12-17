@@ -2,6 +2,7 @@
 
 import json
 import math
+import sys
 from html import escape
 from pathlib import Path
 from statistics import fmean
@@ -22,6 +23,101 @@ from .artifacts import (
 )
 
 KINDS = {"trace", "config", "weights"}
+DELTA_DIGITS = 9
+DELTA_EPSILON = 10.0**-DELTA_DIGITS
+# Normalized signals whose RMS deviation is below this fraction of their peak
+# magnitude are treated as constant (floating-point noise, not variation).
+RELATIVE_NOISE = 1e-12
+
+
+def score_delta(baseline, candidate):
+    """Return candidate - baseline with float noise suppressed.
+
+    Deltas within DELTA_EPSILON become exactly 0.0, and the rest are rounded to
+    DELTA_DIGITS, so `check`, `test` and `diff` (including --failures-only and
+    the summary counts) all agree on the sign. Any delta larger than the
+    epsilon keeps a nonzero rounded value, so no "-0.0" regression is shown.
+    """
+    delta = candidate - baseline
+    if not math.isfinite(delta):
+        raise ValueError("Score delta overflows the finite range")
+    if abs(delta) <= DELTA_EPSILON:
+        return 0.0
+    return round(delta, DELTA_DIGITS)
+
+
+def _finite_or_max(value):
+    if math.isfinite(value):
+        return value
+    return math.copysign(sys.float_info.max, value)
+
+
+def _safe_mean(values):
+    try:
+        result = fmean(values)
+    except OverflowError:
+        result = math.inf
+    if math.isfinite(result):
+        return result
+    scale = max((abs(v) for v in values), default=0.0)
+    if not scale:
+        return 0.0
+    return _finite_or_max(
+        scale * (math.fsum(v / scale for v in values) / len(values))
+    )
+
+
+def _safe_rms(values):
+    # Always scale before squaring: v * v overflows above ~1e154 and
+    # underflows to 0.0 below ~1e-162, which would make rmse < mae.
+    scale = max((abs(v) for v in values), default=0.0)
+    if not scale:
+        return 0.0
+    scaled = math.sqrt(
+        math.fsum((v / scale) ** 2 for v in values) / len(values)
+    )
+    return _finite_or_max(scale * scaled)
+
+
+def _differences(x, y):
+    d = [abs(u - v) for u, v in zip(x, y)]
+    if all(math.isfinite(v) for v in d):
+        return d
+    scale = max([*(abs(v) for v in x), *(abs(v) for v in y), 0.0])
+    if not scale:
+        return [0.0] * len(d)
+    return [
+        _finite_or_max(scale * abs(u / scale - v / scale))
+        for u, v in zip(x, y)
+    ]
+
+
+def _normalized(values):
+    # Correlation is scale invariant, so normalize each signal by its own peak;
+    # a shared scale would underflow a tiny signal compared with a huge one.
+    scale = max((abs(v) for v in values), default=0.0)
+    return [v / scale for v in values] if scale else None
+
+
+def _correlation(x, y):
+    xs, ys = _normalized(x), _normalized(y)
+    if xs is None or ys is None:
+        return None
+    mx, my = fmean(xs), fmean(ys)
+    dx = [v - mx for v in xs]
+    dy = [v - my for v in ys]
+    xx = math.fsum(v * v for v in dx)
+    yy = math.fsum(v * v for v in dy)
+    tolerance = len(x) * RELATIVE_NOISE**2
+    if xx <= tolerance or yy <= tolerance:
+        return None
+    xy = math.fsum(u * v for u, v in zip(dx, dy))
+    denominator = math.sqrt(xx * yy)
+    if not denominator or not math.isfinite(denominator):
+        return None
+    return max(-1.0, min(1.0, xy / denominator))
+
+
 OBS = [
     "height",
     "pitch",
@@ -86,25 +182,17 @@ def signal_stats(ep, observations, same_input, frequency=False):
             y = [float(r[idx]) for _, r in rows]
         else:
             y = [sample(r, j + 3 if same_input else j) for _, r in rows]
-        d = [abs(u - v) for u, v in zip(x, y)]
+        d = _differences(x, y)
         peak = d.index(max(d))
-        mx, my = fmean(x), fmean(y)
-        xx = sum((v - mx) ** 2 for v in x)
-        yy = sum((v - my) ** 2 for v in y)
-        corr = (
-            sum((u - mx) * (v - my) for u, v in zip(x, y)) / math.sqrt(xx * yy)
-            if xx and yy
-            else None
-        )
         stats = {
             "signal": name,
             "samples": len(d),
-            "mae": fmean(d),
-            "rmse": math.sqrt(fmean(v * v for v in d)),
+            "mae": _safe_mean(d),
+            "rmse": _safe_rms(d),
             "peak": d[peak],
             "step": peak,
             "seconds": peak * ep["dt"],
-            "correlation": corr,
+            "correlation": _correlation(x, y),
         }
         if frequency:
             import numpy as np
@@ -112,11 +200,18 @@ def signal_stats(ep, observations, same_input, frequency=False):
             def dominant(values):
                 if len(values) < 4 or min(values) == max(values):
                     return None
+                normalized = np.array(_normalized(values))
                 spectrum = np.abs(
                     np.fft.rfft(
-                        (np.array(values) - fmean(values)) * np.hanning(len(values))
+                        (normalized - normalized.mean()) * np.hanning(len(values))
                     )
                 )
+                # A Hanning window zeroes both endpoints, so short boundary
+                # signals such as [1, 0, 0, -1] can leave no non-DC power.
+                if spectrum.size < 2 or not np.isfinite(spectrum).all():
+                    return None
+                if spectrum[1:].max() <= len(values) * RELATIVE_NOISE:
+                    return None
                 return (int(np.argmax(spectrum[1:])) + 1) / (len(values) * ep["dt"])
 
             stats.update(a_hz=dominant(x), b_hz=dominant(y))
@@ -169,7 +264,7 @@ def compare(args):
         details = []
         for ep in all_eps:
             a, b = ep["runs"]
-            delta = b["score"] - a["score"]
+            delta = score_delta(a["score"], b["score"])
             if args.failures_only and delta >= 0:
                 continue
             episodes.append(ep)
@@ -180,7 +275,7 @@ def compare(args):
                 "b": b["name"],
                 "a_return": a["score"],
                 "b_return": b["score"],
-                "delta": round(delta, 9),
+                "delta": delta,
                 "a_steps": len(a["frames"]),
                 "b_steps": len(b["frames"]),
             }
@@ -202,7 +297,9 @@ def compare(args):
             "total": len(all_eps),
             "shown": len(details),
             "lower_returns": sum(r["delta"] < 0 for r in details),
-            "mean_delta": fmean(r["delta"] for r in details) if details else None,
+            "mean_delta": _safe_mean([r["delta"] for r in details])
+            if details
+            else None,
         }
         out["episodes"] = details
     if args.stat:
@@ -499,7 +596,7 @@ def run(args):
 
         rows = test_suite(args.suite, args.trace)
         if args.json:
-            print(json.dumps(rows, indent=2))
+            print(json.dumps(rows, indent=2, allow_nan=False))
         else:
             for r in rows:
                 t = r["test"]
@@ -518,7 +615,7 @@ def run(args):
         except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
             result = {"checks": [], "errors": [str(exc)], "issues": []}
         if args.json:
-            print(json.dumps(result))
+            print(json.dumps(result, allow_nan=False))
         else:
             for s in result["checks"]:
                 print("  ", s)

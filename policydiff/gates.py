@@ -3,7 +3,7 @@
 from math import isfinite
 
 from .artifacts import DEMO, config, paired
-from .diff import signal_stats
+from .diff import score_delta, signal_stats
 
 EPISODE_METRICS = ("return_delta", "return", "duration")
 SIGNAL_GROUPS = ("actions", "observations", "same_input")
@@ -53,14 +53,15 @@ def test_suite(spec, path=None):
     for ep in paired([path or DEMO]):
         a, b = ep["runs"]
         metrics = {
-            "return_delta": b["score"] - a["score"],
             "return": b["score"],
             "duration": len(b["frames"]) * ep["dt"],
         }
         signals = {}
         for test in checks:
             metric = test["metric"]
-            if metric in metrics:
+            if metric == "return_delta":
+                value = score_delta(a["score"], b["score"])
+            elif metric in metrics:
                 value = metrics[metric]
             else:
                 group, _, measure = metric.partition(".")
@@ -77,6 +78,8 @@ def test_suite(spec, path=None):
                         f"Unknown {group} signal {test['signal']!r}"
                     )
                 value = stats[test["signal"]][measure]
+            if not isfinite(value):
+                raise ValueError(f"Non-finite value for metric {metric}")
             passed = (
                 test.get("min", -float("inf")) <= value <= test.get("max", float("inf"))
             )
