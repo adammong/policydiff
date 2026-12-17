@@ -131,6 +131,64 @@ def main():
             assert blanks["n"] > 30, blanks
             assert blanks["blank"] == 0, f"camera flashed blank {blanks['blank']} times"
             assert not errors, errors
+
+            # A 2-frame run under motion-start sync leaves only one shared step. Plot ticks must
+            # stay finite and describe warped step indices rather than fake wall-clock seconds.
+            def tiny_run(name, moving):
+                r = Run(name, "Hardware")
+                for i in range(2):
+                    v = float(i) if moving else 0.0
+                    r.log({"Joint 1 (rad)": v, "Joint 2 (rad)": v}, {"Cmd 1 (rad)": v})
+                return r
+
+            tiny_ep = episode(
+                tiny_run("A", True), tiny_run("B", False), dt=0.5, seed=0, task="Tiny"
+            )
+            tiny_path = Path(tmp) / "tiny.html"
+            tiny_path.write_text(render(episodes=[tiny_ep]), encoding="utf8")
+            tiny = browser.new_page(viewport={"width": 1280, "height": 800})
+            tiny_errors = []
+            tiny.on("pageerror", lambda e: tiny_errors.append(str(e)))
+            tiny.add_init_script(
+                """(() => {
+                  window.__plotLabels = [];
+                  window.__badCoords = [];
+                  const proto = CanvasRenderingContext2D.prototype;
+                  const fillText = proto.fillText;
+                  proto.fillText = function (text, x, y, ...rest) {
+                    if (this.canvas && this.canvas.id === 'plot') {
+                      window.__plotLabels.push(String(text));
+                      if (!Number.isFinite(x) || !Number.isFinite(y))
+                        window.__badCoords.push(['fillText', x, y]);
+                    }
+                    return fillText.call(this, text, x, y, ...rest);
+                  };
+                  for (const name of ['moveTo', 'lineTo', 'arc']) {
+                    const orig = proto[name];
+                    proto[name] = function (x, y, ...rest) {
+                      if (this.canvas && this.canvas.id === 'plot'
+                          && (!Number.isFinite(x) || !Number.isFinite(y)))
+                        window.__badCoords.push([name, x, y]);
+                      return orig.call(this, x, y, ...rest);
+                    };
+                  }
+                })()"""
+            )
+            tiny.goto(tiny_path.as_uri())
+            tiny.wait_for_selector("#plot")
+            tiny.evaluate(
+                "() => { window.__plotLabels.length = 0; window.__badCoords.length = 0 }"
+            )
+            tiny.select_option("#sync", "start")
+            tiny.wait_for_timeout(50)
+            tiny_info = tiny.evaluate(
+                "() => ({labels: window.__plotLabels.slice(), bad: window.__badCoords.slice()})"
+            )
+            assert not tiny_errors, tiny_errors
+            assert not tiny_info["bad"], tiny_info
+            assert any(label.startswith("Step ") for label in tiny_info["labels"]), tiny_info
+            assert not any(label.endswith("s") for label in tiny_info["labels"]), tiny_info
+            tiny.close()
             browser.close()
     print("PASS time, motion start, milestone and phase sync; no blank camera frames during playback")
 

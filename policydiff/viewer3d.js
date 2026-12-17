@@ -176,7 +176,7 @@ const modelView = (() => {
       const row = $('heatList').children[i],
         v = series[i].arr[idx];
       const cursor = row.querySelector('i');
-      cursor.style.left = (100 * idx) / common + '%';
+      cursor.style.left = (100 * idx) / Math.max(1, common) + '%';
       cursor.hidden = v == null;
       row.querySelector('output').textContent =
         v == null ? '—' : num(v) + ' ' + joints[i].unit;
@@ -268,7 +268,7 @@ const modelView = (() => {
       if (!hit) return;
       let body = parts.find((p) => p.obj === hit.object).body;
       while (body > 0) {
-        const n = joints.findIndex((j) => j.body === body);
+        const n = pickJoint(joints, series, body, Math.min(idx, common));
         if (n >= 0) {
           if (!heat) {
             heat = true;
@@ -531,12 +531,50 @@ const modelView = (() => {
   return { prepare, paint, release, updateHeat };
 })();
 
+function pickJoint(joints, series, body, at) {
+  let best = -1,
+    bestPeak = -Infinity,
+    bestNow = -Infinity;
+  for (let i = 0; i < joints.length; i++) {
+    if (joints[i].body !== body) continue;
+    const s = series[i],
+      peak = Number.isFinite(s?.max) ? s.max : 0,
+      now =
+        s && at >= 0 && at < s.arr.length && Number.isFinite(s.arr[at])
+          ? s.arr[at]
+          : 0;
+    if (peak > bestPeak || (peak === bestPeak && now > bestNow)) {
+      best = i;
+      bestPeak = peak;
+      bestNow = now;
+    }
+  }
+  return best;
+}
+
 function validGeometry(e) {
+  // Malformed geometry must never throw out of here: boot() relies on a
+  // false return to fall back to the Hopper demo.
+  try {
+    return validGeometryUnsafe(e);
+  } catch {
+    return false;
+  }
+}
+
+function validGeometryUnsafe(e) {
+  const obj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+  if (!obj(e)) return false;
   const m = e.model;
   if (!m) return true;
+  if (!obj(m)) return false;
+  const meshes = m.meshes;
+  if (!obj(meshes)) return false;
+  if (!Array.isArray(e.runs)) return false;
   const vec = (a, n) =>
     Array.isArray(a) && a.length === n && a.every(Number.isFinite);
   const body = (b) => Number.isInteger(b) && b >= 1 && b < m.bodies;
+  const actions = Array.isArray(e.signals) ? e.signals[1] : undefined;
   return (
     !!e.signals &&
     Number.isInteger(m.bodies) &&
@@ -549,6 +587,7 @@ function validGeometry(e) {
     m.geoms.length &&
     m.geoms.every(
       (g) =>
+        obj(g) &&
         body(g.body) &&
         vec(g.pos, 3) &&
         vec(g.quat, 4) &&
@@ -557,12 +596,15 @@ function validGeometry(e) {
         (['box', 'sphere', 'capsule', 'cylinder', 'ellipsoid'].includes(
           g.kind,
         ) ||
-          (g.kind === 'mesh' && Object.hasOwn(m.meshes, g.mesh))),
+          (g.kind === 'mesh' && Object.hasOwn(meshes, g.mesh))),
     ) &&
-    Object.values(m.meshes).every(
+    Object.values(meshes).every(
       (g) =>
+        obj(g) &&
+        Array.isArray(g.vertices) &&
         g.vertices.length % 3 === 0 &&
         vec(g.vertices, g.vertices.length) &&
+        Array.isArray(g.faces) &&
         g.faces.length % 3 === 0 &&
         g.faces.every(
           (i) => Number.isInteger(i) && i >= 0 && 3 * i < g.vertices.length,
@@ -571,22 +613,30 @@ function validGeometry(e) {
     Array.isArray(m.joints) &&
     m.joints.every(
       (j) =>
+        obj(j) &&
         body(j.body) &&
         typeof j.name === 'string' &&
         ['rad', 'm'].includes(j.unit) &&
         Number.isInteger(j.column) &&
         j.column >= 0 &&
-        (!m.actionUnit || e.signals[1].includes(j.name)),
+        (!m.actionUnit ||
+          (Array.isArray(actions) && actions.includes(j.name))),
     ) &&
     e.runs.every(
       (r) =>
+        obj(r) &&
+        obj(r.motion) &&
+        Array.isArray(r.frames) &&
+        Array.isArray(r.motion.poses) &&
         r.motion.poses.length === r.frames.length &&
         r.motion.poses.every(
-          (p) => p.length === m.bodies && p.every((b) => vec(b, 7)),
+          (p) => Array.isArray(p) && p.length === m.bodies && p.every((b) => vec(b, 7)),
         ) &&
+        Array.isArray(r.motion.qpos) &&
         r.motion.qpos.length === r.frames.length &&
         r.motion.qpos.every(
           (q) =>
+            Array.isArray(q) &&
             q.every(Number.isFinite) &&
             m.joints.every((j) => j.column < q.length),
         ),
