@@ -155,6 +155,45 @@ class DiffCLI(unittest.TestCase):
         spec.write_text('{"tests":[{"metric":"bogus","max":2}]}')
         self.call("test", spec, self.trace, code=2)
 
+    def test_suite_rejects_non_string_metric(self):
+        spec = self.root / "spec.json"
+        for metric in (True, 123, None):
+            spec.write_text(json.dumps({"tests": [{"metric": metric, "max": 2}]}))
+            self.call("test", spec, self.trace, code=2)
+
+    def test_suite_requires_signal(self):
+        spec = self.root / "spec.json"
+        spec.write_text(json.dumps({"tests": [{"metric": "actions.mae", "max": 2}]}))
+        self.call("test", spec, self.trace, code=2)
+
+    def test_suite_rejects_unknown_signal(self):
+        spec = self.root / "spec.json"
+        spec.write_text(
+            json.dumps({"tests": [{"metric": "actions.mae", "signal": "nope", "max": 2}]})
+        )
+        self.call("test", spec, self.trace, code=2)
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "yaml extra")
+    def test_suite_rejects_non_finite_bounds(self):
+        spec = self.root / "spec.yaml"
+        for bound in (".nan", ".inf", "-.inf"):
+            spec.write_text(f"tests:\n  - metric: return\n    max: {bound}\n")
+            self.call("test", spec, self.trace, code=2)
+
+    def test_html_extension_validated_before_output(self):
+        out = self.root / "report.txt"
+        stdout = io.StringIO()
+        with (
+            patch("sys.argv", ["policydiff", "diff", "--stat", "--html", str(out)]),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                main()
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertFalse(out.exists())
+
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "analysis extra")
     def test_frequency(self):
         row = self.call("diff", self.trace, "--frequency")["episodes"][0]["actions"][0]

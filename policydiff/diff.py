@@ -544,6 +544,8 @@ def run(args):
         raise ValueError("Remove --stat for signal metrics")
     if args.json and args.visual:
         raise ValueError("Use --html with --json instead of --visual")
+    if args.html and args.html.suffix.lower() != ".html":
+        raise ValueError("Use an .html output path")
     data, eps = compare(args)
     text = terminal(data)
     print(json.dumps(data, indent=2, allow_nan=False) if args.json else text)
@@ -613,8 +615,6 @@ def run(args):
                 + block
             )
         if args.html:
-            if args.html.suffix.lower() != ".html":
-                raise ValueError("Use an .html output path")
             args.html.write_text(html, encoding="utf8")
         if args.visual:
             serve(html, args.port, not args.no_browser)

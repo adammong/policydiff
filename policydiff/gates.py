@@ -5,12 +5,50 @@ from math import isfinite
 from .artifacts import DEMO, config, paired
 from .diff import signal_stats
 
+EPISODE_METRICS = ("return_delta", "return", "duration")
+SIGNAL_GROUPS = ("actions", "observations", "same_input")
+SIGNAL_MEASURES = ("mae", "peak", "rmse")
+
+
+def _validate_tests(checks):
+    for test in checks:
+        if not isinstance(test, dict) or set(test) - {
+            "name",
+            "metric",
+            "signal",
+            "min",
+            "max",
+        }:
+            raise ValueError("Invalid test fields")
+        metric = test.get("metric")
+        if not isinstance(metric, str):
+            raise ValueError("Test metric must be a string")
+        bounds = [k for k in ("min", "max") if k in test]
+        if not bounds or any(
+            type(test[k]) not in (float, int) or not isfinite(test[k])
+            for k in bounds
+        ):
+            raise ValueError("Specify finite numeric min or max")
+        if len(bounds) == 2 and test["min"] > test["max"]:
+            raise ValueError("min exceeds max")
+        if metric in EPISODE_METRICS:
+            if "signal" in test:
+                raise ValueError("Unexpected signal on episode metric")
+        else:
+            group, _, measure = metric.partition(".")
+            if group not in SIGNAL_GROUPS or measure not in SIGNAL_MEASURES:
+                raise ValueError(f"Unknown metric {metric}")
+            signal = test.get("signal")
+            if not isinstance(signal, str) or not signal:
+                raise ValueError("Specify a signal for signal metrics")
+
 
 def test_suite(spec, path=None):
     suite = config(spec)
     checks = suite.get("tests")
     if not isinstance(checks, list) or not checks:
         raise ValueError("Expected a nonempty tests list")
+    _validate_tests(checks)
     rows = []
     for ep in paired([path or DEMO]):
         a, b = ep["runs"]
@@ -21,35 +59,11 @@ def test_suite(spec, path=None):
         }
         signals = {}
         for test in checks:
-            if not isinstance(test, dict) or set(test) - {
-                "name",
-                "metric",
-                "signal",
-                "min",
-                "max",
-            }:
-                raise ValueError("Invalid test fields")
             metric = test["metric"]
-            bounds = [k for k in ("min", "max") if k in test]
-            if not bounds or any(
-                type(test[k]) not in (float, int) or not isfinite(test[k])
-                for k in bounds
-            ):
-                raise ValueError("Specify finite numeric min or max")
-            if len(bounds) == 2 and test["min"] > test["max"]:
-                raise ValueError("min exceeds max")
             if metric in metrics:
-                if "signal" in test:
-                    raise ValueError("Unexpected signal on episode metric")
                 value = metrics[metric]
             else:
                 group, _, measure = metric.partition(".")
-                if group not in (
-                    "actions",
-                    "observations",
-                    "same_input",
-                ) or measure not in ("mae", "peak", "rmse"):
-                    raise ValueError(f"Unknown metric {metric}")
                 if group not in signals:
                     signals[group] = {
                         r["signal"]: r
@@ -57,7 +71,12 @@ def test_suite(spec, path=None):
                             ep, group == "observations", group == "same_input"
                         )
                     }
-                value = signals[group][test["signal"]][measure]
+                stats = signals[group]
+                if test["signal"] not in stats:
+                    raise ValueError(
+                        f"Unknown {group} signal {test['signal']!r}"
+                    )
+                value = stats[test["signal"]][measure]
             passed = (
                 test.get("min", -float("inf")) <= value <= test.get("max", float("inf"))
             )

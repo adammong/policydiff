@@ -215,7 +215,10 @@ def config(path):
             raise ValueError(f"Invalid YAML in {path}") from exc
     if not isinstance(value, dict):
         raise TypeError(f"{path} must contain a configuration mapping")
-    json.dumps(value, allow_nan=False)
+    try:
+        json.dumps(value, allow_nan=False)
+    except ValueError as exc:
+        raise ValueError(f"{path} contains a non-finite number") from exc
     return value
 
 
