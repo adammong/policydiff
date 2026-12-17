@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -2949,3 +2950,232 @@ class RosMcapIntegrationTests(unittest.TestCase):
             # Backwards-compatible save() works on the resulting paired runs
             save(out_json, run_a, run_b, dt=dt_a, task='ROS Multi-Topic')
             self.assertTrue(out_json.is_file())
+
+class LogAdapterRegressionTests(unittest.TestCase):
+    """Regression tests for LeRobot, ROS/MCAP, ROS bag and HDF5 ingestion."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / 'fixture'
+
+    def test_lerobot_float32_dt_snaps_to_fps_and_pairs(self):
+        dt_a = 0.03333333264226499
+        dt_b = 0.03333333347524915
+        nominal = 1.0 / 30.0
+        self.assertEqual(_lerobot_interval([0.0, dt_a, 2 * dt_a], fps=30.0), nominal)
+        self.assertEqual(_lerobot_interval([0.0, dt_b, 2 * dt_b], fps=30.0), nominal)
+        a = _make_episode(dt=dt_a)
+        b = _make_episode(dt=dt_b)
+        self.assertEqual(check_pair(a, b), [])
+        c = _make_episode(dt=0.04)
+        self.assertIn('dt_mismatch', [issue.code for issue in check_pair(a, c)])
+
+    def test_ros_topics_nonfinite_values_rejected(self):
+        ms = 10**6
+        events = [
+            (0, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[float('nan')], velocity=[], effort=[])),
+            (0, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[1.0])),
+        ]
+        with self.assertRaisesRegex(ValueError, r"Non-finite.*'j1'.*'/joint_states'"):
+            merge_topic_streams(
+                events, state='/joint_states:position', action='/cmd:data'
+            )
+        wrench = SimpleNamespace(
+            force=SimpleNamespace(x=float('inf'), y=0.0, z=0.0),
+            torque=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+        )
+        with self.assertRaisesRegex(ValueError, r"Non-finite.*'/wrench'"):
+            extract_message(wrench, 'Wrench', topic='/wrench')
+        clean = [
+            (0, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[0.0], velocity=[], effort=[])),
+            (0, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[1.0])),
+            (100 * ms, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[1.0], velocity=[], effort=[])),
+        ]
+        run, dt = merge_topic_streams(
+            clean, state='/joint_states:position', action='/cmd:data'
+        )
+        self.assertAlmostEqual(dt, 0.1)
+        self.assertEqual(len(run.frames), 2)
+
+    def test_late_tf_frame_is_excluded_with_warning_not_truncated(self):
+        ms = 10**6
+        events = [
+            (0, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[0.0], velocity=[], effort=[])),
+            (0, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[1.0])),
+            (0, '/tf', 'TFMessage', _ns_tf(
+                ('base', (0.0, 0.0, 0.0), (0, 0, 0, 1)))),
+            (100 * ms, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[1.0], velocity=[], effort=[])),
+            (200 * ms, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[2.0], velocity=[], effort=[])),
+            (200 * ms, '/tf', 'TFMessage', _ns_tf(
+                ('late', (0.2, 0.0, 0.0), (0, 0, 0, 1)))),
+            (300 * ms, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[3.0], velocity=[], effort=[])),
+        ]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            run, dt = merge_topic_streams(
+                events,
+                state=['/joint_states:position', '/tf:translation'],
+                action='/cmd:data',
+            )
+        self.assertAlmostEqual(dt, 0.1)
+        self.assertEqual(len(run.frames), 4)
+        self.assertIn('base.translation.x', run.schema[0])
+        self.assertNotIn('late.translation.x', run.schema[0])
+        messages = [str(item.message) for item in caught]
+        self.assertTrue(any(
+            'late-joining' in message and "'late'" in message
+            for message in messages
+        ))
+
+    def test_clock_topic_and_rate_hz_are_mutually_exclusive(self):
+        ms = 10**6
+        events = [
+            (0, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[0.0], velocity=[], effort=[])),
+            (0, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[1.0])),
+            (100 * ms, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[1.0], velocity=[], effort=[])),
+        ]
+        with self.assertRaisesRegex(ValueError, r"rate_hz.*clock_topic.*not both"):
+            merge_topic_streams(
+                events,
+                state='/joint_states:position',
+                action='/cmd:data',
+                rate_hz=10,
+                clock_topic='/joint_states',
+            )
+        with self.assertRaisesRegex(ValueError, r"rate_hz.*clock_topic.*not both"):
+            ros2_mcap(
+                self.path.with_suffix('.mcap'),
+                'A',
+                state='/joint_states:position',
+                action='/cmd:data',
+                rate_hz=10,
+                clock_topic='/joint_states',
+            )
+
+    @unittest.skipUnless(importlib.util.find_spec('mcap_ros2'), 'logs extra')
+    def test_ros2_mcap_invalid_magic_and_nonfinite(self):
+        bad = self.path.with_name('bad.mcap')
+        bad.write_text('not an mcap recording', encoding='utf8')
+        with self.assertRaisesRegex(ValueError, r'Invalid MCAP'):
+            ros2_mcap(bad, 'A')
+
+        from mcap_ros2.writer import Writer
+        nan_mcap = self.path.with_name('nan.mcap')
+        with Writer(str(nan_mcap)) as writer:
+            schema = writer.register_msgdef(
+                'sensor_msgs/msg/JointState',
+                'string[] name\nfloat64[] position\nfloat64[] effort',
+            )
+            for i in range(3):
+                writer.write_message(
+                    '/joint_states',
+                    schema,
+                    {
+                        'name': ['arm'],
+                        'position': [float('nan') if i == 1 else float(i)],
+                        'effort': [0.0],
+                    },
+                    log_time=10**8 * (i + 1),
+                )
+        with self.assertRaisesRegex(
+            ValueError, r"Non-finite.*'arm'.*'/joint_states'"
+        ):
+            ros2_mcap(nan_mcap, 'A')
+
+    @unittest.skipUnless(importlib.util.find_spec('rosbags'), 'ros extra')
+    def test_rosbag_nonfinite_values_rejected(self):
+        import numpy as np
+        from rosbags.rosbag1 import Writer
+        from rosbags.typesys import Stores, get_typestore
+
+        ts = get_typestore(Stores.ROS1_NOETIC)
+        JointState = ts.types['sensor_msgs/msg/JointState']
+        Header = ts.types['std_msgs/msg/Header']
+        Time = ts.types['builtin_interfaces/msg/Time']
+
+        def write_bag(bag_path, *, position, effort):
+            with Writer(bag_path) as writer:
+                connection = writer.add_connection(
+                    '/joint_states', JointState.__msgtype__, typestore=ts
+                )
+                for i in range(3):
+                    t_ns = 10**8 * (i + 1)
+                    msg = JointState(
+                        header=Header(
+                            seq=i,
+                            stamp=Time(sec=t_ns // 10**9, nanosec=t_ns % 10**9),
+                            frame_id='',
+                        ),
+                        name=['shoulder', 'elbow'],
+                        position=np.array(position(i), dtype=np.float64),
+                        velocity=np.array([0.0, 0.0]),
+                        effort=np.array(effort(i), dtype=np.float64),
+                    )
+                    writer.write(
+                        connection, t_ns, ts.serialize_ros1(msg, JointState.__msgtype__)
+                    )
+
+        pos_bag = self.path.with_name('nan_position.bag')
+        write_bag(
+            pos_bag,
+            position=lambda i: [float('nan'), 0.0] if i == 1 else [float(i), 0.0],
+            effort=lambda i: [0.0, 0.0],
+        )
+        with self.assertRaisesRegex(ValueError, r"Non-finite position.*'shoulder'"):
+            rosbag(pos_bag, 'A')
+
+        act_bag = self.path.with_name('nan_action.bag')
+        write_bag(
+            act_bag,
+            position=lambda i: [float(i), 0.0],
+            effort=lambda i: [float('inf'), 0.0] if i == 2 else [0.0, 0.0],
+        )
+        with self.assertRaisesRegex(ValueError, r"Non-finite effort.*'shoulder'"):
+            rosbag(act_bag, 'A')
+
+    @unittest.skipUnless(
+        importlib.util.find_spec('h5py') and importlib.util.find_spec('numpy'),
+        'hdf5 extra',
+    )
+    def test_hdf5_uint8_1d_explicit_and_nonfinite(self):
+        import h5py
+        import numpy as np
+
+        path = self.path.with_suffix('.hdf5')
+        with h5py.File(path, 'w') as f:
+            data = f.create_group('data')
+            demo = data.create_group('demo_0')
+            obs = demo.create_group('obs')
+            obs.create_dataset('q', data=np.zeros((4, 2), dtype=np.float32))
+            obs.create_dataset('contact', data=np.array([0, 1, 0, 1], dtype=np.uint8))
+            demo.create_dataset('actions', data=np.zeros((4, 2), dtype=np.float32))
+
+        explicit, _ = hdf5(
+            path, 'Contact', demo='demo_0', obs_keys=['contact'], dt=0.1
+        )
+        self.assertEqual(explicit.schema[0], ['contact'])
+        self.assertEqual([frame[1] for frame in explicit.frames], [0.0, 1.0, 0.0, 1.0])
+
+        automatic, _ = hdf5(path, 'Auto', demo='demo_0', dt=0.1)
+        self.assertNotIn('contact', automatic.schema[0])
+
+        with h5py.File(path, 'a') as f:
+            f['data']['demo_0']['obs']['q'][1, 0] = np.nan
+        with self.assertRaisesRegex(ValueError, r"Non-finite.*observation 'q'.*frame 1"):
+            hdf5(path, 'NanObs', demo='demo_0', obs_keys=['q'], dt=0.1)
+
+        with h5py.File(path, 'a') as f:
+            f['data']['demo_0']['actions'][2, 1] = np.inf
+        with self.assertRaisesRegex(ValueError, r"Non-finite.*action dataset 'actions'.*frame 2"):
+            hdf5(path, 'NanAction', demo='demo_0', obs_keys=['contact'], dt=0.1)
+

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import math
 import re
 from typing import Any, Iterable
+import warnings
 
 from .recorder import Run
 
@@ -156,6 +157,24 @@ def _apply_prefix(prefix: str | None, label: str) -> str:
     if prefix:
         return f"{prefix}.{label}"
     return label
+
+
+def _require_finite_signals(
+    signals: dict[str, float],
+    *,
+    topic: str | None = None,
+    frame: str | None = None,
+) -> None:
+    for key, value in signals.items():
+        if math.isfinite(value):
+            continue
+        where = f"topic {topic!r}" if topic else "ROS message"
+        if frame is not None:
+            where = f"{where} (frame {frame!r})"
+        raise ValueError(
+            f"Non-finite value {value!r} for signal {key!r} on {where}; "
+            "remove or interpolate NaN/Inf in the recording before ingestion"
+        )
 
 
 def _validate_unique_strings(values: Any, label: str) -> tuple[str, ...]:
@@ -698,34 +717,37 @@ def extract_message(
     """Extract flat ``{signal_name: float}`` signals from a decoded ROS 2 message."""
     canonical = normalize_msg_type(msg_type)
     if canonical == "sensor_msgs/msg/JointState":
-        return _extract_joint_state(msg, field=field, prefix=prefix, joints=joints)
-    if canonical == "trajectory_msgs/msg/JointTrajectory":
-        return _extract_joint_trajectory(
+        result = _extract_joint_state(msg, field=field, prefix=prefix, joints=joints)
+    elif canonical == "trajectory_msgs/msg/JointTrajectory":
+        result = _extract_joint_trajectory(
             msg, field=field, prefix=prefix, joints=joints, point_index=point_index
         )
-    if canonical in (
+    elif canonical in (
         "std_msgs/msg/Float64MultiArray",
         "std_msgs/msg/Float32MultiArray",
     ):
-        return _extract_multi_array(
+        result = _extract_multi_array(
             msg, field=field, topic=topic, prefix=prefix, names=names
         )
-    if canonical == "nav_msgs/msg/Odometry":
-        return _extract_odometry(msg, field=field, topic=topic, prefix=prefix)
-    if canonical == "tf2_msgs/msg/TFMessage":
-        return _extract_tf(msg, field=field, prefix=prefix, frames=frames)
-    if canonical == "geometry_msgs/msg/WrenchStamped":
-        return _extract_wrench(
+    elif canonical == "nav_msgs/msg/Odometry":
+        result = _extract_odometry(msg, field=field, topic=topic, prefix=prefix)
+    elif canonical == "tf2_msgs/msg/TFMessage":
+        result = _extract_tf(msg, field=field, prefix=prefix, frames=frames)
+    elif canonical == "geometry_msgs/msg/WrenchStamped":
+        result = _extract_wrench(
             msg, stamped=True, field=field, topic=topic, prefix=prefix
         )
-    if canonical == "geometry_msgs/msg/Wrench":
-        return _extract_wrench(
+    elif canonical == "geometry_msgs/msg/Wrench":
+        result = _extract_wrench(
             msg, stamped=False, field=field, topic=topic, prefix=prefix
         )
-    supported = ", ".join(SUPPORTED_MSG_TYPES)
-    raise ValueError(
-        f"Unsupported ROS message type {msg_type!r}; supported types: {supported}"
-    )
+    else:
+        supported = ", ".join(SUPPORTED_MSG_TYPES)
+        raise ValueError(
+            f"Unsupported ROS message type {msg_type!r}; supported types: {supported}"
+        )
+    _require_finite_signals(result, topic=topic)
+    return result
 
 
 def extract_spec(msg: Any, msg_type: str, spec: TopicSpec) -> dict[str, float]:
@@ -778,6 +800,8 @@ class _SpecTracker:
                 prefix=self.spec.prefix,
                 frames=self.spec.frames,
             )
+            for frame, signals in per_frame.items():
+                _require_finite_signals(signals, topic=self.spec.topic, frame=frame)
             self.tf_frames.update(per_frame)
             if self.tf_required_frames is None and per_frame:
                 self.latest = {}
@@ -831,6 +855,67 @@ def _discover_tf_frames(
     return tuple(sorted(discovered))
 
 
+def _tf_auto_frame_first_seen(
+    spec: TopicSpec, events: list[tuple[int, str, str, Any]]
+) -> dict[str, int] | None:
+    """Return {child_frame_id: first_seen_ns} when TF frames are auto-discovered."""
+    tf_events = [
+        ev
+        for ev in events
+        if ev[1] == spec.topic
+        and normalize_msg_type(ev[2]) == "tf2_msgs/msg/TFMessage"
+    ]
+    if not tf_events:
+        return None
+    target_frame, _ = _parse_tf_field(spec.field)
+    if spec.frames is not None or target_frame is not None:
+        return None
+    first_seen: dict[str, int] = {}
+    for t_ns, _, _, msg in tf_events:
+        for tf in msg.transforms:
+            cid = str(tf.child_frame_id).strip().lstrip("/")
+            if cid and cid not in first_seen:
+                first_seen[cid] = t_ns
+    return first_seen or None
+
+
+def _first_ready_time(
+    trackers: list[_SpecTracker],
+    events: list[tuple[int, str, str, Any]],
+    *,
+    clock_topic: str | None,
+    rate_hz: float | None,
+) -> int | None:
+    """Earliest time at which every tracker would be ready, ignoring late TF frames."""
+    by_topic: dict[str, list[_SpecTracker]] = {}
+    for tracker in trackers:
+        by_topic.setdefault(tracker.spec.topic, []).append(tracker)
+
+    def apply_event(ev: tuple[int, str, str, Any]) -> None:
+        _, topic, msg_type, msg = ev
+        for tracker in by_topic.get(topic, ()):
+            tracker.update(msg, msg_type)
+
+    n = len(events)
+    p = 0
+    if rate_hz is None:
+        for t_ns in (ev[0] for ev in events if ev[1] == clock_topic):
+            while p < n and events[p][0] <= t_ns:
+                apply_event(events[p])
+                p += 1
+            if all(tracker.is_ready for tracker in trackers):
+                return t_ns
+        return None
+
+    while p < n:
+        ev = events[p]
+        apply_event(ev)
+        p += 1
+        if all(tracker.is_ready for tracker in trackers):
+            return ev[0]
+    return None
+
+
 def _normalize_events(
     events: Iterable[Any],
 ) -> list[tuple[int, str, str, Any]]:
@@ -882,6 +967,11 @@ def merge_topic_streams(
     first timestamp at which every mapped spec has data through the final event
     timestamp using latest-value hold.
     """
+    if clock_topic is not None and rate_hz is not None:
+        raise ValueError(
+            "Pass either 'rate_hz' or 'clock_topic', not both; "
+            "rate_hz samples a fixed grid while clock_topic uses message timestamps"
+        )
     state_specs = parse_mapping(state)
     action_specs = parse_mapping(action)
     if rate_hz is not None:
@@ -915,6 +1005,48 @@ def merge_topic_streams(
         _SpecTracker(spec, _discover_tf_frames(spec, sorted_events))
         for spec in all_specs
     ]
+    auto_tf_frames: dict[int, dict[str, int]] = {}
+    for idx, spec in enumerate(all_specs):
+        first_seen = _tf_auto_frame_first_seen(spec, sorted_events)
+        if first_seen is not None:
+            auto_tf_frames[idx] = first_seen
+    if auto_tf_frames:
+        base_trackers = [
+            _SpecTracker(
+                spec,
+                None if idx in auto_tf_frames else trackers[idx].tf_required_frames,
+            )
+            for idx, spec in enumerate(all_specs)
+        ]
+        first_ready_ns = _first_ready_time(
+            base_trackers,
+            sorted_events,
+            clock_topic=clock_topic,
+            rate_hz=rate_hz,
+        )
+        if first_ready_ns is not None:
+            for idx, first_seen in auto_tf_frames.items():
+                late = {
+                    frame: t_ns
+                    for frame, t_ns in first_seen.items()
+                    if t_ns > first_ready_ns
+                }
+                if not late:
+                    continue
+                trackers[idx].tf_required_frames = tuple(
+                    sorted(frame for frame, t_ns in first_seen.items() if t_ns <= first_ready_ns)
+                )
+                details = ", ".join(
+                    f"{frame!r} (first seen at {t_ns / 1e9:.6g}s)"
+                    for frame, t_ns in sorted(late.items(), key=lambda item: item[1])
+                )
+                warnings.warn(
+                    f"TF topic {all_specs[idx].topic!r} has late-joining "
+                    f"child_frame_id(s) {details}; excluding them so the recording "
+                    "is not truncated. Pass frames="
+                    f"{sorted(first_seen)!r} to select frames explicitly.",
+                    stacklevel=2,
+                )
     by_topic: dict[str, list[_SpecTracker]] = {}
     for tracker in trackers:
         by_topic.setdefault(tracker.spec.topic, []).append(tracker)
@@ -999,6 +1131,11 @@ def ros2_mcap_topics(
     clock_topic: str | None = None,
 ) -> tuple[Run, float]:
     """Read one or more ROS 2 topics from an MCAP file into a synchronized Run."""
+    if clock_topic is not None and rate_hz is not None:
+        raise ValueError(
+            "Pass either 'rate_hz' or 'clock_topic', not both; "
+            "rate_hz samples a fixed grid while clock_topic uses message timestamps"
+        )
     from mcap.reader import make_reader
     from mcap_ros2.decoder import DecoderFactory
 
