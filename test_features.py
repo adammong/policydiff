@@ -2706,6 +2706,7 @@ class TabularAdapterTests(unittest.TestCase):
         for (rc, dtc), (rp, dtp) in zip(csv_eps, pq_eps):
             self.assertAlmostEqual(dtp, dtc)
             self.assertEqual(rp.schema, rc.schema)
+            self.assertEqual(rp.episode, rc.episode)
             self.assertEqual(rp.seed, rc.seed)
             self.assertEqual(rp.frames, rc.frames)
 
@@ -2748,6 +2749,177 @@ class TabularAdapterTests(unittest.TestCase):
         pq.write_table(pa.table({"t": [0.0, 0.1], "q_0": [1.0, None], "cmd_0": [0.0, 0.0]}), null_pq)
         with self.assertRaisesRegex(ValueError, "Invalid numeric value"):
             parquet_log(null_pq, time="t", state="q_*", action="cmd_*")
+
+    def test_resample_large_offset_and_unix_timestamps(self):
+        from decimal import Decimal
+
+        # Issue #75: exact grid-aligned ZOH samples must not lag on large offsets or Unix epochs.
+        for t0_str, dt_str, count in (
+            ("12345.678", "0.02", 100),
+            ("1700000000.0", "0.02", 100),
+            ("1700000000.123456", "0.02", 100),
+            ("1700000000.0", "0.001", 50),
+        ):
+            dt = float(dt_str)
+            times = [float(Decimal(t0_str) + i * Decimal(dt_str)) for i in range(count)]
+            states = [[float(i)] for i in range(count)]
+            actions = [[float(i)] for i in range(count)]
+            rewards = [float(i) for i in range(count)]
+
+            grid, out_s, out_a, out_r = resample_samples(
+                times, states, actions, dt=dt, rewards=rewards
+            )
+            self.assertEqual(len(grid), count, f"t0={t0_str}, dt={dt_str}")
+            self.assertEqual([a[0] for a in out_a], [float(i) for i in range(count)], f"t0={t0_str}")
+            for i in range(count):
+                self.assertAlmostEqual(out_s[i][0], float(i), places=4)
+                self.assertAlmostEqual(out_r[i], float(i), places=4)
+
+        # CSV round-trip with large timestamp offset (12345.678, dt=0.02)
+        offset_csv = self.root / "offset.csv"
+        rows = ["t,q_0,cmd_0"]
+        for i in range(100):
+            rows.append(f"{12345.678 + i * 0.02:.3f},{i:.1f},{i:.1f}")
+        offset_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        run_off, dt_off = csv_log(offset_csv, time="t", state="q_0", action="cmd_0", dt=0.02)
+        self.assertAlmostEqual(dt_off, 0.02)
+        self.assertEqual(len(run_off.frames), 100)
+        self.assertEqual([f[2] for f in run_off.frames], [float(i) for i in range(100)])
+
+        # Non-aligned future command at Unix epoch must NOT snap backward onto an earlier grid point.
+        t0 = 1700000000.0
+        _, _, out_a, _ = resample_samples(
+            [t0, t0 + 0.021, t0 + 0.04],
+            [[0.0], [1.0], [2.0]],
+            [[10.0], [20.0], [30.0]],
+            dt=0.02,
+        )
+        self.assertEqual([a[0] for a in out_a], [10.0, 10.0, 30.0])
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "logs extra")
+    def test_mixed_csv_parquet_episode_pairing_without_seed(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        # Pair CSV fixture (str episodes "0", "1") with Parquet fixture (int64 episodes 0, 1)
+        # using --episode only (no --seed).
+        pair_out = self.root / "mixed_ep_pair.json"
+        self._run_cli(
+            "tabular",
+            FIXTURES / "tabular_sample.csv",
+            FIXTURES / "tabular_sample.parquet",
+            pair_out,
+            "--time", "t",
+            "--state", "q_*",
+            "--action", "cmd_*",
+            "--reward", "reward",
+            "--episode", "episode",
+        )
+        paired_data = json.loads(pair_out.read_text(encoding="utf-8"))
+        self.assertEqual(len(paired_data), 2)
+        self.assertEqual([ep["seed"] for ep in paired_data], [0, 1])
+        self.assertTrue(all(len(ep["runs"]) == 2 for ep in paired_data))
+
+        # Float integral episode IDs in Parquet also match CSV string IDs.
+        csv_ep = self.root / "ep_a.csv"
+        csv_ep.write_text(
+            "t,ep,q,u\n"
+            "0.0,1,0.0,1.0\n"
+            "0.1,1,1.0,1.0\n"
+            "0.0,2,0.5,2.0\n"
+            "0.1,2,1.5,2.0\n",
+            encoding="utf-8",
+        )
+        pq_ep = self.root / "ep_b.parquet"
+        pq.write_table(
+            pa.table({
+                "t": [0.0, 0.1, 0.0, 0.1],
+                "ep": [1.0, 1.0, 2.0, 2.0],
+                "q": [0.1, 1.1, 0.6, 1.6],
+                "u": [1.0, 1.0, 2.0, 2.0],
+            }),
+            pq_ep,
+        )
+        float_pair_out = self.root / "float_ep_pair.json"
+        self._run_cli(
+            "tabular",
+            csv_ep,
+            pq_ep,
+            float_pair_out,
+            "--time", "t",
+            "--state", "q",
+            "--action", "u",
+            "--episode", "ep",
+        )
+        float_paired = json.loads(float_pair_out.read_text(encoding="utf-8"))
+        self.assertEqual([ep["seed"] for ep in float_paired], [1, 2])
+
+        # Non-finite float episode ID is rejected cleanly.
+        nan_ep_pq = self.root / "nan_ep.parquet"
+        pq.write_table(
+            pa.table({"t": [0.0, 0.1], "ep": [float("nan"), 1.0], "q": [0.0, 1.0], "u": [0.0, 0.0]}),
+            nan_ep_pq,
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid episode value"):
+            parquet_log(nan_ep_pq, time="t", state="q", action="u", episode="ep")
+
+    def test_tabular_validates_dt_range_before_resampling(self):
+        # Wide span: if dt=5e-6 were resampled before range check, it would allocate 2e9 samples.
+        wide_csv = self.root / "wide.csv"
+        wide_csv.write_text(
+            "t,q,u\n"
+            "0.0,0.0,1.0\n"
+            "10000.0,1.0,2.0\n",
+            encoding="utf-8",
+        )
+        out_json = self.root / "out.json"
+
+        with patch(
+            "policydiff.tabular.resample_samples",
+            side_effect=AssertionError("resample_samples must not be called for invalid dt"),
+        ):
+            for bad_dt in (5e-6, 61.0, 0.0, -0.01, float("nan"), float("inf"), True):
+                with self.assertRaisesRegex(ValueError, r"outside supported range \[1e-5, 60\]"):
+                    csv_log(wide_csv, time="t", state="q", action="u", dt=bad_dt)
+
+            for bad_cli_dt in ("5e-6", "61", "0", "-0.1"):
+                _, stderr = self._run_cli(
+                    "tabular",
+                    wide_csv,
+                    out_json,
+                    "--time", "t",
+                    "--state", "q",
+                    "--action", "u",
+                    "--dt", bad_cli_dt,
+                    code=2,
+                )
+                self.assertIn("outside supported range [1e-5, 60]", stderr)
+
+            # Irregular log whose median delta is below 1e-5 is also rejected before resampling.
+            tiny_irreg = self.root / "tiny_irreg.csv"
+            tiny_irreg.write_text(
+                "t,q,u\n"
+                "0.0,0.0,1.0\n"
+                "0.000005,0.1,1.0\n"
+                "0.000010,0.2,1.0\n"
+                "10000.0,1.0,2.0\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, r"outside supported range \[1e-5, 60\]"):
+                csv_log(tiny_irreg, time="t", state="q", action="u", resample_irregular=True)
+
+        # Boundary values 1e-5 and 60.0 are accepted.
+        tiny_ok = self.root / "tiny_ok.csv"
+        tiny_ok.write_text("t,q,u\n0.0,0.0,1.0\n0.00002,1.0,2.0\n", encoding="utf-8")
+        run_min, dt_min = csv_log(tiny_ok, time="t", state="q", action="u", dt=1e-5)
+        self.assertAlmostEqual(dt_min, 1e-5)
+        self.assertEqual(len(run_min.frames), 3)
+
+        slow_ok = self.root / "slow_ok.csv"
+        slow_ok.write_text("t,q,u\n0.0,0.0,1.0\n120.0,2.0,3.0\n", encoding="utf-8")
+        run_max, dt_max = csv_log(slow_ok, time="t", state="q", action="u", dt=60.0)
+        self.assertAlmostEqual(dt_max, 60.0)
+        self.assertEqual(len(run_max.frames), 3)
 
 
 def _ns_odom(px=1.0, py=2.0, pz=3.0, qx=0.0, qy=0.0, qz=0.0, qw=1.0,
