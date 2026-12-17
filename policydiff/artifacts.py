@@ -215,8 +215,45 @@ def config(path):
             raise ValueError(f"Invalid YAML in {path}") from exc
     if not isinstance(value, dict):
         raise TypeError(f"{path} must contain a configuration mapping")
-    json.dumps(value, allow_nan=False)
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        problem = _json_problem(value) or "contains a value JSON cannot represent"
+        raise ValueError(f"{path} {problem}") from exc
     return value
+
+
+def _json_problem(value, active=frozenset()):
+    """Describe why a loaded config cannot be represented as strict JSON."""
+    if isinstance(value, float):
+        return None if isfinite(value) else f"contains a non-finite number ({value})"
+    if value is None or isinstance(value, (str, int)):
+        return None
+    if isinstance(value, (dict, list)):
+        if id(value) in active:
+            return "contains a self-referencing value (recursive YAML anchor)"
+        active = active | {id(value)}
+        if isinstance(value, dict):
+            for key in value:
+                if not (key is None or isinstance(key, (str, int, float))):
+                    return (
+                        f"contains a key JSON cannot represent ({type(key).__name__} {key}); "
+                        "quote it as a string"
+                    )
+                if isinstance(key, float) and not isfinite(key):
+                    return f"contains a non-finite number ({key})"
+            items = value.values()
+        else:
+            items = value
+        for item in items:
+            problem = _json_problem(item, active)
+            if problem:
+                return problem
+        return None
+    return (
+        f"contains a value JSON cannot represent ({type(value).__name__} {value}); "
+        "quote it as a string"
+    )
 
 
 def discover(source, wanted):
