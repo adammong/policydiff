@@ -251,6 +251,21 @@ def _has_mesh(meshes, key):
     return isinstance(meshes, dict) and (key in meshes or str(key) in meshes)
 
 
+def _valid_mesh(mesh):
+    # Mirrors the mesh payload check in viewer3d.js validGeometry().
+    if not isinstance(mesh, dict):
+        return False
+    vertices, faces = mesh.get("vertices"), mesh.get("faces")
+    return (
+        isinstance(vertices, list)
+        and len(vertices) % 3 == 0
+        and all(_is_finite_number(x) for x in vertices)
+        and isinstance(faces, list)
+        and len(faces) % 3 == 0
+        and all(_is_int(i) and 0 <= i and 3 * i < len(vertices) for i in faces)
+    )
+
+
 def geometry_issues(ep):
     """Collect every kinematics / model geometry problem as Issue instances."""
     from .artifacts import Issue
@@ -342,6 +357,24 @@ def geometry_issues(ep):
                         None,
                     )
                 )
+    if isinstance(meshes, dict):
+        for key, mesh in meshes.items():
+            if not _valid_mesh(mesh):
+                issues.append(
+                    Issue(
+                        "geometry_invalid_mesh",
+                        "error",
+                        f"model.meshes[{key!r}]",
+                        "Invalid mesh vertices or faces",
+                        None,
+                    )
+                )
+    signals = ep.get("signals")
+    actions = (
+        signals[1]
+        if isinstance(signals, list) and len(signals) > 1 and isinstance(signals[1], list)
+        else None
+    )
     valid_joints = []
     if not isinstance(joints, list):
         issues.append(
@@ -376,8 +409,21 @@ def geometry_issues(ep):
                         None,
                     )
                 )
+            if m.get("actionUnit") and (
+                actions is None or joint.get("name") not in actions
+            ):
+                issues.append(
+                    Issue(
+                        "geometry_action_joint_mismatch",
+                        "error",
+                        f"model.joints[{i}]",
+                        "Action heatmaps require matching joint names in actions",
+                        None,
+                    )
+                )
             if (
-                joint.get("unit") not in ("rad", "m")
+                not isinstance(joint.get("name"), str)
+                or joint.get("unit") not in ("rad", "m")
                 or not _is_int(joint.get("column"))
                 or joint["column"] < 0
             ):

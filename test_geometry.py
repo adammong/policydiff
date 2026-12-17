@@ -194,3 +194,147 @@ class Geometry(unittest.TestCase):
                     allow_torchscript=False,
                 )
             )
+
+    def test_geometry_issues_match_viewer_mesh_and_joint_checks(self):
+        from policydiff.geometry import geometry_issues
+
+        urdf = self.root / "mesh.urdf"
+        (self.root / "shape.obj").write_text(
+            "v 0 0 0\nv 0 1 0\nv 0 0 1\nv 1 0 0\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n"
+        )
+        urdf.write_text("""<robot name="r"><link name="base"/><link name="arm">
+        <visual><geometry><mesh filename="shape.obj"/></geometry></visual></link>
+        <joint name="elbow" type="continuous"><parent link="base"/>
+        <child link="arm"/><axis xyz="0 0 1"/></joint></robot>""")
+        run = Run("A")
+        for q in (0.0, 1.0):
+            run.log({"elbow": q}, {"elbow": 0.0})
+        attach_model(run, urdf, [[0.0], [1.0]], action_unit="rad")
+        path = self.root / "mesh.json"
+        save_run(path, run, dt=0.01)
+        ep = json.loads(path.read_text())[0]
+        self.assertEqual(geometry_issues(ep), [])
+        key = ep["model"]["geoms"][0]["mesh"]
+
+        def codes(mutate):
+            bad = copy.deepcopy(ep)
+            mutate(bad)
+            return [i.code for i in geometry_issues(bad)]
+
+        for mutate in (
+            lambda e: e["model"]["meshes"][key]["faces"].append(10**6),
+            lambda e: e["model"]["meshes"][key]["vertices"].pop(),
+            lambda e: e["model"]["meshes"][key]["vertices"].__setitem__(0, "x"),
+            lambda e: e["model"]["meshes"].__setitem__("extra", {"vertices": []}),
+        ):
+            self.assertIn("geometry_invalid_mesh", codes(mutate))
+        self.assertIn(
+            "geometry_invalid_joint",
+            codes(lambda e: e["model"]["joints"][0].__setitem__("name", 3)),
+        )
+        self.assertIn(
+            "geometry_action_joint_mismatch",
+            codes(lambda e: e["model"]["joints"][0].__setitem__("name", "wrist")),
+        )
+        # Without an action unit, joint names need not match action columns.
+        self.assertEqual(
+            codes(
+                lambda e: (
+                    e["model"].__setitem__("actionUnit", None),
+                    e["model"]["joints"][0].__setitem__("name", "wrist"),
+                )
+            ),
+            [],
+        )
+
+    def test_invalid_urdf_mimics_and_names_rejected_consistently(self):
+        from types import SimpleNamespace
+
+        from policydiff import load_model
+        from policydiff.diff import doctor
+
+        run = Run("A")
+        for q in (0.0, 1.0):
+            run.log({"shoulder": q}, {"u": 0.0})
+        trace = self.root / "t.json"
+        save_run(trace, run, dt=0.01)
+        dep = self.root / "deployment.json"
+        dep.write_text('{"joint_names": ["shoulder"], "action_dim": 1}')
+        head = """<robot name="r"><link name="base"/><link name="arm"/><link name="tip"/>
+        <joint name="shoulder" type="continuous"><parent link="base"/>
+        <child link="arm"/><axis xyz="0 0 1"/></joint>"""
+        cases = {
+            "unnamed_mimic": (
+                '<joint type="continuous"><parent link="arm"/><child link="tip"/>'
+                '<mimic joint="shoulder"/></joint>',
+                "missing name",
+            ),
+            "unnamed_fixed": (
+                '<joint type="fixed"><parent link="arm"/><child link="tip"/></joint>',
+                "missing name",
+            ),
+            "no_target": (
+                '<joint name="f" type="continuous"><parent link="arm"/>'
+                '<child link="tip"/><mimic/></joint>',
+                "missing its joint",
+            ),
+            "unknown_target": (
+                '<joint name="f" type="continuous"><parent link="arm"/>'
+                '<child link="tip"/><mimic joint="zzz"/></joint>',
+                "unknown or non-movable",
+            ),
+            "cycle": (
+                '<joint name="f" type="continuous"><parent link="arm"/>'
+                '<child link="tip"/><mimic joint="g"/></joint>'
+                '<link name="end"/><joint name="g" type="continuous">'
+                '<parent link="tip"/><child link="end"/><mimic joint="f"/></joint>',
+                "Cyclic",
+            ),
+        }
+        for name, (tail, message) in cases.items():
+            with self.subTest(name):
+                urdf = self.root / f"{name}.urdf"
+                urdf.write_text(head + tail + "</robot>")
+                with self.assertRaisesRegex(ValueError, message):
+                    load_model(urdf)
+                with self.assertRaisesRegex(ValueError, message):
+                    doctor(
+                        SimpleNamespace(
+                            input=trace,
+                            second=None,
+                            deployment=dep,
+                            robot=urdf,
+                            allow_torchscript=False,
+                        )
+                    )
+
+    def test_cli_model_rejects_malformed_urdf_cleanly(self):
+        import contextlib
+        import io
+        from unittest.mock import patch
+
+        from policydiff.cli import main
+
+        trace = self.root / "pair.json"
+        save(trace, self.a, self.b, dt=0.01)
+        broken = self.root / "broken.urdf"
+        broken.write_text("<robot name='r'><link)")
+        out = self.root / "out"
+        for argv in (
+            ["export", out / "a.html", "--file", trace],
+            ["export-site", out / "site", trace],
+            ["serve", trace, "--no-browser"],
+        ):
+            with self.subTest(argv[0]):
+                stderr = io.StringIO()
+                with (
+                    patch("sys.argv", ["policydiff", *map(str, argv), "--model", str(broken)]),
+                    patch("policydiff.cli.serve") as serve,
+                    contextlib.redirect_stderr(stderr),
+                    self.assertRaises(SystemExit) as exit_,
+                ):
+                    main()
+                self.assertEqual(exit_.exception.code, 2)
+                self.assertIn("Malformed URDF XML", stderr.getvalue())
+                self.assertNotIn("Traceback", stderr.getvalue())
+                serve.assert_not_called()

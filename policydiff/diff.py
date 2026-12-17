@@ -262,16 +262,10 @@ def doctor(args):
             robot = ElementTree.parse(args.robot).getroot()
         except ElementTree.ParseError as exc:
             raise ValueError("Malformed URDF") from exc
-        joints = []
-        for joint in robot.findall("joint"):
-            if joint.get("type") not in ("revolute", "continuous", "prismatic"):
-                continue
-            if joint.find("mimic") is not None:
-                continue
-            name = (joint.get("name") or "").strip()
-            if not name:
-                raise ValueError("Malformed URDF: <joint> missing name")
-            joints.append(name)
+        from .description import urdf_movable_joints
+
+        # Same joint selection as --model binding (mimic joints are derived).
+        joints = urdf_movable_joints(robot)
         if robot.tag != "robot" or not joints or len(joints) != len(set(joints)):
             raise ValueError("Expected URDF with unique movable joints")
         messages.append(f"{len(joints)} movable non-mimic URDF joints")

@@ -101,15 +101,50 @@ def load_model(path, *, packages=None, xacro_args=None):
 _MODEL_MIMICS = weakref.WeakKeyDictionary()
 
 
+MOVABLE_URDF_JOINTS = ("revolute", "continuous", "prismatic")
+
+
+def urdf_movable_joints(robot):
+    """Return movable non-mimic URDF joint names in document order.
+
+    Shared by ``doctor --robot`` and ``load_model`` so both agree on which
+    joints need a state column. Raises ``ValueError`` for unnamed joints and
+    invalid ``<mimic>`` tags.
+    """
+    mimics = _urdf_mimics(robot)
+    return [
+        joint.get("name")
+        for joint in robot.findall("joint")
+        if joint.get("type") in MOVABLE_URDF_JOINTS
+        and joint.get("name") not in mimics
+    ]
+
+
 def _urdf_mimics(robot):
+    joints = robot.findall("joint")
+    for joint in joints:
+        if not (joint.get("name") or "").strip():
+            raise ValueError("Malformed URDF: <joint> missing name")
+    movable = {
+        joint.get("name")
+        for joint in joints
+        if joint.get("type") in MOVABLE_URDF_JOINTS
+    }
     mimics = {}
-    for joint in robot.findall("joint"):
+    for joint in joints:
         mimic = joint.find("mimic")
-        if mimic is None:
+        name = joint.get("name")
+        # MuJoCo only compiles movable joints; a mimic on a fixed joint is inert.
+        if mimic is None or joint.get("type") not in MOVABLE_URDF_JOINTS:
             continue
-        name = (joint.get("name") or "").strip()
-        if not name:
-            continue
+        target = mimic.get("joint")
+        if not (target or "").strip():
+            raise ValueError(f"URDF mimic on joint {name!r} is missing its joint")
+        if target == name or target not in movable:
+            raise ValueError(
+                f"URDF mimic on joint {name!r} references unknown or "
+                f"non-movable joint {target!r}"
+            )
 
         def number(attr, default):
             text = mimic.get(attr)
@@ -127,11 +162,15 @@ def _urdf_mimics(robot):
                 )
             return value
 
-        mimics[name] = (
-            (mimic.get("joint") or "").strip(),
-            number("multiplier", 1.0),
-            number("offset", 0.0),
-        )
+        mimics[name] = (target, number("multiplier", 1.0), number("offset", 0.0))
+    for name in mimics:
+        seen = {name}
+        target = mimics[name][0]
+        while target in mimics:
+            if target in seen:
+                raise ValueError(f"Cyclic URDF mimic chain through joint {name!r}")
+            seen.add(target)
+            target = mimics[target][0]
     return mimics
 
 
