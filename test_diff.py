@@ -120,6 +120,38 @@ class DiffCLI(unittest.TestCase):
         self.trace.write_text(json.dumps(data))
         self.assertTrue(self.call("doctor", self.trace, code=1)["errors"])
 
+    def test_single_episode_dict_and_multi_run_invalid_inputs(self):
+        data = json.loads(self.trace.read_text())
+        single = self.root / "single_episode.json"
+        single.write_text(json.dumps(data[0]))
+        result = self.call("diff", single, "--actions")
+        self.assertEqual(len(result["episodes"]), 1)
+        self.call("doctor", single)
+
+        invalid_dir = Path(__file__).parent / "tests" / "fixtures" / "format" / "invalid"
+        invalid_cases = {
+            "paired_bad_seed_bool.json": "invalid_seed",
+            "paired_bool_frame.json": "non_finite_value",
+            "paired_string_frames.json": "invalid_frames",
+            "paired_string_frame_value.json": "non_finite_value",
+            "paired_duplicate_task_seed.json": "duplicate_episode_key",
+        }
+        for name in invalid_cases:
+            with self.subTest(fixture=name):
+                path = invalid_dir / name
+                self.call("diff", path, "--actions", code=2)
+                doc = self.call("doctor", path, code=1)
+                self.assertTrue(doc["errors"])
+
+        for value in (float("nan"), float("inf")):
+            bad = json.loads(json.dumps(data))
+            bad[0]["runs"][1]["frames"][0][1] = value
+            path = self.root / "nonfinite.json"
+            path.write_text(json.dumps(bad))
+            with self.subTest(value=value):
+                self.call("diff", path, code=2)
+                self.call("doctor", path, code=1)
+
     def test_doctor(self):
         self.call("doctor", self.left)
         dep = self.root / "deployment.json"
