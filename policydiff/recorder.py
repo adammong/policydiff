@@ -103,19 +103,14 @@ def _batch_dict_rows(mapping, num_envs, label):
     keys = sorted(mapping)
     columns = {key: _as_batch(mapping[key], num_envs, f"{label}[{key}]") for key in keys}
     rows = []
-    auto_names = None
     for index in range(num_envs):
-        flat = []
-        names = []
+        row = {}
         for key in keys:
             part = _flatten(_tolist(columns[key][index]))
-            flat.extend(part)
-            if auto_names is None:
-                names.extend(f"{key} {i}" for i in range(len(part)))
-        if auto_names is None:
-            auto_names = names
-        rows.append(flat)
-    return rows, auto_names
+            for i, value in enumerate(part):
+                row[f"{key} {i}"] = value
+        rows.append(row)
+    return rows
 
 
 class Run:
@@ -200,31 +195,29 @@ class BatchedRecorder:
     def active(self):
         return sum(not flag for flag in self._frozen)
 
-    def _format_row(self, row, attr, prefix, auto_names=None):
-        names = getattr(self, attr)
+    def _format_row(self, row, names, prefix):
         raw = _tolist(row)
         if isinstance(raw, dict):
             if not raw:
                 raise ValueError(f"Include {prefix.lower()} signals")
             keys = list(raw)
             if names is None:
-                setattr(self, attr, _validate_names(keys, prefix))
+                names = _validate_names(keys, prefix)
             elif keys != names:
                 raise ValueError(f"{prefix} signal names do not match schema")
-            return raw
+            return {key: float(raw[key]) for key in keys}, names
         values = _flatten(raw)
         if not values:
             raise ValueError(f"Include {prefix.lower()} signals")
         if names is None:
-            names = auto_names if auto_names is not None else [
-                f"{prefix} {i}" for i in range(len(values))
-            ]
-            setattr(self, attr, _validate_names(names, prefix))
+            names = _validate_names(
+                [f"{prefix} {i}" for i in range(len(values))], prefix
+            )
         elif len(values) != len(names):
             raise ValueError(
                 f"Expected {len(names)} {prefix.lower()} values, got {len(values)}"
             )
-        return dict(zip(names, values))
+        return dict(zip(names, values)), names
 
     def log(
         self,
@@ -244,15 +237,13 @@ class BatchedRecorder:
             raise ValueError("Pass at most one of dones, done, or terminated")
         term_mask = masks[0] if masks else None
 
-        state_auto = None
         if isinstance(states, Mapping):
-            state_rows, state_auto = _batch_dict_rows(states, self.num_envs, "state")
+            state_rows = _batch_dict_rows(states, self.num_envs, "state")
         else:
             state_rows = _as_batch(states, self.num_envs, "state")
 
-        action_auto = None
         if isinstance(actions, Mapping):
-            action_rows, action_auto = _batch_dict_rows(actions, self.num_envs, "action")
+            action_rows = _batch_dict_rows(actions, self.num_envs, "action")
         else:
             action_rows = _as_batch(actions, self.num_envs, "action")
 
@@ -277,20 +268,39 @@ class BatchedRecorder:
             else _as_batch(jpegs, self.num_envs, "jpeg")
         )
 
+        state_names = self.state_names
+        action_names = self.action_names
+        pending = []
         for index, seed in enumerate(self.seeds):
             if self._frozen[index]:
                 continue
-            state = self._format_row(state_rows[index], "state_names", "State", state_auto)
-            action = self._format_row(
-                action_rows[index], "action_names", "Action", action_auto
+            state, state_names = self._format_row(state_rows[index], state_names, "State")
+            action, action_names = self._format_row(
+                action_rows[index], action_names, "Action"
             )
+            pending.append(
+                (
+                    index,
+                    seed,
+                    state,
+                    action,
+                    reward_rows[index],
+                    jpeg_rows[index],
+                    term_rows[index],
+                    trunc_rows[index],
+                )
+            )
+
+        self.state_names = state_names
+        self.action_names = action_names
+        for index, seed, state, action, reward, jpeg, terminated, truncated in pending:
             run = self.runs[seed]
-            run.log(state, action, reward_rows[index], jpeg=jpeg_rows[index])
-            if term_rows[index]:
+            run.log(state, action, reward, jpeg=jpeg)
+            if terminated:
                 self._frozen[index] = True
                 self.outcomes[seed] = "Terminated"
                 run.outcome = "Terminated"
-            elif trunc_rows[index]:
+            elif truncated:
                 self._frozen[index] = True
                 self.outcomes[seed] = "Time limit"
                 run.outcome = "Time limit"
@@ -488,8 +498,15 @@ def record_vector_gym(
         # VectorEnv(copy=False) can overwrite the current observation during step.
         recorded_obs = deepcopy(obs)
         actions = predict(obs)
+        recorded_actions = deepcopy(actions)
         nxt, rewards, terminated, truncated, _ = env.step(actions)
-        recorder.log(recorded_obs, actions, rewards, terminated=terminated, truncated=truncated)
+        recorder.log(
+            recorded_obs,
+            recorded_actions,
+            rewards,
+            terminated=terminated,
+            truncated=truncated,
+        )
         obs = nxt
     return recorder.runs
 
