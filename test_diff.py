@@ -30,6 +30,8 @@ from policydiff.artifacts import (
 )
 from policydiff.cli import main
 
+HAS_YAML = importlib.util.find_spec("yaml") is not None
+
 
 class DiffCLI(unittest.TestCase):
     def setUp(self):
@@ -247,11 +249,19 @@ class DiffCLI(unittest.TestCase):
         self.assertIn("invalid_config_field", codes)
         self.assertIn("deployment_mismatch", codes)
 
+        json_bad = self.root / "broken.json"
+        json_bad.write_text("{")
+        result = self.call("doctor", self.left, "--deployment", json_bad, code=1)
+        self.assertIn(
+            "config_parse_error", [issue["code"] for issue in result["issues"]]
+        )
         yaml_bad = self.root / "bad.yaml"
         yaml_bad.write_text("control_hz: [unclosed\n")
         result = self.call("doctor", self.left, "--deployment", yaml_bad, code=1)
+        # Without the yaml extra the file cannot be parsed at all.
         self.assertIn(
-            "config_parse_error", [issue["code"] for issue in result["issues"]]
+            "config_parse_error" if HAS_YAML else "config_dependency_missing",
+            [issue["code"] for issue in result["issues"]],
         )
         result = self.call(
             "doctor", self.left, "--deployment", self.root / "missing.json", code=1
@@ -368,12 +378,16 @@ class DiffCLI(unittest.TestCase):
         self.assertIn("Seed 0 action_dim differs from trace (1)", result["errors"])
         self.assertIn("1 valid episode(s)", result["checks"])
 
+        # YAML parsing needs the optional extra; without it every YAML file
+        # must surface as a coded dependency error instead.
+        missing = "config_dependency_missing"
         cases = {
             "missing.json": (None, "config_io_error"),
             "broken.json": ("{", "config_parse_error"),
-            "bad.yaml": ("control_hz: [unclosed\n", "config_parse_error"),
-            "nan.yaml": ("control_hz: .nan\n", "invalid_config"),
+            "nan.json": ('{"control_hz": NaN}', "invalid_config"),
             "list.json": ("[1, 2]", "invalid_config"),
+            "bad.yaml": ("control_hz: [unclosed\n", "config_parse_error" if HAS_YAML else missing),
+            "nan.yaml": ("control_hz: .nan\n", "invalid_config" if HAS_YAML else missing),
         }
         for name, (text, code) in cases.items():
             with self.subTest(name):
