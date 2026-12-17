@@ -3469,6 +3469,119 @@ class LogAdapterRegressionTests(unittest.TestCase):
             for message in messages
         ))
 
+    def _tf_events(self, late_frame_ms):
+        ms = 10**6
+        events = [
+            (0, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[1.0])),
+            (0, '/tf', 'TFMessage', _ns_tf(('base', (0.0, 0.0, 0.0), (0, 0, 0, 1)))),
+            (late_frame_ms * ms, '/tf', 'TFMessage', _ns_tf(
+                ('arm', (0.5, 0.0, 0.0), (0, 0, 0, 1)))),
+        ]
+        for i in range(11):
+            events.append((100 * i * ms, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[float(i)], velocity=[], effort=[])))
+        return events
+
+    def test_slightly_late_tf_frame_is_kept_without_warning(self):
+        # A second TF publisher starting 20 ms after the others (2% of a 1 s
+        # recording) is startup jitter: keep the frame, don't drop it.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            run, dt = merge_topic_streams(
+                self._tf_events(20),
+                state=['/joint_states:position', '/tf:translation'],
+                action='/cmd:data',
+            )
+        self.assertAlmostEqual(dt, 0.1)
+        self.assertIn('arm.translation.x', run.schema[0])
+        self.assertIn('base.translation.x', run.schema[0])
+        self.assertEqual(len(run.frames), 10)
+        self.assertFalse(any('late-joining' in str(item.message) for item in caught))
+
+    def test_late_tf_frame_rate_hz_and_explicit_frames(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            run, dt = merge_topic_streams(
+                self._tf_events(800),
+                state=['/joint_states:position', '/tf:translation'],
+                action='/cmd:data',
+                rate_hz=10,
+            )
+        self.assertAlmostEqual(dt, 0.1)
+        self.assertEqual(len(run.frames), 11)
+        self.assertNotIn('arm.translation.x', run.schema[0])
+        self.assertTrue(any(
+            'late-joining' in str(item.message) and "'arm'" in str(item.message)
+            for item in caught
+        ))
+
+        # Explicitly requested frames are always required (no warning, no drop).
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            run, _ = merge_topic_streams(
+                self._tf_events(800),
+                state=[
+                    '/joint_states:position',
+                    {'topic': '/tf', 'field': 'translation', 'frames': ['base', 'arm']},
+                ],
+                action='/cmd:data',
+            )
+        self.assertIn('arm.translation.x', run.schema[0])
+        self.assertEqual(len(run.frames), 3)
+        self.assertFalse(any('late-joining' in str(item.message) for item in caught))
+
+    def test_tf_nonfinite_value_names_frame(self):
+        events = self._tf_events(20)
+        events.append((300 * 10**6, '/tf', 'TFMessage', _ns_tf(
+            ('arm', (float('nan'), 0.0, 0.0), (0, 0, 0, 1)))))
+        with self.assertRaisesRegex(ValueError, r"Non-finite.*'/tf'.*frame 'arm'"):
+            merge_topic_streams(
+                events,
+                state=['/joint_states:position', '/tf:translation'],
+                action='/cmd:data',
+            )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec('pyarrow') and importlib.util.find_spec('numpy'),
+        'logs extra',
+    )
+    def test_lerobot_float32_timestamps_end_to_end_pairing(self):
+        import numpy as np
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        root = self.path.parent / 'lerobot_f32'
+        (root / 'meta').mkdir(parents=True)
+        (root / 'data' / 'chunk-000').mkdir(parents=True)
+        (root / 'meta' / 'info.json').write_text(json.dumps({
+            'codebase_version': 'v2.1',
+            'chunks_size': 1000,
+            'fps': 30,
+            'data_path': 'data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet',
+        }), encoding='utf8')
+        lengths = {0: 10, 1: 97}
+        (root / 'meta' / 'episodes.jsonl').write_text(
+            ''.join(f'{{"episode_index": {ep}, "length": {n}}}\n' for ep, n in lengths.items()),
+            encoding='utf8',
+        )
+        for ep, n in lengths.items():
+            ts = np.arange(n, dtype=np.float32) / np.float32(30)
+            pq.write_table(pa.table({
+                'episode_index': pa.array([ep] * n, pa.int64()),
+                'frame_index': pa.array(list(range(n)), pa.int64()),
+                'timestamp': pa.array(ts, pa.float32()),
+                'observation.state': [[float(i)] for i in range(n)],
+                'action': [[0.0] for _ in range(n)],
+            }), root / 'data' / 'chunk-000' / f'episode_{ep:06d}.parquet')
+
+        run_a, dt_a = lerobot(root, 0, 'A')
+        run_b, dt_b = lerobot(root, 1, 'B')
+        self.assertEqual(dt_a, 1.0 / 30.0)
+        self.assertEqual(dt_b, 1.0 / 30.0)
+        out = self.path.with_name('lerobot_pair.json')
+        save(out, run_a, run_b, dt=dt_a)
+        self.assertTrue(out.is_file())
+
     def test_clock_topic_and_rate_hz_are_mutually_exclusive(self):
         ms = 10**6
         events = [
@@ -3612,6 +3725,14 @@ class LogAdapterRegressionTests(unittest.TestCase):
             f['data']['demo_0']['actions'][2, 1] = np.inf
         with self.assertRaisesRegex(ValueError, r"Non-finite.*action dataset 'actions'.*frame 2"):
             hdf5(path, 'NanAction', demo='demo_0', obs_keys=['contact'], dt=0.1)
+
+        with h5py.File(path, 'a') as f:
+            f['data']['demo_0']['actions'][2, 1] = 0.0
+            f['data']['demo_0'].create_dataset(
+                'rewards', data=np.array([0.0, 1.0, np.nan, 0.0])
+            )
+        with self.assertRaisesRegex(ValueError, r"Non-finite.*rewards dataset 'rewards'.*frame 2"):
+            hdf5(path, 'NanReward', demo='demo_0', obs_keys=['contact'], dt=0.1)
 
 
 class PolicyRunnerEdgeCaseTests(unittest.TestCase):

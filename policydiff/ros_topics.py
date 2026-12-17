@@ -855,6 +855,12 @@ def _discover_tf_frames(
     return tuple(sorted(discovered))
 
 
+# Auto-discovered TF child frames first seen within this fraction of the
+# recording (measured from when every other stream is ready) are still
+# required; later ones are excluded with a warning instead of truncating.
+_TF_LATE_FRAME_GRACE_FRACTION = 0.05
+
+
 def _tf_auto_frame_first_seen(
     spec: TopicSpec, events: list[tuple[int, str, str, Any]]
 ) -> dict[str, int] | None:
@@ -1025,16 +1031,24 @@ def merge_topic_streams(
             rate_hz=rate_hz,
         )
         if first_ready_ns is not None:
+            # Frames that join shortly after the other streams are ready (e.g. a
+            # second TF publisher starting a few ms later) are kept: waiting for
+            # them costs only a sliver of the recording, while dropping them
+            # would make the signal set depend on startup jitter and break
+            # pairing across recordings. Only frames that would truncate a
+            # meaningful share of the recording are excluded.
+            span_ns = max(sorted_events[-1][0] - first_ready_ns, 0)
+            cutoff_ns = first_ready_ns + span_ns * _TF_LATE_FRAME_GRACE_FRACTION
             for idx, first_seen in auto_tf_frames.items():
                 late = {
                     frame: t_ns
                     for frame, t_ns in first_seen.items()
-                    if t_ns > first_ready_ns
+                    if t_ns > cutoff_ns
                 }
                 if not late:
                     continue
                 trackers[idx].tf_required_frames = tuple(
-                    sorted(frame for frame, t_ns in first_seen.items() if t_ns <= first_ready_ns)
+                    sorted(frame for frame, t_ns in first_seen.items() if t_ns <= cutoff_ns)
                 )
                 details = ", ".join(
                     f"{frame!r} (first seen at {t_ns / 1e9:.6g}s)"

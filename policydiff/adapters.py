@@ -1610,19 +1610,12 @@ def _ros2_mcap(
     rate_hz=None,
     clock_topic=None,
 ):
+    """Implementation of :func:`ros2_mcap` (which wraps MCAP format errors)."""
     if clock_topic is not None and rate_hz is not None:
         raise ValueError(
             "Pass either 'rate_hz' or 'clock_topic', not both; "
             "rate_hz samples a fixed grid while clock_topic uses message timestamps"
         )
-    """Read ROS 2 MCAP logs using MCAP log time.
-
-    By default, reads CDR JointState packets with effort measurements on
-    ``topic`` via the registered ``ros2_mcap`` adapter (optionally applying a
-    :class:`FieldMapping`). Supply ``state`` and ``action`` topic/field
-    mappings to read arbitrary supported ROS 2 topics onto a synchronized
-    clock.
-    """
     if state is not None or action is not None:
         if mapping is not None:
             raise ValueError("Pass either 'mapping' or 'state'/'action', not both")
