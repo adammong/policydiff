@@ -705,6 +705,107 @@ class Features(unittest.TestCase):
         with self.assertRaises(ValueError):
             render(episodes="arm", demos=False)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for JS unit checks")
+    def test_viewer_javascript_validation_and_joint_picking(self):
+        root = Path(policydiff.__file__).parent
+        app = (root / "app.js").read_text(encoding="utf8")
+        viewer = (root / "viewer3d.js").read_text(encoding="utf8")
+
+        def extract(text, name):
+            marker = f"function {name}("
+            start = text.index(marker)
+            i = text.index("{", start)
+            depth = 0
+            for j in range(i, len(text)):
+                if text[j] == "{":
+                    depth += 1
+                elif text[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return text[start : j + 1]
+            self.fail(f"unbalanced braces in {name}")
+
+        script = "\n".join(
+            [
+                "const assert = require('assert');",
+                extract(viewer, "validGeometry"),
+                extract(viewer, "pickJoint"),
+                extract(app, "validRig"),
+                extract(app, "validateEpisodes"),
+                """
+const clone = x => JSON.parse(JSON.stringify(x));
+const model = {
+  bodies: 2,
+  parents: [0, 0],
+  geoms: [{body: 1, kind: 'box', pos: [0, 0, 0], quat: [1, 0, 0, 0], size: [1, 1, 1], color: [1, 1, 1, 1]}],
+  meshes: {},
+  joints: [{name: 'j', body: 1, unit: 'rad', column: 0}],
+};
+const pose = [0, 0, 0, 1, 0, 0, 0];
+const motion = {poses: [[pose, pose], [pose, pose]], qpos: [[0], [0]]};
+const run = {frames: [[], []], motion};
+const valid = {signals: [['s'], ['a']], runs: [clone(run), clone(run)], model};
+assert.strictEqual(validGeometry(valid), true);
+assert.strictEqual(validGeometry(null), false);
+for (const mutate of [
+  g => { delete g.model.meshes; },
+  g => { g.model.meshes = null; },
+  g => { g.model.meshes = []; },
+  g => { delete g.runs[0].motion; },
+  g => { g.runs[0].motion = null; },
+  g => { g.runs[0].motion = 'bad'; },
+  g => { g.runs[0].motion = {}; },
+  g => { g.runs[0].motion.poses = 'bad'; },
+  g => { g.runs[0] = null; },
+]) {
+  const bad = clone(valid);
+  mutate(bad);
+  assert.strictEqual(validGeometry(bad), false, mutate.toString());
+}
+const joints = [{body: 1}, {body: 1}, {body: 2}];
+const series = [
+  {arr: [1, 5], max: 5},
+  {arr: [2, 9], max: 9},
+  {arr: [100], max: 100},
+];
+assert.strictEqual(pickJoint(joints, series, 1, 0), 1);
+assert.strictEqual(pickJoint(joints, series, 1, 1), 1);
+assert.strictEqual(pickJoint(joints, series, 3, 0), -1);
+const tiedJoints = [{body: 1}, {body: 1}];
+const tiedSeries = [
+  {arr: [1, 7], max: 7},
+  {arr: [3, 2], max: 7},
+];
+assert.strictEqual(pickJoint(tiedJoints, tiedSeries, 1, 0), 1);
+assert.strictEqual(pickJoint(tiedJoints, tiedSeries, 1, 1), 0);
+const row = Array(35).fill(0);
+row[15] = row[16] = row[17] = null;
+const longName = 'huggingface/org/checkpoint-' + 'x'.repeat(60);
+assert.ok(longName.length > 60);
+const legacyRun = {name: longName, source: 's', outcome: 'o', score: 1, frames: [row.slice(), row.slice()]};
+const legacy = {seed: 0, dt: 0.1, runs: [legacyRun, {...legacyRun, name: 'B'}]};
+assert.strictEqual(validateEpisodes([legacy])[0].runs[0].name, longName);
+const genericRow = [1, 0, 0, null];
+const genericRun = {name: 'A', source: 's', outcome: 'o', score: 1, frames: [genericRow.slice(), genericRow.slice()]};
+const generic = {task: 'T', signals: [['state'], ['act']], seed: 0, dt: 0.1, runs: [genericRun, {...genericRun, name: 'B'}]};
+assert.strictEqual(validateEpisodes([generic]).length, 1);
+for (const signals of [[['', 'state'], ['act']], [['state'], ['']]]) {
+  const bad = {...generic, signals};
+  assert.throws(() => validateEpisodes([bad]), /Invalid trace/);
+}
+console.log('js assertions ok');
+""",
+            ]
+        )
+        proc = subprocess.run(
+            [shutil.which("node"), "-"],
+            input=script,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("js assertions ok", proc.stdout)
+
     def test_render_site(self):
         root = Path(policydiff.__file__).parent
         base = self.path.parent

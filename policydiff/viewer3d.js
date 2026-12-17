@@ -176,7 +176,7 @@ const modelView = (() => {
       const row = $('heatList').children[i],
         v = series[i].arr[idx];
       const cursor = row.querySelector('i');
-      cursor.style.left = (100 * idx) / common + '%';
+      cursor.style.left = (100 * idx) / Math.max(1, common) + '%';
       cursor.hidden = v == null;
       row.querySelector('output').textContent =
         v == null ? '—' : num(v) + ' ' + joints[i].unit;
@@ -268,7 +268,7 @@ const modelView = (() => {
       if (!hit) return;
       let body = parts.find((p) => p.obj === hit.object).body;
       while (body > 0) {
-        const n = joints.findIndex((j) => j.body === body);
+        const n = pickJoint(joints, series, body, Math.min(idx, common));
         if (n >= 0) {
           if (!heat) {
             heat = true;
@@ -531,9 +531,36 @@ const modelView = (() => {
   return { prepare, paint, release, updateHeat };
 })();
 
+function pickJoint(joints, series, body, at) {
+  let best = -1,
+    bestPeak = -Infinity,
+    bestNow = -Infinity;
+  for (let i = 0; i < joints.length; i++) {
+    if (joints[i].body !== body) continue;
+    const s = series[i],
+      peak = Number.isFinite(s?.max) ? s.max : 0,
+      now =
+        s && at >= 0 && at < s.arr.length && Number.isFinite(s.arr[at])
+          ? s.arr[at]
+          : 0;
+    if (peak > bestPeak || (peak === bestPeak && now > bestNow)) {
+      best = i;
+      bestPeak = peak;
+      bestNow = now;
+    }
+  }
+  return best;
+}
+
 function validGeometry(e) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) return false;
   const m = e.model;
   if (!m) return true;
+  if (typeof m !== 'object' || Array.isArray(m)) return false;
+  const meshes = m.meshes;
+  if (!meshes || typeof meshes !== 'object' || Array.isArray(meshes))
+    return false;
+  if (!Array.isArray(e.runs)) return false;
   const vec = (a, n) =>
     Array.isArray(a) && a.length === n && a.every(Number.isFinite);
   const body = (b) => Number.isInteger(b) && b >= 1 && b < m.bodies;
@@ -557,12 +584,16 @@ function validGeometry(e) {
         (['box', 'sphere', 'capsule', 'cylinder', 'ellipsoid'].includes(
           g.kind,
         ) ||
-          (g.kind === 'mesh' && Object.hasOwn(m.meshes, g.mesh))),
+          (g.kind === 'mesh' && Object.hasOwn(meshes, g.mesh))),
     ) &&
-    Object.values(m.meshes).every(
+    Object.values(meshes).every(
       (g) =>
+        g &&
+        typeof g === 'object' &&
+        Array.isArray(g.vertices) &&
         g.vertices.length % 3 === 0 &&
         vec(g.vertices, g.vertices.length) &&
+        Array.isArray(g.faces) &&
         g.faces.length % 3 === 0 &&
         g.faces.every(
           (i) => Number.isInteger(i) && i >= 0 && 3 * i < g.vertices.length,
@@ -580,13 +611,21 @@ function validGeometry(e) {
     ) &&
     e.runs.every(
       (r) =>
+        r &&
+        typeof r === 'object' &&
+        r.motion &&
+        typeof r.motion === 'object' &&
+        Array.isArray(r.frames) &&
+        Array.isArray(r.motion.poses) &&
         r.motion.poses.length === r.frames.length &&
         r.motion.poses.every(
-          (p) => p.length === m.bodies && p.every((b) => vec(b, 7)),
+          (p) => Array.isArray(p) && p.length === m.bodies && p.every((b) => vec(b, 7)),
         ) &&
+        Array.isArray(r.motion.qpos) &&
         r.motion.qpos.length === r.frames.length &&
         r.motion.qpos.every(
           (q) =>
+            Array.isArray(q) &&
             q.every(Number.isFinite) &&
             m.joints.every((j) => j.column < q.length),
         ),
