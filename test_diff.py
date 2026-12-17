@@ -44,19 +44,20 @@ class DiffCLI(unittest.TestCase):
             )
 
     def call(self, *args, code=0):
-        stdout = io.StringIO()
+        stdout, stderr = io.StringIO(), io.StringIO()
         with (
             patch("sys.argv", ["policydiff", *map(str, args), "--json"]),
             contextlib.redirect_stdout(stdout),
-            contextlib.redirect_stderr(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
         ):
             try:
                 status = main()
             except SystemExit as e:
                 status = e.code
         self.assertEqual(status, code)
-        if code != 2:
-            return json.loads(stdout.getvalue())
+        if code == 2:
+            return stderr.getvalue()
+        return json.loads(stdout.getvalue())
 
     def test_demo(self):
         result = self.call("diff", "--stat", "--failures-only")
@@ -159,26 +160,52 @@ class DiffCLI(unittest.TestCase):
         spec = self.root / "spec.json"
         for metric in (True, 123, None):
             spec.write_text(json.dumps({"tests": [{"metric": metric, "max": 2}]}))
-            self.call("test", spec, self.trace, code=2)
+            err = self.call("test", spec, self.trace, code=2)
+            self.assertIn("Test metric must be a string", err)
 
     def test_suite_requires_signal(self):
         spec = self.root / "spec.json"
         spec.write_text(json.dumps({"tests": [{"metric": "actions.mae", "max": 2}]}))
-        self.call("test", spec, self.trace, code=2)
+        err = self.call("test", spec, self.trace, code=2)
+        self.assertIn("Specify a signal for signal metrics", err)
 
     def test_suite_rejects_unknown_signal(self):
         spec = self.root / "spec.json"
         spec.write_text(
             json.dumps({"tests": [{"metric": "actions.mae", "signal": "nope", "max": 2}]})
         )
-        self.call("test", spec, self.trace, code=2)
+        err = self.call("test", spec, self.trace, code=2)
+        self.assertIn("Unknown actions signal 'nope'", err)
 
     @unittest.skipUnless(importlib.util.find_spec("yaml"), "yaml extra")
     def test_suite_rejects_non_finite_bounds(self):
         spec = self.root / "spec.yaml"
-        for bound in (".nan", ".inf", "-.inf"):
+        for bound, shown in ((".nan", "nan"), (".inf", "inf"), ("-.inf", "-inf")):
             spec.write_text(f"tests:\n  - metric: return\n    max: {bound}\n")
-            self.call("test", spec, self.trace, code=2)
+            err = self.call("test", spec, self.trace, code=2)
+            self.assertIn(f"{spec} contains a non-finite number ({shown})", err)
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "yaml extra")
+    def test_suite_rejects_yaml_date(self):
+        spec = self.root / "spec.yaml"
+        spec.write_text("tests:\n  - name: 2024-01-01\n    metric: return\n    max: 1\n")
+        err = self.call("test", spec, self.trace, code=2)
+        self.assertIn(
+            f"{spec} contains a value JSON cannot represent (date 2024-01-01); "
+            "quote it as a string",
+            err,
+        )
+        self.assertNotIn("non-finite", err)
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "yaml extra")
+    def test_suite_rejects_self_referencing_yaml_anchor(self):
+        spec = self.root / "spec.yaml"
+        spec.write_text("tests: &loop\n  - *loop\n")
+        err = self.call("test", spec, self.trace, code=2)
+        self.assertIn(
+            f"{spec} contains a self-referencing value (recursive YAML anchor)", err
+        )
+        self.assertNotIn("non-finite", err)
 
     def test_html_extension_validated_before_output(self):
         out = self.root / "report.txt"
