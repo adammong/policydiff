@@ -18,18 +18,32 @@ from .artifacts import (
     discover,
     onnx_interface,
     paired,
+    read_json,
     weights,
 )
 
 KINDS = {"trace", "config", "weights"}
-DELTA_EPSILON = 1e-9
+DELTA_DIGITS = 9
+DELTA_EPSILON = 10.0**-DELTA_DIGITS
+# Normalized signals whose RMS deviation is below this fraction of their peak
+# magnitude are treated as constant (floating-point noise, not variation).
+RELATIVE_NOISE = 1e-12
 
 
 def score_delta(baseline, candidate):
+    """Return candidate - baseline with float noise suppressed.
+
+    Deltas within DELTA_EPSILON become exactly 0.0, and the rest are rounded to
+    DELTA_DIGITS, so `check`, `test` and `diff` (including --failures-only and
+    the summary counts) all agree on the sign. Any delta larger than the
+    epsilon keeps a nonzero rounded value, so no "-0.0" regression is shown.
+    """
     delta = candidate - baseline
     if not math.isfinite(delta):
         raise ValueError("Score delta overflows the finite range")
-    return 0.0 if abs(delta) <= DELTA_EPSILON else delta
+    if abs(delta) <= DELTA_EPSILON:
+        return 0.0
+    return round(delta, DELTA_DIGITS)
 
 
 def _finite_or_max(value):
@@ -54,15 +68,9 @@ def _safe_mean(values):
 
 
 def _safe_rms(values):
-    if not values:
-        return 0.0
-    try:
-        result = math.sqrt(fmean(v * v for v in values))
-        if math.isfinite(result):
-            return result
-    except OverflowError:
-        pass
-    scale = max(abs(v) for v in values)
+    # Always scale before squaring: v * v overflows above ~1e154 and
+    # underflows to 0.0 below ~1e-162, which would make rmse < mae.
+    scale = max((abs(v) for v in values), default=0.0)
     if not scale:
         return 0.0
     scaled = math.sqrt(
@@ -84,18 +92,23 @@ def _differences(x, y):
     ]
 
 
+def _normalized(values):
+    # Correlation is scale invariant, so normalize each signal by its own peak;
+    # a shared scale would underflow a tiny signal compared with a huge one.
+    scale = max((abs(v) for v in values), default=0.0)
+    return [v / scale for v in values] if scale else None
+
+
 def _correlation(x, y):
-    scale = max([*(abs(v) for v in x), *(abs(v) for v in y), 0.0])
-    if not scale:
+    xs, ys = _normalized(x), _normalized(y)
+    if xs is None or ys is None:
         return None
-    xs = [v / scale for v in x]
-    ys = [v / scale for v in y]
     mx, my = fmean(xs), fmean(ys)
     dx = [v - mx for v in xs]
     dy = [v - my for v in ys]
     xx = math.fsum(v * v for v in dx)
     yy = math.fsum(v * v for v in dy)
-    tolerance = len(x) * 1e-24
+    tolerance = len(x) * RELATIVE_NOISE**2
     if xx <= tolerance or yy <= tolerance:
         return None
     xy = math.fsum(u * v for u, v in zip(dx, dy))
@@ -187,19 +200,17 @@ def signal_stats(ep, observations, same_input, frequency=False):
             def dominant(values):
                 if len(values) < 4 or min(values) == max(values):
                     return None
-                scale = max(abs(v) for v in values)
-                if not scale:
-                    return None
-                normalized = [v / scale for v in values]
-                centered = [v - fmean(normalized) for v in normalized]
+                normalized = np.array(_normalized(values))
                 spectrum = np.abs(
                     np.fft.rfft(
-                        np.array(centered) * np.hanning(len(values))
+                        (normalized - normalized.mean()) * np.hanning(len(values))
                     )
                 )
-                if not spectrum.size or not np.isfinite(spectrum).all():
+                # A Hanning window zeroes both endpoints, so short boundary
+                # signals such as [1, 0, 0, -1] can leave no non-DC power.
+                if spectrum.size < 2 or not np.isfinite(spectrum).all():
                     return None
-                if not np.any(spectrum > 0):
+                if spectrum[1:].max() <= len(values) * RELATIVE_NOISE:
                     return None
                 return (int(np.argmax(spectrum[1:])) + 1) / (len(values) * ep["dt"])
 
@@ -264,7 +275,7 @@ def compare(args):
                 "b": b["name"],
                 "a_return": a["score"],
                 "b_return": b["score"],
-                "delta": round(delta, 9),
+                "delta": delta,
                 "a_steps": len(a["frames"]),
                 "b_steps": len(b["frames"]),
             }
@@ -427,8 +438,8 @@ def doctor(args):
         if has_a != has_b:
             errors.append("Only one input contains a trace file")
         elif has_a and has_b:
-            data_a = json.loads(files["trace"].read_text(encoding="utf8"))
-            data_b = json.loads(second_files["trace"].read_text(encoding="utf8"))
+            data_a = read_json(files["trace"])
+            data_b = read_json(second_files["trace"])
             found = check_pair(data_a, data_b)
             for issue in found:
                 item = issue.to_dict()
@@ -441,7 +452,7 @@ def doctor(args):
             if not any(i.severity == "error" for i in found):
                 messages.append(f"{len(list_a)} valid paired episode(s)")
     elif "trace" in files:
-        data = json.loads(files["trace"].read_text(encoding="utf8"))
+        data = read_json(files["trace"])
         eps_list = [data] if isinstance(data, dict) else data
         found = check(eps_list)
         for issue in found:
@@ -539,6 +550,7 @@ def register(cmd):
         "json": "Machine-readable output",
         "visual": "Launch browser report",
         "no_browser": "Disable browser launch",
+        "no_demos": "Skip embedding built-in demos in HTML reports",
     }.items():
         d.add_argument(
             "--" + flag.replace("_", "-"), action="store_true", help=helptext
@@ -631,6 +643,8 @@ def run(args):
         raise ValueError("Remove --stat for signal metrics")
     if args.json and args.visual:
         raise ValueError("Use --html with --json instead of --visual")
+    if args.html and args.html.suffix.lower() != ".html":
+        raise ValueError("Use an .html output path")
     data, eps = compare(args)
     text = terminal(data)
     print(json.dumps(data, indent=2, allow_nan=False) if args.json else text)
@@ -687,7 +701,9 @@ def run(args):
                     + block
                     + "</details>"
                 )
-            html = render(episodes=eps).replace(
+            html = render(
+                episodes=eps, demos=not getattr(args, "no_demos", False)
+            ).replace(
                 "<main>",
                 '<main><details id="diffReport"><summary style="cursor:pointer;padding-top:16px">Comparison report</summary>'
                 + block
@@ -700,8 +716,6 @@ def run(args):
                 + block
             )
         if args.html:
-            if args.html.suffix.lower() != ".html":
-                raise ValueError("Use an .html output path")
             args.html.write_text(html, encoding="utf8")
         if args.visual:
             serve(html, args.port, not args.no_browser)

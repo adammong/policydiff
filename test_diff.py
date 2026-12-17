@@ -1,5 +1,6 @@
 from collections import OrderedDict
 import contextlib
+import gzip
 import importlib.util
 import io
 import json
@@ -18,7 +19,15 @@ from policydiff.adapters import (
     onnx_same_input as adapter_onnx_same_input,
 )
 from policydiff.adapters import TorchScriptRunner, torchscript_runner
-from policydiff.artifacts import _unwrap_state_dict, config_diff, is_torchscript, weights
+from policydiff.artifacts import (
+    _unwrap_state_dict,
+    config,
+    config_diff,
+    discover,
+    is_torchscript,
+    read_json,
+    weights,
+)
 from policydiff.cli import main
 
 
@@ -44,19 +53,20 @@ class DiffCLI(unittest.TestCase):
             )
 
     def call(self, *args, code=0):
-        stdout = io.StringIO()
+        stdout, stderr = io.StringIO(), io.StringIO()
         with (
             patch("sys.argv", ["policydiff", *map(str, args), "--json"]),
             contextlib.redirect_stdout(stdout),
-            contextlib.redirect_stderr(io.StringIO()),
+            contextlib.redirect_stderr(stderr),
         ):
             try:
                 status = main()
             except SystemExit as e:
                 status = e.code
         self.assertEqual(status, code)
-        if code != 2:
-            return json.loads(stdout.getvalue())
+        if code == 2:
+            return stderr.getvalue()
+        return json.loads(stdout.getvalue())
 
     def call_check(self, path, *args, code=0):
         stdout = io.StringIO()
@@ -135,6 +145,38 @@ class DiffCLI(unittest.TestCase):
         self.trace.write_text(json.dumps(data))
         self.assertTrue(self.call("doctor", self.trace, code=1)["errors"])
 
+    def test_single_episode_dict_and_multi_run_invalid_inputs(self):
+        data = json.loads(self.trace.read_text())
+        single = self.root / "single_episode.json"
+        single.write_text(json.dumps(data[0]))
+        result = self.call("diff", single, "--actions")
+        self.assertEqual(len(result["episodes"]), 1)
+        self.call("doctor", single)
+
+        invalid_dir = Path(__file__).parent / "tests" / "fixtures" / "format" / "invalid"
+        invalid_cases = {
+            "paired_bad_seed_bool.json": "invalid_seed",
+            "paired_bool_frame.json": "non_finite_value",
+            "paired_string_frames.json": "invalid_frames",
+            "paired_string_frame_value.json": "non_finite_value",
+            "paired_duplicate_task_seed.json": "duplicate_episode_key",
+        }
+        for name in invalid_cases:
+            with self.subTest(fixture=name):
+                path = invalid_dir / name
+                self.call("diff", path, "--actions", code=2)
+                doc = self.call("doctor", path, code=1)
+                self.assertTrue(doc["errors"])
+
+        for value in (float("nan"), float("inf")):
+            bad = json.loads(json.dumps(data))
+            bad[0]["runs"][1]["frames"][0][1] = value
+            path = self.root / "nonfinite.json"
+            path.write_text(json.dumps(bad))
+            with self.subTest(value=value):
+                self.call("diff", path, code=2)
+                self.call("doctor", path, code=1)
+
     def test_doctor(self):
         self.call("doctor", self.left)
         dep = self.root / "deployment.json"
@@ -170,6 +212,195 @@ class DiffCLI(unittest.TestCase):
         spec.write_text('{"tests":[{"metric":"bogus","max":2}]}')
         self.call("test", spec, self.trace, code=2)
 
+    def test_gzip_inputs_all_commands(self):
+        gz = self.root / "pair.json.gz"
+        gz.write_bytes(gzip.compress(self.trace.read_bytes()))
+        self.assertEqual(self.call("diff", gz), self.call("diff", self.trace))
+        self.assertEqual(self.call("doctor", gz)["errors"], [])
+        spec = self.root / "spec.json"
+        spec.write_text(
+            json.dumps(
+                {
+                    "tests": [
+                        {"metric": "observations.rmse", "signal": "q", "max": 2}
+                    ]
+                }
+            )
+        )
+        self.assertTrue(self.call("test", spec, gz)[0]["passed"])
+
+        left, right = self.root / "gz_a", self.root / "gz_b"
+        left.mkdir()
+        right.mkdir()
+        save_run(left / "trace.json.gz", self.a, dt=0.01)
+        save_run(right / "trace.json.gz", self.b, dt=0.01)
+        self.assertEqual(self.call("diff", left, right)["episodes"][0]["delta"], -20)
+
+        def run_cli(*args):
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                patch("sys.argv", ["policydiff", *map(str, args)]),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                try:
+                    status = main()
+                except SystemExit as exc:
+                    status = exc.code
+            return status, out.getvalue(), err.getvalue()
+
+        status, out, err = run_cli("check", gz, "--tolerance", "100")
+        self.assertEqual(status, 0, err)
+        self.assertFalse(json.loads(out)[0]["regression"])
+        status, _, err = run_cli("check", gz)
+        self.assertEqual(status, 1, err)
+
+        exported = self.root / "gz.html"
+        status, _, err = run_cli(
+            "export", exported, "--file", gz, "--no-demos"
+        )
+        self.assertIn(status, (None, 0), err)
+        self.assertIn('"name": "base"', exported.read_text(encoding="utf8"))
+
+        site = self.root / "gz_site"
+        status, _, err = run_cli("export-site", site, "--no-demos", gz)
+        self.assertIn(status, (None, 0), err)
+        self.assertEqual(
+            json.loads((site / "initial.json").read_text(encoding="utf8")),
+            json.loads(self.trace.read_text()),
+        )
+
+        with patch("policydiff.cli.serve") as serve:
+            status, _, err = run_cli("serve", gz, "--no-browser")
+            self.assertIn(status, (None, 0), err)
+            serve.assert_called_once()
+            html, port, launch = serve.call_args.args
+            self.assertEqual(port, 8765)
+            self.assertFalse(launch)
+            self.assertIn('"name": "base"', html)
+
+    def test_corrupt_gzip_fails_cleanly(self):
+        payload = gzip.compress(self.trace.read_bytes())
+        corrupt = bytearray(payload)
+        corrupt[40:80] = b"x" * 40
+        cases = {
+            "truncated": payload[: len(payload) // 2],
+            "bad_header": b"\x1f\x8b" + b"garbage" * 20,
+            "corrupt": bytes(corrupt),
+        }
+        for label, raw in cases.items():
+            path = self.root / f"{label}.json.gz"
+            path.write_bytes(raw)
+            with self.subTest(label):
+                with self.assertRaisesRegex(ValueError, "truncated or corrupt gzip"):
+                    read_json(path)
+                for command, code in (("diff", 2), ("doctor", 1), ("check", 2)):
+                    out, err = io.StringIO(), io.StringIO()
+                    with (
+                        patch("sys.argv", ["policydiff", command, str(path)]),
+                        contextlib.redirect_stdout(out),
+                        contextlib.redirect_stderr(err),
+                    ):
+                        try:
+                            status = main()
+                        except SystemExit as exc:
+                            status = exc.code
+                    text = out.getvalue() + err.getvalue()
+                    self.assertEqual(status, code, (command, text))
+                    self.assertIn(str(path), text)
+                    self.assertIn("truncated or corrupt gzip", text)
+                    self.assertNotIn("Traceback", text)
+
+    def test_gzipped_yaml_not_discovered_as_config(self):
+        folder = self.root / "yaml_gz"
+        folder.mkdir()
+        save_run(folder / "trace.json", self.a, dt=0.01)
+        (folder / "config.yaml.gz").write_bytes(gzip.compress(b"model: base\n"))
+        (folder / "params.yml.gz").write_bytes(gzip.compress(b"model: base\n"))
+        self.assertEqual(discover(folder, {"trace", "config"}), {"trace": folder / "trace.json"})
+        (folder / "config.json.gz").write_bytes(gzip.compress(b'{"model": "base"}'))
+        found = discover(folder, {"config"})
+        self.assertEqual(found, {"config": folder / "config.json.gz"})
+        self.assertEqual(config(found["config"]), {"model": "base"})
+
+    def test_html_no_demos(self):
+        full = self.root / "full.html"
+        self.call("diff", self.trace, "--html", full)
+        slim = self.root / "slim.html"
+        self.call("diff", self.trace, "--html", slim, "--no-demos")
+        full_text = full.read_text(encoding="utf8")
+        slim_text = slim.read_text(encoding="utf8")
+        self.assertLess(len(slim_text), 1_000_000)
+        self.assertGreater(len(full_text), len(slim_text) + 6_000_000)
+        self.assertNotIn("shoulder_pan_joint", slim_text)
+        self.assertIn("const demo=null;const armDemo=null;const initial=[", slim_text)
+        self.assertIn('"task": "Robot"', slim_text)
+
+    def test_suite_rejects_non_string_metric(self):
+        spec = self.root / "spec.json"
+        for metric in (True, 123, None):
+            spec.write_text(json.dumps({"tests": [{"metric": metric, "max": 2}]}))
+            err = self.call("test", spec, self.trace, code=2)
+            self.assertIn("Test metric must be a string", err)
+
+    def test_suite_requires_signal(self):
+        spec = self.root / "spec.json"
+        spec.write_text(json.dumps({"tests": [{"metric": "actions.mae", "max": 2}]}))
+        err = self.call("test", spec, self.trace, code=2)
+        self.assertIn("Specify a signal for signal metrics", err)
+
+    def test_suite_rejects_unknown_signal(self):
+        spec = self.root / "spec.json"
+        spec.write_text(
+            json.dumps({"tests": [{"metric": "actions.mae", "signal": "nope", "max": 2}]})
+        )
+        err = self.call("test", spec, self.trace, code=2)
+        self.assertIn("Unknown actions signal 'nope'", err)
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "yaml extra")
+    def test_suite_rejects_non_finite_bounds(self):
+        spec = self.root / "spec.yaml"
+        for bound, shown in ((".nan", "nan"), (".inf", "inf"), ("-.inf", "-inf")):
+            spec.write_text(f"tests:\n  - metric: return\n    max: {bound}\n")
+            err = self.call("test", spec, self.trace, code=2)
+            self.assertIn(f"{spec} contains a non-finite number ({shown})", err)
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "yaml extra")
+    def test_suite_rejects_yaml_date(self):
+        spec = self.root / "spec.yaml"
+        spec.write_text("tests:\n  - name: 2024-01-01\n    metric: return\n    max: 1\n")
+        err = self.call("test", spec, self.trace, code=2)
+        self.assertIn(
+            f"{spec} contains a value JSON cannot represent (date 2024-01-01); "
+            "quote it as a string",
+            err,
+        )
+        self.assertNotIn("non-finite", err)
+
+    @unittest.skipUnless(importlib.util.find_spec("yaml"), "yaml extra")
+    def test_suite_rejects_self_referencing_yaml_anchor(self):
+        spec = self.root / "spec.yaml"
+        spec.write_text("tests: &loop\n  - *loop\n")
+        err = self.call("test", spec, self.trace, code=2)
+        self.assertIn(
+            f"{spec} contains a self-referencing value (recursive YAML anchor)", err
+        )
+        self.assertNotIn("non-finite", err)
+
+    def test_html_extension_validated_before_output(self):
+        out = self.root / "report.txt"
+        stdout = io.StringIO()
+        with (
+            patch("sys.argv", ["policydiff", "diff", "--stat", "--html", str(out)]),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaises(SystemExit) as ctx:
+                main()
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertFalse(out.exists())
+
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "analysis extra")
     def test_frequency(self):
         row = self.call("diff", self.trace, "--frequency")["episodes"][0]["actions"][0]
@@ -183,6 +414,19 @@ class DiffCLI(unittest.TestCase):
             a.log({"q": 0.0}, {"u": value}, 0)
             b.log({"q": 0.0}, {"u": value}, 0)
         path = self.root / "hanning.json"
+        save(path, a, b, dt=0.02)
+        row = self.call("diff", path, "--frequency")["episodes"][0]["actions"][0]
+        self.assertIsNone(row["a_hz"])
+        self.assertIsNone(row["b_hz"])
+
+        # Float noise in the mean (0.15000000000000002) leaves ~1e-16 of
+        # non-DC power after windowing; that is not a dominant frequency.
+        a, b = Run("base"), Run("candidate")
+        mid = (0.1 + 0.2) / 2
+        for value in (0.1, mid, mid, 0.2):
+            a.log({"q": 0.0}, {"u": value}, 0)
+            b.log({"q": 0.0}, {"u": value}, 0)
+        path = self.root / "hanning-noise.json"
         save(path, a, b, dt=0.02)
         row = self.call("diff", path, "--frequency")["episodes"][0]["actions"][0]
         self.assertIsNone(row["a_hz"])
@@ -228,6 +472,18 @@ class DiffCLI(unittest.TestCase):
             self.assertAlmostEqual(row["correlation"], 1.0)
             for key in ("mae", "rmse", "peak", "seconds", "correlation"):
                 self.assertTrue(math.isfinite(row[key]), (tiny, key, row))
+            # Squaring tiny differences must not underflow rmse below mae.
+            row = stats_for(ramp, [0.0] * 8)
+            self.assertEqual(row["peak"], 7 * tiny)
+            self.assertAlmostEqual(row["mae"] / tiny, 3.5)
+            self.assertAlmostEqual(row["rmse"] / tiny, math.sqrt(17.5))
+            self.assertGreaterEqual(row["rmse"], row["mae"])
+
+        # Correlation is scale invariant even across wildly different scales.
+        row = stats_for([i * 1e300 for i in range(8)], [i * 1e-300 for i in range(8)])
+        self.assertAlmostEqual(row["correlation"], 1.0)
+        row = stats_for([i * 1e-300 for i in range(8)], [-i * 1e300 for i in range(8)])
+        self.assertAlmostEqual(row["correlation"], -1.0)
 
         for huge in (1e200, 1e308):
             for x, y in (
@@ -239,6 +495,13 @@ class DiffCLI(unittest.TestCase):
                     if row[key] is not None:
                         self.assertTrue(math.isfinite(row[key]), (huge, key, row))
                 json.dumps(row, allow_nan=False)
+            row = stats_for([huge] * 8, [0.0] * 8)
+            self.assertEqual(row["peak"], huge)
+            self.assertAlmostEqual(row["mae"] / huge, 1.0)
+            self.assertAlmostEqual(row["rmse"] / huge, 1.0)
+            self.assertIsNone(row["correlation"])
+            row = stats_for([huge, -huge] * 4, [-huge, huge] * 4)
+            self.assertAlmostEqual(row["correlation"], -1.0)
 
     def test_diff_extreme_finite_frames_json(self):
         for huge in (1e200, 1e308):
@@ -266,7 +529,8 @@ class DiffCLI(unittest.TestCase):
         spec.write_text(
             json.dumps({"tests": [{"metric": "return_delta", "max": 0}]})
         )
-        self.call("test", spec, path, code=2)
+        self.assertIn("overflows", self.call("test", spec, path, code=2))
+        self.assertIn("overflows", self.call("diff", path, "--stat", code=2))
 
     def test_float_noise_delta_consistency(self):
         data = json.loads(self.trace.read_text())
@@ -286,6 +550,8 @@ class DiffCLI(unittest.TestCase):
         checks = self.call_check(path, code=0)
         self.assertEqual([row["regression"] for row in checks], [False, False])
         self.assertEqual([row["delta"] for row in checks], [0, 0])
+        for row in checks:
+            self.assertEqual(math.copysign(1.0, row["delta"]), 1.0, row)
 
         failures = self.call("diff", path, "--failures-only", "--stat")
         self.assertEqual(failures["summary"]["total"], 2)
@@ -296,6 +562,34 @@ class DiffCLI(unittest.TestCase):
         rows = self.call("diff", path, "--stat")
         self.assertEqual(rows["summary"]["lower_returns"], 0)
         self.assertEqual([row["delta"] for row in rows["episodes"]], [0, 0])
+
+        spec = self.root / "noise-spec.json"
+        spec.write_text(json.dumps({"tests": [{"metric": "return_delta", "min": 0}]}))
+        gates = self.call("test", spec, path)
+        self.assertEqual([row["passed"] for row in gates], [True, True])
+        self.assertEqual([row["value"] for row in gates], [0, 0])
+
+    def test_small_real_regression_is_consistent(self):
+        # A delta just above the noise epsilon is a real regression and must
+        # be reported identically (nonzero, same sign) by check and diff.
+        data = json.loads(self.trace.read_text())
+        ep = dict(data[0], seed=0)
+        ep["runs"] = [
+            dict(ep["runs"][0], score=0.6),
+            dict(ep["runs"][1], score=0.6 - 5e-9),
+        ]
+        path = self.root / "small-regression.json"
+        path.write_text(json.dumps([ep]))
+
+        (row,) = self.call_check(path, code=1)
+        self.assertTrue(row["regression"])
+        self.assertAlmostEqual(row["delta"], -5e-9, delta=1e-12)
+        self.assertLess(row["delta"], 0)
+
+        failures = self.call("diff", path, "--failures-only", "--stat")
+        self.assertEqual(failures["summary"]["shown"], 1)
+        self.assertEqual(failures["summary"]["lower_returns"], 1)
+        self.assertEqual(failures["episodes"][0]["delta"], row["delta"])
 
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "weights extra")
     def test_weights(self):
