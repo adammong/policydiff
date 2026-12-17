@@ -17,6 +17,7 @@ from .artifacts import (
     discover,
     onnx_interface,
     paired,
+    read_json,
     weights,
 )
 
@@ -344,8 +345,8 @@ def doctor(args):
         if has_a != has_b:
             errors.append("Only one input contains a trace file")
         elif has_a and has_b:
-            data_a = json.loads(files["trace"].read_text(encoding="utf8"))
-            data_b = json.loads(second_files["trace"].read_text(encoding="utf8"))
+            data_a = read_json(files["trace"])
+            data_b = read_json(second_files["trace"])
             found = check_pair(data_a, data_b)
             for issue in found:
                 item = issue.to_dict()
@@ -358,7 +359,7 @@ def doctor(args):
             if not any(i.severity == "error" for i in found):
                 messages.append(f"{len(list_a)} valid paired episode(s)")
     elif "trace" in files:
-        data = json.loads(files["trace"].read_text(encoding="utf8"))
+        data = read_json(files["trace"])
         eps_list = [data] if isinstance(data, dict) else data
         found = check(eps_list)
         for issue in found:
@@ -456,6 +457,7 @@ def register(cmd):
         "json": "Machine-readable output",
         "visual": "Launch browser report",
         "no_browser": "Disable browser launch",
+        "no_demos": "Skip embedding built-in demos in HTML reports",
     }.items():
         d.add_argument(
             "--" + flag.replace("_", "-"), action="store_true", help=helptext
@@ -548,6 +550,8 @@ def run(args):
         raise ValueError("Remove --stat for signal metrics")
     if args.json and args.visual:
         raise ValueError("Use --html with --json instead of --visual")
+    if args.html and args.html.suffix.lower() != ".html":
+        raise ValueError("Use an .html output path")
     data, eps = compare(args)
     text = terminal(data)
     print(json.dumps(data, indent=2, allow_nan=False) if args.json else text)
@@ -604,7 +608,9 @@ def run(args):
                     + block
                     + "</details>"
                 )
-            html = render(episodes=eps).replace(
+            html = render(
+                episodes=eps, demos=not getattr(args, "no_demos", False)
+            ).replace(
                 "<main>",
                 '<main><details id="diffReport"><summary style="cursor:pointer;padding-top:16px">Comparison report</summary>'
                 + block
@@ -617,8 +623,6 @@ def run(args):
                 + block
             )
         if args.html:
-            if args.html.suffix.lower() != ".html":
-                raise ValueError("Use an .html output path")
             args.html.write_text(html, encoding="utf8")
         if args.visual:
             serve(html, args.port, not args.no_browser)
