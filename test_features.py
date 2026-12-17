@@ -729,6 +729,7 @@ class Features(unittest.TestCase):
             [
                 "const assert = require('assert');",
                 extract(viewer, "validGeometry"),
+                extract(viewer, "validGeometryUnsafe"),
                 extract(viewer, "pickJoint"),
                 extract(app, "validRig"),
                 extract(app, "validateEpisodes"),
@@ -757,11 +758,31 @@ for (const mutate of [
   g => { g.runs[0].motion = {}; },
   g => { g.runs[0].motion.poses = 'bad'; },
   g => { g.runs[0] = null; },
+  // Regression: these used to throw TypeError instead of returning false.
+  g => { g.model.geoms = [null]; },
+  g => { g.model.joints = [null]; },
+  g => { g.model.actionUnit = 'rad'; g.signals = [['s']]; },
+  g => { g.model.actionUnit = 'rad'; g.signals = [['s'], null]; },
+  g => { g.model.actionUnit = 'rad'; g.signals = 'bad'; },
+  g => { g.model.meshes = {m: null}; },
+  g => { g.runs[0].motion.poses = [null, null]; },
+  g => { g.runs[0].motion.qpos = [null, null]; },
 ]) {
   const bad = clone(valid);
   mutate(bad);
+  // The explicit guards must reject without relying on the try/catch wrapper.
+  assert.doesNotThrow(() => validGeometryUnsafe(bad), mutate.toString());
+  assert.strictEqual(validGeometryUnsafe(bad), false, mutate.toString());
   assert.strictEqual(validGeometry(bad), false, mutate.toString());
 }
+const withAction = clone(valid);
+withAction.model.actionUnit = 'rad';
+withAction.signals = [['s'], ['j']];
+assert.strictEqual(validGeometry(withAction), true);
+// Belt-and-suspenders: anything that slips past the guards still returns false.
+const hostile = clone(valid);
+Object.defineProperty(hostile.model, 'joints', {get() { throw new Error('boom'); }});
+assert.strictEqual(validGeometry(hostile), false);
 const joints = [{body: 1}, {body: 1}, {body: 2}];
 const series = [
   {arr: [1, 5], max: 5},

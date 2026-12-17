@@ -553,17 +553,28 @@ function pickJoint(joints, series, body, at) {
 }
 
 function validGeometry(e) {
-  if (!e || typeof e !== 'object' || Array.isArray(e)) return false;
+  // Malformed geometry must never throw out of here: boot() relies on a
+  // false return to fall back to the Hopper demo.
+  try {
+    return validGeometryUnsafe(e);
+  } catch {
+    return false;
+  }
+}
+
+function validGeometryUnsafe(e) {
+  const obj = (x) => !!x && typeof x === 'object' && !Array.isArray(x);
+  if (!obj(e)) return false;
   const m = e.model;
   if (!m) return true;
-  if (typeof m !== 'object' || Array.isArray(m)) return false;
+  if (!obj(m)) return false;
   const meshes = m.meshes;
-  if (!meshes || typeof meshes !== 'object' || Array.isArray(meshes))
-    return false;
+  if (!obj(meshes)) return false;
   if (!Array.isArray(e.runs)) return false;
   const vec = (a, n) =>
     Array.isArray(a) && a.length === n && a.every(Number.isFinite);
   const body = (b) => Number.isInteger(b) && b >= 1 && b < m.bodies;
+  const actions = Array.isArray(e.signals) ? e.signals[1] : undefined;
   return (
     !!e.signals &&
     Number.isInteger(m.bodies) &&
@@ -576,6 +587,7 @@ function validGeometry(e) {
     m.geoms.length &&
     m.geoms.every(
       (g) =>
+        obj(g) &&
         body(g.body) &&
         vec(g.pos, 3) &&
         vec(g.quat, 4) &&
@@ -588,8 +600,7 @@ function validGeometry(e) {
     ) &&
     Object.values(meshes).every(
       (g) =>
-        g &&
-        typeof g === 'object' &&
+        obj(g) &&
         Array.isArray(g.vertices) &&
         g.vertices.length % 3 === 0 &&
         vec(g.vertices, g.vertices.length) &&
@@ -602,19 +613,19 @@ function validGeometry(e) {
     Array.isArray(m.joints) &&
     m.joints.every(
       (j) =>
+        obj(j) &&
         body(j.body) &&
         typeof j.name === 'string' &&
         ['rad', 'm'].includes(j.unit) &&
         Number.isInteger(j.column) &&
         j.column >= 0 &&
-        (!m.actionUnit || e.signals[1].includes(j.name)),
+        (!m.actionUnit ||
+          (Array.isArray(actions) && actions.includes(j.name))),
     ) &&
     e.runs.every(
       (r) =>
-        r &&
-        typeof r === 'object' &&
-        r.motion &&
-        typeof r.motion === 'object' &&
+        obj(r) &&
+        obj(r.motion) &&
         Array.isArray(r.frames) &&
         Array.isArray(r.motion.poses) &&
         r.motion.poses.length === r.frames.length &&
