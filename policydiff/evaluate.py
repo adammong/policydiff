@@ -22,7 +22,7 @@ def load(name):
         w,b=[np.frombuffer(policy.read(f'archive/data/{j}'),'<f') for j in (i,i+1)]
         layers.append((w.reshape(len(b),-1),b))
     def predict(x):
-        x=x.astype('f')
+        x=np.asarray(x,dtype='f')
         for w,b in layers[:-1]:
             x=np.maximum(w@x+b,0)
         w,b=layers[-1]
