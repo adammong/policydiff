@@ -503,6 +503,59 @@ class SdfToUrdf(unittest.TestCase):
             self.assertEqual(from_path.get("name"), "p")
             self.assertEqual(from_elem.get("name"), "p")
 
+    def test_capsule_visual_collision_fixture_and_validation(self):
+        from policydiff.description import sdf_to_urdf
+
+        fixture = Path(__file__).parent / "tests" / "fixtures" / "sdf_capsule.sdf"
+        robot = ET.fromstring(sdf_to_urdf(fixture))
+        self.assertEqual(robot.get("name"), "capsule_arm")
+
+        base = robot.find("link[@name='base']")
+        base_vis = base.find("visual[@name='base_cap_vis']")
+        base_cap = base_vis.find("geometry/capsule")
+        self.assertIsNotNone(base_cap)
+        self.assertEqual((base_cap.get("radius"), base_cap.get("length")), ("0.06", "0.4"))
+        self.assertVecAlmostEqual(_floats(base_vis.find("origin").get("xyz")), [0, 0, 0.25])
+        self.assertVecAlmostEqual(_floats(base_vis.find("origin").get("rpy")), [0, 0, 0])
+        self.assertVecAlmostEqual(
+            _floats(base_vis.find("material/color").get("rgba")), [0.2, 0.5, 0.8, 1]
+        )
+
+        base_col_cap = base.find("collision[@name='base_cap_col']/geometry/capsule")
+        self.assertIsNotNone(base_col_cap)
+        self.assertEqual(
+            (base_col_cap.get("radius"), base_col_cap.get("length")), ("0.07", "0.42")
+        )
+
+        upper_vis = robot.find("link[@name='upper_arm']/visual[@name='upper_cap_vis']")
+        upper_cap = upper_vis.find("geometry/capsule")
+        self.assertEqual((upper_cap.get("radius"), upper_cap.get("length")), ("0.04", "0.3"))
+        self.assertVecAlmostEqual(_floats(upper_vis.find("origin").get("xyz")), [0.2, 0, 0])
+        self.assertVecAlmostEqual(
+            _floats(upper_vis.find("origin").get("rpy")), [0, math.pi / 2, 0]
+        )
+
+        forearm_col = robot.find("link[@name='forearm']/collision[@name='forearm_cap_col']")
+        forearm_cap = forearm_col.find("geometry/capsule")
+        self.assertEqual((forearm_cap.get("radius"), forearm_cap.get("length")), ("0.03", "0.24"))
+        self.assertVecAlmostEqual(_floats(forearm_col.find("origin").get("xyz")), [0, 0, 0.15])
+
+        for label, inner, pattern in (
+            ("missing_radius", "<length>0.5</length>", r"<capsule><radius>"),
+            ("missing_length", "<radius>0.05</radius>", r"<capsule><length>"),
+            ("zero_radius", "<radius>0</radius><length>0.5</length>", "must be positive"),
+            ("neg_radius", "<radius>-0.1</radius><length>0.5</length>", "must be positive"),
+            ("zero_length", "<radius>0.05</radius><length>0</length>", "must be positive"),
+            ("neg_length", "<radius>0.05</radius><length>-0.2</length>", "must be positive"),
+            ("nan_length", "<radius>0.05</radius><length>nan</length>", "Non-finite"),
+        ):
+            with self.subTest(label):
+                bad = f"""<sdf version="1.9"><model name="m"><link name="a">
+                <visual><geometry><capsule>{inner}</capsule></geometry></visual>
+                </link></model></sdf>"""
+                with self.assertRaisesRegex(ValueError, pattern):
+                    sdf_to_urdf(bad)
+
 
 class ModelUriResolution(unittest.TestCase):
     def setUp(self):
@@ -743,6 +796,88 @@ class SdfModels(unittest.TestCase):
             attach_model(run, sdf_path, [[0.0], [1.0]])
             colors = sorted(tuple(g["color"]) for g in run.model["geoms"])
             self.assertEqual(colors, [(0, 0, 1, 1), (1, 0, 0, 1)])
+
+    def test_sdf_capsule_compile_sizes_and_local_z_orientation(self):
+        import mujoco as mj
+        import numpy as np
+
+        from policydiff import load_model
+
+        fixture = Path(__file__).parent / "tests" / "fixtures" / "sdf_capsule.sdf"
+        model = load_model(fixture)
+
+        # Base has visual + collision capsule; upper_arm has tilted visual capsule;
+        # forearm has collision-only capsule.
+        self.assertEqual(model.ngeom, 4)
+        for i in range(model.ngeom):
+            self.assertEqual(int(model.geom_type[i]), int(mj.mjtGeom.mjGEOM_CAPSULE))
+
+        by_body = {}
+        for i in range(model.ngeom):
+            bname = model.body(int(model.geom_bodyid[i])).name
+            by_body.setdefault(bname, []).append(i)
+
+        base_vis = [i for i in by_body["base"] if not (model.geom_contype[i] or model.geom_conaffinity[i])]
+        base_col = [i for i in by_body["base"] if (model.geom_contype[i] or model.geom_conaffinity[i])]
+        self.assertEqual(len(base_vis), 1)
+        self.assertEqual(len(base_col), 1)
+        np.testing.assert_allclose(model.geom_size[base_vis[0]], [0.06, 0.2, 0.0], atol=1e-7)
+        np.testing.assert_allclose(model.geom_size[base_col[0]], [0.07, 0.21, 0.0], atol=1e-7)
+
+        upper_i = by_body["upper_arm"][0]
+        forearm_i = by_body["forearm"][0]
+        np.testing.assert_allclose(model.geom_size[upper_i], [0.04, 0.15, 0.0], atol=1e-7)
+        np.testing.assert_allclose(model.geom_size[forearm_i], [0.03, 0.12, 0.0], atol=1e-7)
+
+        # Verify local-Z axis convention under rest pose and joint rotations.
+        data = mj.MjData(model)
+        mj.mj_forward(model, data)
+        # Base capsule is upright along +Z; upper_arm capsule is pitched +90 deg around Y -> +X;
+        # forearm capsule is upright along +Z.
+        np.testing.assert_allclose(
+            data.geom_xmat[base_vis[0]].reshape(3, 3)[:, 2], [0.0, 0.0, 1.0], atol=1e-6
+        )
+        np.testing.assert_allclose(
+            data.geom_xmat[upper_i].reshape(3, 3)[:, 2], [1.0, 0.0, 0.0], atol=1e-6
+        )
+        np.testing.assert_allclose(data.geom_xpos[upper_i], [0.2, 0.0, 0.5], atol=1e-6)
+        np.testing.assert_allclose(
+            data.geom_xmat[forearm_i].reshape(3, 3)[:, 2], [0.0, 0.0, 1.0], atol=1e-6
+        )
+        np.testing.assert_allclose(data.geom_xpos[forearm_i], [0.4, 0.0, 0.65], atol=1e-6)
+
+        # Rotate shoulder +90 deg around +Y: upper_arm +X axis maps to -Z, center (0.2,0,0) -> (0,0,0.3).
+        data.qpos[:] = [math.pi / 2, 0.0]
+        mj.mj_forward(model, data)
+        np.testing.assert_allclose(
+            data.geom_xmat[upper_i].reshape(3, 3)[:, 2], [0.0, 0.0, -1.0], atol=1e-6
+        )
+        np.testing.assert_allclose(data.geom_xpos[upper_i], [0.0, 0.0, 0.3], atol=1e-6)
+
+        # Verify SDF <capsule> matches SDF <cylinder> orientation/size/pose identically.
+        def build_primitive(tag):
+            return f"""<sdf version="1.9"><model name="cmp">
+            <link name="base">
+              <visual name="v">
+                <pose>0.1 -0.2 0.3 0.4 0.5 -0.6</pose>
+                <geometry><{tag}><radius>0.05</radius><length>0.4</length></{tag}></geometry>
+              </visual>
+            </link></model></sdf>"""
+
+        with tempfile.TemporaryDirectory() as root:
+            cap_path = Path(root) / "cap.sdf"
+            cyl_path = Path(root) / "cyl.sdf"
+            cap_path.write_text(build_primitive("capsule"))
+            cyl_path.write_text(build_primitive("cylinder"))
+            m_cap = load_model(cap_path)
+            m_cyl = load_model(cyl_path)
+            d_cap, d_cyl = mj.MjData(m_cap), mj.MjData(m_cyl)
+            mj.mj_forward(m_cap, d_cap)
+            mj.mj_forward(m_cyl, d_cyl)
+            np.testing.assert_allclose(m_cap.geom_size[0], m_cyl.geom_size[0], atol=1e-7)
+            np.testing.assert_allclose(m_cap.geom_pos[0], m_cyl.geom_pos[0], atol=1e-7)
+            np.testing.assert_allclose(m_cap.geom_quat[0], m_cyl.geom_quat[0], atol=1e-7)
+            np.testing.assert_allclose(d_cap.geom_xmat[0], d_cyl.geom_xmat[0], atol=1e-7)
 
 
 if __name__ == "__main__":
