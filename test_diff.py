@@ -1,5 +1,6 @@
 from collections import OrderedDict
 import contextlib
+import gzip
 import importlib.util
 import io
 import json
@@ -154,6 +155,86 @@ class DiffCLI(unittest.TestCase):
             )
         spec.write_text('{"tests":[{"metric":"bogus","max":2}]}')
         self.call("test", spec, self.trace, code=2)
+
+    def test_gzip_inputs_all_commands(self):
+        gz = self.root / "pair.json.gz"
+        gz.write_bytes(gzip.compress(self.trace.read_bytes()))
+        self.assertEqual(self.call("diff", gz), self.call("diff", self.trace))
+        self.assertEqual(self.call("doctor", gz)["errors"], [])
+        spec = self.root / "spec.json"
+        spec.write_text(
+            json.dumps(
+                {
+                    "tests": [
+                        {"metric": "observations.rmse", "signal": "q", "max": 2}
+                    ]
+                }
+            )
+        )
+        self.assertTrue(self.call("test", spec, gz)[0]["passed"])
+
+        left, right = self.root / "gz_a", self.root / "gz_b"
+        left.mkdir()
+        right.mkdir()
+        save_run(left / "trace.json.gz", self.a, dt=0.01)
+        save_run(right / "trace.json.gz", self.b, dt=0.01)
+        self.assertEqual(self.call("diff", left, right)["episodes"][0]["delta"], -20)
+
+        def run_cli(*args):
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                patch("sys.argv", ["policydiff", *map(str, args)]),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                try:
+                    status = main()
+                except SystemExit as exc:
+                    status = exc.code
+            return status, out.getvalue(), err.getvalue()
+
+        status, out, err = run_cli("check", gz, "--tolerance", "100")
+        self.assertEqual(status, 0, err)
+        self.assertFalse(json.loads(out)[0]["regression"])
+        status, _, err = run_cli("check", gz)
+        self.assertEqual(status, 1, err)
+
+        exported = self.root / "gz.html"
+        status, _, err = run_cli(
+            "export", exported, "--file", gz, "--no-demos"
+        )
+        self.assertIn(status, (None, 0), err)
+        self.assertIn('"name": "base"', exported.read_text(encoding="utf8"))
+
+        site = self.root / "gz_site"
+        status, _, err = run_cli("export-site", site, "--no-demos", gz)
+        self.assertIn(status, (None, 0), err)
+        self.assertEqual(
+            json.loads((site / "initial.json").read_text(encoding="utf8")),
+            json.loads(self.trace.read_text()),
+        )
+
+        with patch("policydiff.cli.serve") as serve:
+            status, _, err = run_cli("serve", gz, "--no-browser")
+            self.assertIn(status, (None, 0), err)
+            serve.assert_called_once()
+            html, port, launch = serve.call_args.args
+            self.assertEqual(port, 8765)
+            self.assertFalse(launch)
+            self.assertIn('"name": "base"', html)
+
+    def test_html_no_demos(self):
+        full = self.root / "full.html"
+        self.call("diff", self.trace, "--html", full)
+        slim = self.root / "slim.html"
+        self.call("diff", self.trace, "--html", slim, "--no-demos")
+        full_text = full.read_text(encoding="utf8")
+        slim_text = slim.read_text(encoding="utf8")
+        self.assertLess(len(slim_text), 1_000_000)
+        self.assertGreater(len(full_text), len(slim_text) + 6_000_000)
+        self.assertNotIn("shoulder_pan_joint", slim_text)
+        self.assertIn("const demo=null;const armDemo=null;const initial=[", slim_text)
+        self.assertIn('"task": "Robot"', slim_text)
 
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "analysis extra")
     def test_frequency(self):

@@ -3,6 +3,7 @@
 import base64
 from copy import deepcopy
 from collections.abc import Mapping
+import gzip
 import json
 import operator
 from pathlib import Path
@@ -416,6 +417,15 @@ def pair_runs(runs_a, runs_b, *, dt, task="Robot", outcomes=None):
     return episodes
 
 
+def _write_json(path, payload):
+    text = json.dumps(payload, allow_nan=False)
+    p = Path(path)
+    if p.name.lower().endswith(".json.gz"):
+        p.write_bytes(gzip.compress(text.encode("utf8"), mtime=0))
+    else:
+        p.write_text(text, encoding="utf8")
+
+
 def save(path, a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorded")):
     save_episodes(path, [episode(a, b, dt=dt, seed=seed, task=task, outcomes=outcomes)])
 
@@ -429,7 +439,7 @@ def save_episodes(path, episodes):
     payload = [
         e if "format" in e else {"format": FORMAT_VERSION, **e} for e in items
     ]
-    Path(path).write_text(json.dumps(payload, allow_nan=False), encoding="utf8")
+    _write_json(path, payload)
 
 
 def record_gym(env, predict, name, seed, steps=1000):
@@ -507,4 +517,4 @@ def save_run(path, run, *, dt, seed=0, task="Robot", outcome="Recorded"):
         runs=[run.data(outcome)],
         **model_fields(run),
     )
-    Path(path).write_text(json.dumps([episode], allow_nan=False), encoding="utf8")
+    _write_json(path, [episode])
