@@ -2,12 +2,14 @@
 
 from dataclasses import dataclass
 import difflib
+import gzip
 import io
 import json
 import math
 import pickle
 from statistics import median
 import zipfile
+import zlib
 from math import isfinite
 from pathlib import Path
 
@@ -201,9 +203,27 @@ def check_timestamps(timestamps, *, dt=None, expected_len=None, location="timest
     return issues
 
 
+def read_json(path):
+    raw = Path(path).read_bytes()
+    if raw.startswith(b"\x1f\x8b"):
+        try:
+            raw = gzip.decompress(raw)
+        except (EOFError, zlib.error, OSError) as exc:
+            raise ValueError(
+                f"{path} is a truncated or corrupt gzip file ({exc})"
+            ) from exc
+    return json.loads(raw.decode("utf8"))
+
+
+def _is_json_name(path):
+    name = Path(path).name.lower()
+    return name.endswith(".json") or name.endswith(".json.gz")
+
+
 def config(path):
-    if path.suffix.lower() == ".json":
-        value = json.loads(path.read_text(encoding="utf8"))
+    path = Path(path)
+    if _is_json_name(path):
+        value = read_json(path)
     else:
         try:
             import yaml
@@ -215,8 +235,45 @@ def config(path):
             raise ValueError(f"Invalid YAML in {path}") from exc
     if not isinstance(value, dict):
         raise TypeError(f"{path} must contain a configuration mapping")
-    json.dumps(value, allow_nan=False)
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        problem = _json_problem(value) or "contains a value JSON cannot represent"
+        raise ValueError(f"{path} {problem}") from exc
     return value
+
+
+def _json_problem(value, active=frozenset()):
+    """Describe why a loaded config cannot be represented as strict JSON."""
+    if isinstance(value, float):
+        return None if isfinite(value) else f"contains a non-finite number ({value})"
+    if value is None or isinstance(value, (str, int)):
+        return None
+    if isinstance(value, (dict, list)):
+        if id(value) in active:
+            return "contains a self-referencing value (recursive YAML anchor)"
+        active = active | {id(value)}
+        if isinstance(value, dict):
+            for key in value:
+                if not (key is None or isinstance(key, (str, int, float))):
+                    return (
+                        f"contains a key JSON cannot represent ({type(key).__name__} {key}); "
+                        "quote it as a string"
+                    )
+                if isinstance(key, float) and not isfinite(key):
+                    return f"contains a non-finite number ({key})"
+            items = value.values()
+        else:
+            items = value
+        for item in items:
+            problem = _json_problem(item, active)
+            if problem:
+                return problem
+        return None
+    return (
+        f"contains a value JSON cannot represent ({type(value).__name__} {value}); "
+        "quote it as a string"
+    )
 
 
 def discover(source, wanted):
@@ -238,13 +295,20 @@ def discover(source, wanted):
                 continue
             elif (ext := item.suffix.lower()) in WEIGHTS:
                 kind = "weights"
-            elif item.stem in ("config", "params", "args") and ext in (
-                ".json",
-                ".yaml",
-                ".yml",
+            elif (
+                Path(item_name := item.name.lower().removesuffix(".gz")).stem
+                in ("config", "params", "args")
+                and (
+                    item_name.endswith(".json")
+                    or item.name.lower().endswith((".yaml", ".yml"))
+                )
             ):
                 kind = "config"
-            elif item.name in ("episodes.json", "trace.json", "results.json"):
+            elif item.name.lower().removesuffix(".gz") in (
+                "episodes.json",
+                "trace.json",
+                "results.json",
+            ):
                 kind = "trace"
             else:
                 continue
@@ -265,8 +329,8 @@ def discover(source, wanted):
         kind = "weights"
     elif ext in (".yaml", ".yml"):
         kind = "config"
-    elif ext == ".json":
-        obj = json.loads(path.read_text(encoding="utf8"))
+    elif _is_json_name(path):
+        obj = read_json(path)
         kind = (
             "trace"
             if isinstance(obj, list) or isinstance(obj, dict) and "runs" in obj
@@ -875,7 +939,11 @@ def _check_pair_compat(a, b, prefix=""):
         )
 
     dt_a, dt_b = a.get("dt"), b.get("dt")
-    if _is_valid_dt(dt_a) and _is_valid_dt(dt_b) and dt_a != dt_b:
+    if (
+        _is_valid_dt(dt_a)
+        and _is_valid_dt(dt_b)
+        and not math.isclose(dt_a, dt_b, rel_tol=1e-6, abs_tol=1e-9)
+    ):
         issues.append(
             Issue(
                 "dt_mismatch",
@@ -1043,7 +1111,7 @@ def validate(ep):
 
 
 def traces(path, count):
-    data = json.loads(path.read_text(encoding="utf8"))
+    data = read_json(path)
     if isinstance(data, dict):
         data = [data]
     if not isinstance(data, list) or not data:
@@ -1230,9 +1298,13 @@ def weights(path, *, allow_torchscript=False):
             with np.load(path, allow_pickle=False) as archive:
                 raw = dict(archive)
         elif ext == ".safetensors":
+            from safetensors import SafetensorError
             from safetensors.numpy import load_file
 
-            raw = load_file(str(path))
+            try:
+                raw = load_file(str(path))
+            except SafetensorError as exc:
+                raise ValueError(f"Cannot read tensor checkpoint {path}") from exc
         elif torchscript:
             torch = _torchscript_runtime()
 
@@ -1288,16 +1360,30 @@ def load_onnx(path, tensors=True):
 
 def onnx_tensors(path):
     """Numeric initializers and Constant node values, keyed by tensor name."""
+    import numpy as np
     from onnx import numpy_helper
 
     graph = load_onnx(path).graph
-    found = [(t.name, t) for t in graph.initializer]
+    found = [(t.name, numpy_helper.to_array(t)) for t in graph.initializer]
     for node in graph.node:
-        if node.op_type == "Constant" and node.output:
-            found += [(node.output[0], a.t) for a in node.attribute if a.name == "value"]
+        if node.op_type != "Constant" or not node.output:
+            continue
+        for attribute in node.attribute:
+            if attribute.name == "value":
+                value = numpy_helper.to_array(attribute.t)
+            elif attribute.name == "value_float":
+                value = np.array(attribute.f, dtype=np.float32)
+            elif attribute.name == "value_floats":
+                value = np.array(list(attribute.floats), dtype=np.float32)
+            elif attribute.name == "value_int":
+                value = np.array(attribute.i, dtype=np.int64)
+            elif attribute.name == "value_ints":
+                value = np.array(list(attribute.ints), dtype=np.int64)
+            else:
+                continue
+            found.append((node.output[0], value))
     raw = {}
-    for name, tensor in found:
-        value = numpy_helper.to_array(tensor)
+    for name, value in found:
         # Shape scalars and empty placeholders are graph plumbing, not learned weights.
         if value.size and value.dtype.kind in "fiub":
             raw[name] = value
@@ -1311,9 +1397,9 @@ def onnx_interface(path):
     model = load_onnx(path, tensors=False)
     weights = {t.name for t in model.graph.initializer}
 
-    def describe(values):
+    def describe(values, skip=(), flag=()):
         rows = {}
-        for i, v in enumerate(x for x in values if x.name not in weights):
+        for i, v in enumerate(x for x in values if x.name not in skip):
             kind = v.type.tensor_type
             rows[str(i)] = {
                 "name": v.name,
@@ -1321,6 +1407,9 @@ def onnx_interface(path):
                 "shape": [d.dim_param or (d.dim_value if d.HasField("dim_value") else None)
                           for d in kind.shape.dim],
             }
+            if v.name in flag:
+                # Outputs that just re-export a stored weight, not computed values.
+                rows[str(i)]["initializer"] = True
         return rows
 
     metadata = {}
@@ -1331,12 +1420,24 @@ def onnx_interface(path):
             value = prop.value
         metadata[prop.key] = value
     return {
-        "inputs": describe(model.graph.input),
-        "outputs": describe(model.graph.output),
+        "inputs": describe(model.graph.input, weights),
+        "outputs": describe(model.graph.output, flag=weights),
         "opset": {o.domain or "ai.onnx": o.version for o in model.opset_import},
         "producer": f"{model.producer_name} {model.producer_version}".strip(),
         "metadata": metadata,
     }
+
+
+def _integer_norms(x, y):
+    """Exact L2 statistics for 64-bit integer tensors, where float loses precision."""
+    import numpy as np
+
+    u, v = x.ravel().astype(object), y.ravel().astype(object)
+    delta = math.sqrt(int(np.sum((v - u) ** 2)))
+    na = math.sqrt(int(np.sum(u**2)))
+    nb = math.sqrt(int(np.sum(v**2)))
+    dot = int(np.sum(u * v))
+    return delta, na, nb, dot
 
 
 def compare_weights(a, b):
@@ -1355,17 +1456,32 @@ def compare_weights(a, b):
         elif x.shape != y.shape:
             row["status"] = "shape mismatch"
         else:
-            u, v = x.astype(float).ravel(), y.astype(float).ravel()
-            na, nb = float(np.linalg.norm(u)), float(np.linalg.norm(v))
-            delta = float(np.linalg.norm(v - u))
+            integers = x.dtype.kind in "iu" and y.dtype.kind in "iu"
+            if integers and max(x.dtype.itemsize, y.dtype.itemsize) > 4:
+                delta, na, nb, dot = _integer_norms(x, y)
+            else:
+                u, v = x.astype(float).ravel(), y.astype(float).ravel()
+                na, nb = float(np.linalg.norm(u)), float(np.linalg.norm(v))
+                delta = float(np.linalg.norm(v - u))
+                dot = float(u @ v)
             row.update(
                 status="changed" if delta else "equal",
                 l2=delta,
                 relative=delta / na if na else None,
-                cosine=float(u @ v) / (na * nb) if na and nb else None,
+                cosine=dot / (na * nb) if na and nb else None,
             )
         result.append(row)
     return result
+
+
+def _same_value(a, b):
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_value(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_same_value(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def config_diff(a, b, path=""):
@@ -1375,7 +1491,7 @@ def config_diff(a, b, path=""):
         x, y = a.get(key), b.get(key)
         if isinstance(x, dict) and isinstance(y, dict):
             changes.extend(config_diff(x, y, label))
-        elif key not in a or key not in b or x != y or type(x) != type(y):
+        elif key not in a or key not in b or not _same_value(x, y):
             changes.append(
                 {
                     "path": label,

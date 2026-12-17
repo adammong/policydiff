@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlparse
 import math
 import os
 import tempfile
+import weakref
 import xml.etree.ElementTree as ET
 
 NATIVE_MESHES = {".stl", ".obj", ".msh"}
@@ -48,71 +49,6 @@ def is_sdf(path):
     return Path(path).suffix.lower() == ".sdf"
 
 
-_MOVABLE_JOINT_TYPES = frozenset({"revolute", "continuous", "prismatic"})
-
-
-def load_urdf_root(path, *, packages=None, xacro_args=None):
-    """Return the normalized URDF root element for URDF, xacro or SDF paths."""
-    path = Path(path).resolve()
-    if not path.is_file():
-        raise ValueError(f"Missing robot description {path}")
-    urdf = path.suffix.lower() == ".urdf" or is_xacro(path)
-    sdf = is_sdf(path)
-    if not (urdf or sdf):
-        return None
-    if xacro_args and not is_xacro(path):
-        raise ValueError("xacro arguments require a .xacro file")
-    resolver = PackageResolver(path, packages)
-    if is_xacro(path):
-        robot = ET.fromstring(expand_xacro(path, xacro_args, resolver))
-    elif sdf:
-        robot = ET.fromstring(sdf_to_urdf(path))
-    else:
-        robot = ET.parse(path).getroot()
-    if robot.tag != "robot":
-        raise ValueError(f"Expected a URDF <robot> in {path}")
-    return robot
-
-
-def urdf_binding_joints(robot):
-    """Return movable non-mimic joint names and mimic definitions in URDF order."""
-    if robot.tag != "robot":
-        raise ValueError("Expected URDF with unique movable joints")
-    names = []
-    mimic = {}
-    seen = set()
-    for joint in robot.findall("joint"):
-        kind = joint.get("type")
-        name = joint.get("name")
-        if kind == "fixed":
-            continue
-        if kind not in _MOVABLE_JOINT_TYPES:
-            raise ValueError("Use attach_model with full qpos for free or ball joints")
-        if not isinstance(name, str) or not name or name in seen:
-            raise ValueError("Expected URDF with unique movable joints")
-        seen.add(name)
-        mimic_element = joint.find("mimic")
-        if mimic_element is None:
-            names.append(name)
-            continue
-        parent = mimic_element.get("joint")
-        if not isinstance(parent, str) or not parent:
-            raise ValueError(f"Mimic joint {name!r} is missing a parent joint")
-        try:
-            multiplier = float(mimic_element.get("multiplier", "1"))
-            offset = float(mimic_element.get("offset", "0"))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid mimic settings on joint {name!r}") from exc
-        mimic[name] = (parent, multiplier, offset)
-    if not names:
-        raise ValueError("Expected URDF with unique movable joints")
-    movable = set(names) | set(mimic)
-    for name, (parent, _, _) in mimic.items():
-        if parent not in movable:
-            raise ValueError(f"Mimic joint {name!r} references unknown joint {parent!r}")
-    return names, mimic
-
-
 def load_model(path, *, packages=None, xacro_args=None):
     """Compile a local MJCF, URDF, xacro or Gazebo SDF file into an MjModel.
 
@@ -139,20 +75,108 @@ def load_model(path, *, packages=None, xacro_args=None):
     if xacro_args and not is_xacro(path):
         raise ValueError("xacro arguments require a .xacro file")
     resolver = PackageResolver(path, packages)
-    if is_xacro(path):
-        robot = ET.fromstring(expand_xacro(path, xacro_args, resolver))
-    elif sdf:
-        robot = ET.fromstring(sdf_to_urdf(path))
-    else:
-        robot = ET.parse(path).getroot()
+    try:
+        if is_xacro(path):
+            robot = ET.fromstring(expand_xacro(path, xacro_args, resolver))
+        elif sdf:
+            robot = ET.fromstring(sdf_to_urdf(path))
+        else:
+            robot = ET.parse(path).getroot()
+    except ET.ParseError as exc:
+        raise ValueError(f"Malformed URDF XML in {path}: {exc}") from exc
     if robot.tag != "robot":
         raise ValueError(f"Expected a URDF <robot> in {path}")
+    mimics = _urdf_mimics(robot)
     with tempfile.TemporaryDirectory(prefix="policydiff-mesh-") as scratch:
         prepare_urdf(robot, path, resolver, Path(scratch))
         try:
-            return mj.MjModel.from_xml_string(ET.tostring(robot, encoding="unicode"))
+            model = mj.MjModel.from_xml_string(ET.tostring(robot, encoding="unicode"))
         except ValueError as exc:
             raise ValueError(f"MuJoCo cannot compile {path.name}: {exc}") from exc
+    if mimics:
+        _MODEL_MIMICS[model] = mimics
+    return model
+
+
+_MODEL_MIMICS = weakref.WeakKeyDictionary()
+
+
+MOVABLE_URDF_JOINTS = ("revolute", "continuous", "prismatic")
+
+
+def urdf_movable_joints(robot):
+    """Return movable non-mimic URDF joint names in document order.
+
+    Shared by ``doctor --robot`` and ``load_model`` so both agree on which
+    joints need a state column. Raises ``ValueError`` for unnamed joints and
+    invalid ``<mimic>`` tags.
+    """
+    mimics = _urdf_mimics(robot)
+    return [
+        joint.get("name")
+        for joint in robot.findall("joint")
+        if joint.get("type") in MOVABLE_URDF_JOINTS
+        and joint.get("name") not in mimics
+    ]
+
+
+def _urdf_mimics(robot):
+    joints = robot.findall("joint")
+    for joint in joints:
+        if not (joint.get("name") or "").strip():
+            raise ValueError("Malformed URDF: <joint> missing name")
+    movable = {
+        joint.get("name")
+        for joint in joints
+        if joint.get("type") in MOVABLE_URDF_JOINTS
+    }
+    mimics = {}
+    for joint in joints:
+        mimic = joint.find("mimic")
+        name = joint.get("name")
+        # MuJoCo only compiles movable joints; a mimic on a fixed joint is inert.
+        if mimic is None or joint.get("type") not in MOVABLE_URDF_JOINTS:
+            continue
+        target = mimic.get("joint")
+        if not (target or "").strip():
+            raise ValueError(f"URDF mimic on joint {name!r} is missing its joint")
+        if target == name or target not in movable:
+            raise ValueError(
+                f"URDF mimic on joint {name!r} references unknown or "
+                f"non-movable joint {target!r}"
+            )
+
+        def number(attr, default):
+            text = mimic.get(attr)
+            if text is None or not text.strip():
+                return default
+            try:
+                value = float(text)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid URDF mimic {attr} on joint {name!r}: {text!r}"
+                ) from exc
+            if not math.isfinite(value):
+                raise ValueError(
+                    f"Non-finite URDF mimic {attr} on joint {name!r}: {text!r}"
+                )
+            return value
+
+        mimics[name] = (target, number("multiplier", 1.0), number("offset", 0.0))
+    for name in mimics:
+        seen = {name}
+        target = mimics[name][0]
+        while target in mimics:
+            if target in seen:
+                raise ValueError(f"Cyclic URDF mimic chain through joint {name!r}")
+            seen.add(target)
+            target = mimics[target][0]
+    return mimics
+
+
+def mimic_joints(model):
+    """Return URDF mimic joint metadata for a model returned by ``load_model``."""
+    return dict(_MODEL_MIMICS.get(model, {}))
 
 
 class PackageResolver:

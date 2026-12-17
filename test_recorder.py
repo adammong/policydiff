@@ -110,6 +110,50 @@ class RecorderTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 recorder.save(path, short, short, dt=0.1)
 
+    def test_writers_validate_dt_seed_and_task(self):
+        a = self.make_run("a")
+        b = self.make_run("b")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "episode.json"
+            for dt in (0, 61, 120, -0.1, float("nan"), float("inf"), True, "0.02", None):
+                with self.subTest(dt=dt):
+                    with self.assertRaises(ValueError):
+                        recorder.episode(a, b, dt=dt)
+                    with self.assertRaises(ValueError):
+                        recorder.save(path, a, b, dt=dt)
+                    with self.assertRaises(ValueError):
+                        recorder.save_run(path, a, dt=dt)
+            for seed in (True, False, "s1", 1.5, None):
+                with self.subTest(seed=seed):
+                    with self.assertRaises(ValueError):
+                        recorder.episode(a, b, dt=0.02, seed=seed)
+                    with self.assertRaises(ValueError):
+                        recorder.save(path, a, b, dt=0.02, seed=seed)
+                    with self.assertRaises(ValueError):
+                        recorder.save_run(path, a, dt=0.02, seed=seed)
+            for task in (None, 123, ["Reach"]):
+                with self.subTest(task=task):
+                    with self.assertRaises(ValueError):
+                        recorder.episode(a, b, dt=0.02, task=task)
+                    with self.assertRaises(ValueError):
+                        recorder.save(path, a, b, dt=0.02, task=task)
+                    with self.assertRaises(ValueError):
+                        recorder.save_run(path, a, dt=0.02, task=task)
+
+            valid = recorder.episode(a, b, dt=0.02, seed=1, task="Reach")
+            for field, value in (
+                ("dt", 120),
+                ("dt", float("nan")),
+                ("seed", True),
+                ("seed", "s1"),
+                ("task", None),
+            ):
+                bad = dict(valid)
+                bad[field] = value
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(ValueError):
+                        recorder.save_episodes(path, [bad])
+
     def test_record_gym_collects_samples_and_stops_on_termination(self):
         class FakeEnv:
             def __init__(self):
@@ -244,6 +288,182 @@ class RecorderTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rec.log([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [1.0, 2.0], dones=[0, 0], done=[0, 0])
 
+    def test_batched_recorder_dict_schema_and_atomic_validation(self):
+        rec = recorder.BatchedRecorder("dict-schema", seeds=[0, 1])
+        rec.log(
+            {"pos": [[1.0, 2.0], [3.0, 4.0]], "vel": [[0.1], [0.2]]},
+            {"torque": [[5.0], [6.0]]},
+            rewards=[1.0, 2.0],
+        )
+        self.assertEqual(rec.runs[0].schema, [["pos 0", "pos 1", "vel 0"], ["torque 0"]])
+
+        with self.assertRaisesRegex(ValueError, "State signal names do not match schema"):
+            rec.log(
+                {"position": [[1.0, 2.0], [3.0, 4.0]], "vel": [[0.1], [0.2]]},
+                {"torque": [[5.0], [6.0]]},
+            )
+        with self.assertRaisesRegex(ValueError, "Action signal names do not match schema"):
+            rec.log(
+                {"pos": [[1.0, 2.0], [3.0, 4.0]], "vel": [[0.1], [0.2]]},
+                {"force": [[5.0], [6.0]]},
+            )
+        with self.assertRaisesRegex(ValueError, "State signal names do not match schema"):
+            rec.log(
+                {"pos": [[1.0], [3.0]], "vel": [[0.1, 0.5], [0.2, 0.6]]},
+                {"torque": [[5.0], [6.0]]},
+            )
+
+        frames = [list(frame) for frame in rec.runs[0].frames]
+        other_frames = [list(frame) for frame in rec.runs[1].frames]
+        with self.assertRaisesRegex(ValueError, "Expected 1 action values, got 2"):
+            rec.log(
+                [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]],
+                [[0.7], [0.8, 0.9]],
+                rewards=[3.0, 4.0],
+                dones=[True, False],
+            )
+        self.assertEqual(rec.runs[0].frames, frames)
+        self.assertEqual(rec.runs[1].frames, other_frames)
+        self.assertEqual(rec.done, (False, False))
+        self.assertEqual(rec.outcomes, {0: "Recorded", 1: "Recorded"})
+        self.assertEqual(rec.runs[0].outcome, "Recorded")
+
+        fresh = recorder.BatchedRecorder("fresh", seeds=[0, 1])
+        with self.assertRaisesRegex(ValueError, "State signal names do not match schema"):
+            fresh.log({"pos": [[1.0, 2.0], [3.0]]}, [[1.0], [2.0]])
+        self.assertIsNone(fresh.state_names)
+        self.assertIsNone(fresh.action_names)
+        self.assertEqual(fresh.runs[0].frames, [])
+        self.assertEqual(fresh.runs[1].frames, [])
+
+    def test_batched_recorder_dict_batches_with_explicit_names(self):
+        rec = recorder.BatchedRecorder(
+            "named",
+            seeds=[0, 1],
+            state_names=["x (m)", "y (m)", "v (m/s)"],
+            action_names=["tau (N m)"],
+        )
+        rec.log(
+            {"vel": [[0.1], [0.2]], "pos": [[1.0, 2.0], [3.0, 4.0]]},
+            {"torque": [[5.0], [6.0]]},
+            rewards=[1.0, 2.0],
+        )
+        rec.log(
+            {"vel": [[0.3], [0.4]], "pos": [[1.5, 2.5], [3.5, 4.5]]},
+            {"torque": [[7.0], [8.0]]},
+        )
+        self.assertEqual(
+            rec.runs[0].schema, [["x (m)", "y (m)", "v (m/s)"], ["tau (N m)"]]
+        )
+        self.assertEqual(rec.runs[0].frames, [
+            [1.0, 1.0, 2.0, 0.1, 5.0, None],
+            [0.0, 1.5, 2.5, 0.3, 7.0, None],
+        ])
+        self.assertEqual(rec.runs[1].frames[-1], [0.0, 3.5, 4.5, 0.4, 8.0, None])
+
+        frames = [list(frame) for frame in rec.runs[0].frames]
+        other_frames = [list(frame) for frame in rec.runs[1].frames]
+        bad_steps = [
+            (
+                "State signal names do not match schema",
+                {"position": [[1.0, 2.0], [3.0, 4.0]], "vel": [[0.1], [0.2]]},
+                {"torque": [[5.0], [6.0]]},
+            ),
+            (
+                "State signal names do not match schema",
+                {"pos": [[1.0], [3.0]], "vel": [[0.1, 0.5], [0.2, 0.6]]},
+                {"torque": [[5.0], [6.0]]},
+            ),
+            (
+                "Action signal names do not match schema",
+                {"pos": [[1.0, 2.0], [3.0, 4.0]], "vel": [[0.1], [0.2]]},
+                {"force": [[5.0], [6.0]]},
+            ),
+        ]
+        for message, states, actions in bad_steps:
+            with self.subTest(message=message, states=states, actions=actions):
+                with self.assertRaisesRegex(ValueError, message):
+                    rec.log(states, actions, dones=[True, True])
+        self.assertEqual(rec.runs[0].frames, frames)
+        self.assertEqual(rec.runs[1].frames, other_frames)
+        self.assertEqual(rec.done, (False, False))
+        self.assertEqual(rec.state_names, ["x (m)", "y (m)", "v (m/s)"])
+        self.assertEqual(rec.action_names, ["tau (N m)"])
+
+        short = recorder.BatchedRecorder("short", seeds=[0], state_names=["x", "y"])
+        with self.assertRaisesRegex(ValueError, "Expected 2 state values, got 3"):
+            short.log({"pos": [[1.0, 2.0]], "vel": [[0.1]]}, [[1.0]])
+        self.assertEqual(short.runs[0].frames, [])
+
+        # A rejected first step must not lock in its dict key layout.
+        first = recorder.BatchedRecorder("first", seeds=[0], state_names=["a", "b"])
+        with self.assertRaisesRegex(ValueError, "Expected 2 state values, got 3"):
+            first.log({"wrong": [[1.0, 2.0, 3.0]]}, [[1.0]])
+        first.log({"pos": [[1.0, 2.0]]}, [[1.0]])
+        self.assertEqual(first.runs[0].frames, [[0.0, 1.0, 2.0, 1.0, None]])
+
+    def test_batched_recorder_rejects_non_bytes_jpeg_atomically(self):
+        rec = recorder.BatchedRecorder("jpeg", seeds=[0, 1], state_names=["x"])
+        with self.assertRaisesRegex(ValueError, "Expected JPEG bytes"):
+            rec.log(
+                [[1.0], [2.0]],
+                [[0.1], [0.2]],
+                dones=[True, True],
+                jpegs=[b"ok", "not-bytes"],
+            )
+        self.assertEqual(rec.runs[0].frames, [])
+        self.assertEqual(rec.runs[1].frames, [])
+        self.assertEqual(rec.done, (False, False))
+        self.assertEqual(rec.outcomes, {0: "Recorded", 1: "Recorded"})
+        self.assertIsNone(rec.action_names)
+
+        rec.log([[1.0], [2.0]], [[0.1], [0.2]], jpegs=[bytearray(b"a"), memoryview(b"b")])
+        self.assertEqual(rec.runs[0].frames[0][-1], base64.b64encode(b"a").decode())
+        self.assertEqual(rec.runs[1].frames[0][-1], base64.b64encode(b"b").decode())
+
+    def test_record_vector_gym_dict_observations_with_state_names(self):
+        class DictVectorEnv:
+            num_envs = 2
+
+            def __init__(self):
+                self.t = 0
+
+            def _obs(self):
+                return {
+                    "vel": [[0.5 * self.t], [-0.5 * self.t]],
+                    "pos": [[1.0 + self.t, 2.0], [3.0 + self.t, 4.0]],
+                }
+
+            def reset(self, seed=None):
+                self.t = 0
+                return self._obs(), {}
+
+            def step(self, actions):
+                self.t += 1
+                done = [self.t >= 2, self.t >= 3]
+                return self._obs(), [1.0, 1.0], done, [False, False], {}
+
+        def predict(obs):
+            return [[row[0] * 10.0] for row in obs["pos"]]
+
+        runs = recorder.record_vector_gym(
+            DictVectorEnv(),
+            predict,
+            "dict-obs",
+            seeds=[3, 4],
+            steps=10,
+            state_names=["x (m)", "y (m)", "v (m/s)"],
+            action_names=["u"],
+        )
+        self.assertEqual(runs[3].schema, [["x (m)", "y (m)", "v (m/s)"], ["u"]])
+        self.assertEqual(runs[3].outcome, "Terminated")
+        self.assertEqual(runs[3].frames, [
+            [1.0, 1.0, 2.0, 0.0, 10.0, None],
+            [1.0, 2.0, 2.0, 0.5, 20.0, None],
+        ])
+        self.assertEqual(len(runs[4].frames), 3)
+        self.assertEqual(runs[4].frames[-1], [1.0, 5.0, 4.0, -1.0, 50.0, None])
+
     def test_record_vector_gym_mock_autoreset_modes(self):
         class FakeVectorEnv:
             def __init__(self, horizons, mode="NextStep"):
@@ -316,6 +536,33 @@ class RecorderTests(unittest.TestCase):
         # Seed count mismatch against env.num_envs
         with self.assertRaisesRegex(ValueError, "Expected 2 seeds"):
             recorder.record_vector_gym(FakeVectorEnv([2, 2]), predict, "vec", seeds=[0, 1, 2])
+
+    def test_record_vector_gym_snapshots_actions_before_step(self):
+        class AliasingVectorEnv:
+            num_envs = 2
+
+            def __init__(self):
+                self.obs = []
+
+            def reset(self, seed=None):
+                self.obs = [[0.0, 2.0], [1.0, 3.0]]
+                return self.obs, {}
+
+            def step(self, actions):
+                # Simulate SyncVectorEnv(copy=False) reusing the live buffer.
+                for row in actions:
+                    row[0] += 1.0
+                    row[1] += 1.0
+                return self.obs, [0.0, 0.0], [False, False], [False, False], {}
+
+        def predict(obs):
+            return obs
+
+        runs = recorder.record_vector_gym(
+            AliasingVectorEnv(), predict, "alias", seeds=[0, 1], steps=1
+        )
+        self.assertEqual(runs[0].frames, [[0.0, 0.0, 2.0, 0.0, 2.0, None]])
+        self.assertEqual(runs[1].frames, [[0.0, 1.0, 3.0, 1.0, 3.0, None]])
 
     def test_pair_runs_seed_ordering_round_trip_and_outcomes(self):
         rec_a = recorder.BatchedRecorder("A", seeds=[10, 2, 7], state_names=["x"], action_names=["u"])
@@ -664,8 +911,56 @@ class FormatConformanceTests(unittest.TestCase):
             with self.subTest(fixture=path.name):
                 data = json.loads(path.read_text(encoding="utf8"))
                 with self.assertRaises(ValueError):
-                    for ep in _iter_episodes(data):
-                        validate(ep)
+                    validate(data)
+
+    def test_cli_read_enforces_full_validation_and_accepts_single_episode_dict(self):
+        a = recorder.Run("a")
+        b = recorder.Run("b")
+        for i in range(2):
+            a.log({"q": i}, {"u": i}, i)
+            b.log({"q": i + 1}, {"u": i + 1}, i)
+        base = recorder.episode(a, b, dt=0.02, seed=0, task="Read")
+        expected = {
+            "paired_bad_seed_bool.json": "invalid_seed",
+            "paired_bool_frame.json": "non_finite_value",
+            "paired_string_frames.json": "invalid_frames",
+            "paired_string_frame_value.json": "non_finite_value",
+            "paired_duplicate_task_seed.json": "duplicate_episode_key",
+        }
+        for name, code in expected.items():
+            with self.subTest(fixture=name):
+                with self.assertRaisesRegex(ValueError, code):
+                    read(FIXTURES / "invalid" / name)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for value in (float("nan"), float("inf")):
+                bad = json.loads(json.dumps(base))
+                bad["runs"][1]["frames"][1][2] = value
+                path = root / "nonfinite.json"
+                path.write_text(json.dumps([bad]), encoding="utf8")
+                with self.subTest(value=value):
+                    with self.assertRaisesRegex(ValueError, "non_finite_value"):
+                        read(path)
+
+            duplicate = json.loads(json.dumps([base, base]))
+            path = root / "duplicate.json"
+            path.write_text(json.dumps(duplicate), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "duplicate_episode_key"):
+                read(path)
+
+            single = root / "single.json"
+            single.write_text(json.dumps(base), encoding="utf8")
+            loaded = read(single)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["task"], "Read")
+
+            unpaired = root / "single_run.json"
+            unpaired.write_text(
+                json.dumps([dict(base, runs=base["runs"][:1])]), encoding="utf8"
+            )
+            with self.assertRaisesRegex(ValueError, "Expected paired runs"):
+                read(unpaired)
 
     def test_bundled_recordings_pass_validate(self):
         hopper = json.loads((ROOT / "policydiff" / "episodes.json").read_text(encoding="utf8"))
@@ -703,8 +998,14 @@ class FormatSchemaTests(unittest.TestCase):
         for path in invalid_files:
             with self.subTest(fixture=path.name):
                 data = json.loads(path.read_text(encoding="utf8"))
-                with self.assertRaises(self.jsonschema.ValidationError):
+                try:
                     self.validator.validate(data)
+                except self.jsonschema.ValidationError:
+                    continue
+                # Semantic-only errors such as duplicate (task, seed) keys cannot be
+                # expressed in JSON Schema, but still must fail validation.
+                with self.assertRaises(ValueError):
+                    validate(data)
 
     def test_bundled_examples_match_schema(self):
         hopper = json.loads((ROOT / "policydiff" / "episodes.json").read_text(encoding="utf8"))

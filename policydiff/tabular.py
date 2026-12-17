@@ -705,8 +705,6 @@ def convert_tabular(
     source="Hardware",
 ):
     """Convert one or two tabular files into a PolicyDiff JSON trace."""
-    import json
-
     sources = [Path(p) for p in inputs]
     if len(sources) not in (1, 2):
         raise ValueError("Expected 1 input file (single-run trace) or 2 input files (paired trace)")
@@ -755,7 +753,7 @@ def convert_tabular(
                     runs=[run.data("Recorded")],
                 )
             )
-        Path(output).write_text(json.dumps(episodes, allow_nan=False), encoding="utf8")
+        save_episodes(output, episodes)
         return episodes
 
     items_a, items_b = loaded

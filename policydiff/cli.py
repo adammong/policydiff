@@ -10,8 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .artifacts import check_format
-from .geometry import bind_recordings, check_geometry
+from .artifacts import check, read_json
+from .geometry import bind_recordings
 
 ROOT = Path(__file__).parent
 
@@ -63,27 +63,22 @@ __version__ = get_version()
 
 
 def read(path):
-    data = json.loads(Path(path or ROOT / "episodes.json").read_text(encoding="utf8"))
+    data = read_json(path or ROOT / "episodes.json")
+    if isinstance(data, dict):
+        data = [data]
     if not isinstance(data, list) or not data:
-        raise ValueError("Expected a nonempty list of episodes")
+        raise ValueError("Expected an episode object or nonempty list of episodes")
+    errors = [issue for issue in check(data) if issue.severity == "error"]
+    if errors:
+        issue = errors[0]
+        location = f" {issue.location}" if issue.location else ""
+        message = f"[{issue.code}]{location}: {issue.message}"
+        if len(errors) > 1:
+            message += f" (and {len(errors) - 1} more error(s))"
+        raise ValueError(message)
     for ep in data:
-        check_format(ep)
-        check_geometry(ep)
-        dt = ep["dt"]
-        if (
-            len(ep["runs"]) != 2
-            or type(dt) not in (int, float)
-            or not math.isfinite(dt)
-            or not 0.00001 <= dt <= 60
-        ):
+        if len(ep["runs"]) != 2:
             raise ValueError("Expected paired runs at a shared positive timestep")
-        for r in ep["runs"]:
-            if (
-                len(r["frames"]) < 2
-                or type(r["score"]) not in (int, float)
-                or not math.isfinite(r["score"])
-            ):
-                raise ValueError("Expected at least two frames and a finite score")
     return data
 
 
@@ -91,16 +86,18 @@ def report(path=None, tolerance=0):
     """Return paired regression records, assuming higher rewards are better."""
     if tolerance < 0 or not math.isfinite(tolerance):
         raise ValueError("Tolerance must be finite and nonnegative")
+    from .diff import score_delta
+
     result = []
     for ep in read(path):
         a, b = ep["runs"]
-        delta = b["score"] - a["score"]
+        delta = score_delta(a["score"], b["score"])
         result.append(
             {
                 "seed": ep["seed"],
                 "baseline": a["name"],
                 "candidate": b["name"],
-                "delta": round(delta, 8),
+                "delta": delta,
                 "regression": delta < -tolerance,
                 "duration_delta": round(
                     (len(b["frames"]) - len(a["frames"])) * ep["dt"], 8
@@ -225,7 +222,7 @@ def pairs(items, separator, flag):
     out = {}
     for item in items:
         name, sep, value = item.partition(separator)
-        if not sep or not name or not value:
+        if not sep or not name:
             raise ValueError(f"{flag} expects NAME{separator}VALUE, got {item!r}")
         out[name] = value
     return out
@@ -488,7 +485,7 @@ def main():
             parser.error("--package and --xacro-arg require --model")
         if args.command == "check":
             rows = report(args.file, args.tolerance)
-            print(json.dumps(rows, indent=2))
+            print(json.dumps(rows, indent=2, allow_nan=False))
             return int(any(r["regression"] for r in rows))
         if args.command == "vla":
             from .vla import compare

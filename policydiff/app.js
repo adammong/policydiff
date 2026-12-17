@@ -492,8 +492,8 @@ function analyze(){
  $('scope').hidden=common===last||mode==='replay'
 }
 function plot(){
- const [c,w,h]=canvas($('plot')),j=sig(),end=limit()
- const x=i=>50+(w-69)*i/end
+ const [c,w,h]=canvas($('plot')),j=sig(),end=limit(),span=Math.max(1,end)
+ const x=i=>50+(w-69)*i/span
  let lo=Infinity,hi=-Infinity
  for(let i=0;i<=end;i++)for(const v of values(i,j))if(v!=null){lo=Math.min(lo,v);hi=Math.max(hi,v)}
  let pad=(hi-lo)*.06||.1;lo-=pad;hi+=pad
@@ -506,7 +506,7 @@ function plot(){
  c.textAlign='center'
  const ticks=w>500?6:4
  for(let i=0;i<=ticks;i++){
-  const p=end*i/ticks;line(c,x(p),15,x(p),h-28,'#252931');c.fillText((ep.dt*p).toFixed(2)+'s',x(p),h-8)
+  const p=end*i/ticks;line(c,x(p),15,x(p),h-28,'#252931');c.fillText(warp?'Step '+Math.round(p):(ep.dt*p).toFixed(2)+'s',x(p),h-8)
  }
  for(let t=0;t<2;t++){
   c.beginPath();c.lineWidth=2;c.strokeStyle=colors[t]
@@ -636,8 +636,8 @@ function confirmLarge(bytes,label){
  })
 }
 function validateEpisodes(data){
- const valid=(r,e)=>validRig(r)&&['name','outcome','source'].every(k=>typeof r[k]==='string'&&r[k].length>0&&r[k].length<60)&&Number.isFinite(r.score)&&Array.isArray(r.frames)&&r.frames.length>=2&&r.frames.every(row=>Array.isArray(row)&&(e.signals?row.length===e.signals.flat().length+2&&row.slice(0,-1).every(Number.isFinite)&&(row.at(-1)===null||typeof row.at(-1)==='string'):row.length===35&&row.every((x,j)=>Number.isFinite(x)&&Math.abs(x)<1e7||j>=15&&j<=17&&x===null)))
- if(!Array.isArray(data)||!data.length||!data.every(e=>(e.format===undefined||e.format===1)&&validGeometry(e)&&Number.isInteger(e.seed)&&e.dt>=.00001&&e.dt<=60&&Number.isFinite(e.dt)&&Array.isArray(e.runs)&&e.runs.length===2&&(!e.signals||typeof e.task==='string'&&Array.isArray(e.signals)&&e.signals.length===2&&e.signals.every(a=>Array.isArray(a)&&a.length&&a.every(x=>typeof x==='string'&&x.length<100)))&&e.runs.every(r=>valid(r,e))))
+ const valid=(r,e)=>validRig(r)&&typeof r.name==='string'&&r.name.length>0&&['outcome','source'].every(k=>typeof r[k]==='string'&&r[k].length>0&&r[k].length<60)&&Number.isFinite(r.score)&&Array.isArray(r.frames)&&r.frames.length>=2&&r.frames.every(row=>Array.isArray(row)&&(e.signals?row.length===e.signals.flat().length+2&&row.slice(0,-1).every(Number.isFinite)&&(row.at(-1)===null||typeof row.at(-1)==='string'):row.length===35&&row.every((x,j)=>Number.isFinite(x)&&Math.abs(x)<1e7||j>=15&&j<=17&&x===null)))
+ if(!Array.isArray(data)||!data.length||!data.every(e=>e&&typeof e==='object'&&(e.format===undefined||e.format===1)&&validGeometry(e)&&Number.isInteger(e.seed)&&e.dt>=.00001&&e.dt<=60&&Number.isFinite(e.dt)&&Array.isArray(e.runs)&&e.runs.length===2&&(!e.signals||typeof e.task==='string'&&Array.isArray(e.signals)&&e.signals.length===2&&e.signals.every(a=>Array.isArray(a)&&a.length&&a.every(x=>typeof x==='string'&&x.length>0&&x.length<100)))&&e.runs.every(r=>valid(r,e))))
   throw new Error('Invalid trace. Expected two aligned runs from recorder.py or the Hopper export format.')
  return data
 }

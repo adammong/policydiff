@@ -1,6 +1,7 @@
 """Read ROS 1 .bag files and ROS 2 .db3 bags via rosbags without a ROS install."""
 
 from contextlib import closing
+import math
 from pathlib import Path
 
 from .recorder import Run
@@ -136,6 +137,13 @@ def rosbag(path, name, topic="/joint_states", source="Hardware", action="effort"
                 raise ValueError(
                     f"Expected {len(names)} joint positions on {topic!r}, got {len(positions)}"
                 )
+            for joint, value in zip(names, positions, strict=True):
+                if not math.isfinite(value):
+                    raise ValueError(
+                        f"Non-finite position {value!r} for joint {joint!r} on topic "
+                        f"{topic!r} at timestamp {int(timestamp)}; remove or interpolate "
+                        "NaN/Inf before ingestion"
+                    )
 
             if chosen_action is None:
                 if len(msg.effort) == len(names):
@@ -159,6 +167,13 @@ def rosbag(path, name, topic="/joint_states", source="Hardware", action="effort"
                     f"Expected {len(names)} joint {chosen_action} values on {topic!r}, "
                     f"got {len(action_values)}{hint}"
                 )
+            for joint, value in zip(names, action_values, strict=True):
+                if not math.isfinite(value):
+                    raise ValueError(
+                        f"Non-finite {chosen_action} {value!r} for joint {joint!r} on "
+                        f"topic {topic!r} at timestamp {int(timestamp)}; remove or "
+                        "interpolate NaN/Inf before ingestion"
+                    )
 
             state = dict(zip(names, positions, strict=True))
             act = dict(zip(names, action_values, strict=True))

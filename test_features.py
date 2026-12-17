@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import unittest
+import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -30,6 +31,8 @@ from policydiff import (
     render_site,
     report,
     save,
+    save_episodes,
+    save_run,
 )
 from policydiff.adapters import (
     _ADAPTERS,
@@ -65,7 +68,16 @@ from policydiff.adapters import (
     tabular,
     tracking,
 )
-from policydiff.artifacts import DEMO, check_timestamps, paired, validate
+from policydiff.artifacts import (
+    DEMO,
+    check_timestamps,
+    compare_weights,
+    config_diff,
+    onnx_interface,
+    onnx_tensors,
+    paired,
+    validate,
+)
 from policydiff.cli import _parse_pyproject_version, _read_pyproject_version, main, read, render
 from policydiff.ros_topics import (
     TopicSpec,
@@ -542,6 +554,145 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(payload["issues"][0]["severity"], "warning")
         self.assertEqual(payload["issues"][0]["fix"], {"op": "align_lag"})
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("safetensors"), "weights extra"
+    )
+    def test_doctor_json_reports_corrupt_safetensors(self):
+        path = self.root / "corrupt.safetensors"
+        path.write_bytes(b"not a safetensors checkpoint")
+        status, payload = self.run_doctor(path, as_json=True)
+        self.assertEqual(status, 1)
+        self.assertTrue(payload["errors"])
+        self.assertIn("Cannot read tensor checkpoint", payload["errors"][0])
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("msgpack") and importlib.util.find_spec("ml_dtypes"),
+        "requires the jax extra",
+    )
+    def test_doctor_json_reports_unknown_msgpack_dtype(self):
+        import msgpack
+
+        body = msgpack.packb(((3,), b"not_a_dtype", b"\x00" * 12), use_bin_type=True)
+        path = self.root / "unknown.msgpack"
+        path.write_bytes(
+            msgpack.packb({"w": msgpack.ExtType(1, body)}, use_bin_type=True)
+        )
+        status, payload = self.run_doctor(path, as_json=True)
+        self.assertEqual(status, 1)
+        self.assertTrue(payload["errors"])
+        self.assertIn("Unknown tensor dtype", payload["errors"][0])
+
+
+class ArtifactInspectionTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_config_diff_distinguishes_nested_bool_and_int(self):
+        changes = config_diff({"a": [True]}, {"a": [1]})
+        self.assertEqual(changes[0]["status"], "changed")
+        changes = config_diff({"a": {"b": [True, False]}}, {"a": {"b": [1, 0]}})
+        self.assertEqual(changes[0]["path"], "/a/b")
+        self.assertEqual(changes[0]["status"], "changed")
+        self.assertEqual(config_diff({"a": [1, 2]}, {"a": [1, 2]}), [])
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "analysis extra")
+    def test_compare_weights_keeps_int64_precision(self):
+        import numpy as np
+
+        big = 2**53
+        a = {"w": np.array([big], dtype=np.int64)}
+        b = {"w": np.array([big + 1], dtype=np.int64)}
+        row = compare_weights(a, b)[0]
+        self.assertEqual(row["status"], "changed")
+        self.assertEqual(row["l2"], 1.0)
+        self.assertEqual(compare_weights(a, a)[0]["status"], "equal")
+
+    @unittest.skipUnless(importlib.util.find_spec("onnx"), "onnx extra")
+    def test_onnx_constant_attributes_and_initializer_outputs(self):
+        import numpy as np
+        from onnx import TensorProto, helper, numpy_helper, save_model
+
+        weight = numpy_helper.from_array(np.arange(3, dtype=np.float32), "weight")
+        nodes = [
+            helper.make_node("Constant", [], ["gain"], value_float=1.5),
+            helper.make_node("Constant", [], ["gains"], value_floats=[1.0, 2.0]),
+            helper.make_node("Constant", [], ["count"], value_int=7),
+            helper.make_node("Constant", [], ["counts"], value_ints=[3, 4]),
+        ]
+        graph = helper.make_graph(
+            nodes,
+            "constants",
+            [],
+            [
+                helper.make_tensor_value_info("gain", TensorProto.FLOAT, []),
+                helper.make_tensor_value_info("gains", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("count", TensorProto.INT64, []),
+                helper.make_tensor_value_info("counts", TensorProto.INT64, [2]),
+                helper.make_tensor_value_info("weight", TensorProto.FLOAT, [3]),
+            ],
+            [weight],
+        )
+        model = helper.make_model(
+            graph, ir_version=9, opset_imports=[helper.make_opsetid("", 17)]
+        )
+        path = self.root / "constants.onnx"
+        save_model(model, str(path))
+
+        tensors = onnx_tensors(path)
+        self.assertEqual(float(tensors["gain"]), 1.5)
+        np.testing.assert_array_equal(tensors["gains"], [1.0, 2.0])
+        self.assertEqual(int(tensors["count"]), 7)
+        np.testing.assert_array_equal(tensors["counts"], [3, 4])
+        np.testing.assert_array_equal(tensors["weight"], [0, 1, 2])
+
+        outputs = {row["name"]: row for row in onnx_interface(path)["outputs"].values()}
+        self.assertIn("weight", outputs)
+        self.assertTrue(outputs["weight"].get("initializer"))
+        self.assertNotIn("initializer", outputs["gain"])
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("onnx") and importlib.util.find_spec("onnxruntime"),
+        "onnx extra",
+    )
+    def test_onnx_runner_ignores_initializer_backed_outputs(self):
+        import numpy as np
+        from onnx import TensorProto, helper, numpy_helper, save_model
+
+        from policydiff import OnnxRunner
+
+        w = numpy_helper.from_array(np.eye(3, 2, dtype=np.float32), "w")
+        scale = numpy_helper.from_array(np.array([2.0, 0.5], dtype=np.float32), "scale")
+        graph = helper.make_graph(
+            [helper.make_node("MatMul", ["obs", "w"], ["act"])],
+            "policy_with_scale",
+            [helper.make_tensor_value_info("obs", TensorProto.FLOAT, ["batch", 3])],
+            [
+                helper.make_tensor_value_info("act", TensorProto.FLOAT, ["batch", 2]),
+                helper.make_tensor_value_info("scale", TensorProto.FLOAT, [2]),
+            ],
+            [w, scale],
+        )
+        path = self.root / "policy_with_scale.onnx"
+        save_model(
+            helper.make_model(
+                graph, ir_version=9, opset_imports=[helper.make_opsetid("", 17)]
+            ),
+            str(path),
+        )
+
+        outputs = {row["name"]: row for row in onnx_interface(path)["outputs"].values()}
+        self.assertEqual(set(outputs), {"act", "scale"})
+        self.assertTrue(outputs["scale"].get("initializer"))
+        self.assertNotIn("initializer", outputs["act"])
+
+        runner = OnnxRunner(path)
+        self.assertEqual(runner.output_name, "act")
+        np.testing.assert_allclose(runner([1.0, 2.0, 3.0]), [1.0, 2.0])
+        explicit = OnnxRunner(path, output_name="scale")
+        self.assertEqual(explicit.output_name, "scale")
+
 
 class Features(unittest.TestCase):
     def setUp(self):
@@ -705,6 +856,167 @@ class Features(unittest.TestCase):
         with self.assertRaises(ValueError):
             render(episodes="arm", demos=False)
 
+    def test_gzip_save_helpers_and_render_inputs(self):
+        base = self.path.parent
+        plain = base / "plain.json"
+        save(plain, self.a, self.b, dt=0.02, task="Reach")
+        expected = json.loads(plain.read_text(encoding="utf8"))
+
+        for name, writer in [
+            (
+                "save.json.gz",
+                lambda p: save(p, self.a, self.b, dt=0.02, task="Reach"),
+            ),
+            ("episodes.json.gz", lambda p: save_episodes(p, expected)),
+        ]:
+            path = base / name
+            writer(path)
+            raw = path.read_bytes()
+            self.assertTrue(raw.startswith(b"\x1f\x8b"), name)
+            self.assertEqual(
+                json.loads(gzip.decompress(raw).decode("utf8")), expected
+            )
+            self.assertEqual(read(path), expected)
+            self.assertIn('"Reach"', render(path, demos=False))
+
+        single = base / "single.json.gz"
+        save_run(single, self.a, dt=0.02, seed=4, task="Reach")
+        raw = single.read_bytes()
+        self.assertTrue(raw.startswith(b"\x1f\x8b"))
+        payload = json.loads(gzip.decompress(raw).decode("utf8"))
+        self.assertEqual(payload[0]["seed"], 4)
+        self.assertEqual(payload[0]["runs"][0]["name"], "A")
+        validate(payload[0])
+
+        site = base / "site_gz"
+        render_site(site, path=base / "save.json.gz", demos=False)
+        self.assertEqual(
+            json.loads((site / "initial.json").read_text(encoding="utf8")),
+            expected,
+        )
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for JS unit checks")
+    def test_viewer_javascript_validation_and_joint_picking(self):
+        root = Path(policydiff.__file__).parent
+        app = (root / "app.js").read_text(encoding="utf8")
+        viewer = (root / "viewer3d.js").read_text(encoding="utf8")
+
+        def extract(text, name):
+            marker = f"function {name}("
+            start = text.index(marker)
+            i = text.index("{", start)
+            depth = 0
+            for j in range(i, len(text)):
+                if text[j] == "{":
+                    depth += 1
+                elif text[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return text[start : j + 1]
+            self.fail(f"unbalanced braces in {name}")
+
+        script = "\n".join(
+            [
+                "const assert = require('assert');",
+                extract(viewer, "validGeometry"),
+                extract(viewer, "validGeometryUnsafe"),
+                extract(viewer, "pickJoint"),
+                extract(app, "validRig"),
+                extract(app, "validateEpisodes"),
+                """
+const clone = x => JSON.parse(JSON.stringify(x));
+const model = {
+  bodies: 2,
+  parents: [0, 0],
+  geoms: [{body: 1, kind: 'box', pos: [0, 0, 0], quat: [1, 0, 0, 0], size: [1, 1, 1], color: [1, 1, 1, 1]}],
+  meshes: {},
+  joints: [{name: 'j', body: 1, unit: 'rad', column: 0}],
+};
+const pose = [0, 0, 0, 1, 0, 0, 0];
+const motion = {poses: [[pose, pose], [pose, pose]], qpos: [[0], [0]]};
+const run = {frames: [[], []], motion};
+const valid = {signals: [['s'], ['a']], runs: [clone(run), clone(run)], model};
+assert.strictEqual(validGeometry(valid), true);
+assert.strictEqual(validGeometry(null), false);
+for (const mutate of [
+  g => { delete g.model.meshes; },
+  g => { g.model.meshes = null; },
+  g => { g.model.meshes = []; },
+  g => { delete g.runs[0].motion; },
+  g => { g.runs[0].motion = null; },
+  g => { g.runs[0].motion = 'bad'; },
+  g => { g.runs[0].motion = {}; },
+  g => { g.runs[0].motion.poses = 'bad'; },
+  g => { g.runs[0] = null; },
+  // Regression: these used to throw TypeError instead of returning false.
+  g => { g.model.geoms = [null]; },
+  g => { g.model.joints = [null]; },
+  g => { g.model.actionUnit = 'rad'; g.signals = [['s']]; },
+  g => { g.model.actionUnit = 'rad'; g.signals = [['s'], null]; },
+  g => { g.model.actionUnit = 'rad'; g.signals = 'bad'; },
+  g => { g.model.meshes = {m: null}; },
+  g => { g.runs[0].motion.poses = [null, null]; },
+  g => { g.runs[0].motion.qpos = [null, null]; },
+]) {
+  const bad = clone(valid);
+  mutate(bad);
+  // The explicit guards must reject without relying on the try/catch wrapper.
+  assert.doesNotThrow(() => validGeometryUnsafe(bad), mutate.toString());
+  assert.strictEqual(validGeometryUnsafe(bad), false, mutate.toString());
+  assert.strictEqual(validGeometry(bad), false, mutate.toString());
+}
+const withAction = clone(valid);
+withAction.model.actionUnit = 'rad';
+withAction.signals = [['s'], ['j']];
+assert.strictEqual(validGeometry(withAction), true);
+// Belt-and-suspenders: anything that slips past the guards still returns false.
+const hostile = clone(valid);
+Object.defineProperty(hostile.model, 'joints', {get() { throw new Error('boom'); }});
+assert.strictEqual(validGeometry(hostile), false);
+const joints = [{body: 1}, {body: 1}, {body: 2}];
+const series = [
+  {arr: [1, 5], max: 5},
+  {arr: [2, 9], max: 9},
+  {arr: [100], max: 100},
+];
+assert.strictEqual(pickJoint(joints, series, 1, 0), 1);
+assert.strictEqual(pickJoint(joints, series, 1, 1), 1);
+assert.strictEqual(pickJoint(joints, series, 3, 0), -1);
+const tiedJoints = [{body: 1}, {body: 1}];
+const tiedSeries = [
+  {arr: [1, 7], max: 7},
+  {arr: [3, 2], max: 7},
+];
+assert.strictEqual(pickJoint(tiedJoints, tiedSeries, 1, 0), 1);
+assert.strictEqual(pickJoint(tiedJoints, tiedSeries, 1, 1), 0);
+const row = Array(35).fill(0);
+row[15] = row[16] = row[17] = null;
+const longName = 'huggingface/org/checkpoint-' + 'x'.repeat(60);
+assert.ok(longName.length > 60);
+const legacyRun = {name: longName, source: 's', outcome: 'o', score: 1, frames: [row.slice(), row.slice()]};
+const legacy = {seed: 0, dt: 0.1, runs: [legacyRun, {...legacyRun, name: 'B'}]};
+assert.strictEqual(validateEpisodes([legacy])[0].runs[0].name, longName);
+const genericRow = [1, 0, 0, null];
+const genericRun = {name: 'A', source: 's', outcome: 'o', score: 1, frames: [genericRow.slice(), genericRow.slice()]};
+const generic = {task: 'T', signals: [['state'], ['act']], seed: 0, dt: 0.1, runs: [genericRun, {...genericRun, name: 'B'}]};
+assert.strictEqual(validateEpisodes([generic]).length, 1);
+for (const signals of [[['', 'state'], ['act']], [['state'], ['']]]) {
+  const bad = {...generic, signals};
+  assert.throws(() => validateEpisodes([bad]), /Invalid trace/);
+}
+console.log('js assertions ok');
+""",
+            ]
+        )
+        proc = subprocess.run(
+            [shutil.which("node"), "-"],
+            input=script,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("js assertions ok", proc.stdout)
+
     def test_render_site(self):
         root = Path(policydiff.__file__).parent
         base = self.path.parent
@@ -852,6 +1164,89 @@ class Features(unittest.TestCase):
             text=True,
         )
         self.assertNotEqual(bad_site.returncode, 0)
+
+    def test_cli_validation_and_single_episode_dict(self):
+        save(self.path, self.a, self.b, dt=0.02, task="Reach")
+        data = json.loads(self.path.read_text(encoding="utf8"))
+        single = self.path.parent / "single.json"
+        single.write_text(json.dumps(data[0]), encoding="utf8")
+        self.assertEqual(read(single), [data[0]])
+        self.assertEqual(render(single, demos=False), render(self.path, demos=False))
+
+        def invoke(argv):
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                patch("sys.argv", ["policydiff", *map(str, argv)]),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                try:
+                    status = main()
+                except SystemExit as exc:
+                    status = exc.code
+            return 0 if status is None else status, out.getvalue(), err.getvalue()
+
+        base = self.path.parent
+        status, _, err = invoke(["check", single, "--tolerance", 100])
+        self.assertEqual(status, 0, err)
+        status, _, err = invoke(
+            ["export", base / "single.html", "--file", single, "--no-demos"]
+        )
+        self.assertEqual(status, 0, err)
+        status, _, err = invoke(
+            ["export-site", base / "single_site", "--no-demos", single]
+        )
+        self.assertEqual(status, 0, err)
+        self.assertTrue((base / "single_site" / "initial.json").is_file())
+
+        captured = {}
+
+        def fake_serve(html, port, launch):
+            captured["html"] = html
+            captured["launch"] = launch
+
+        with patch("policydiff.cli.serve", fake_serve):
+            status, _, err = invoke(["serve", single, "--no-browser"])
+        self.assertEqual(status, 0, err)
+        self.assertIn("Reach", captured["html"])
+        self.assertFalse(captured["launch"])
+
+        invalid_dir = Path(__file__).parent / "tests" / "fixtures" / "format" / "invalid"
+        invalid_cases = {
+            "paired_bad_seed_bool.json": "invalid_seed",
+            "paired_bool_frame.json": "non_finite_value",
+            "paired_string_frames.json": "invalid_frames",
+            "paired_string_frame_value.json": "non_finite_value",
+            "paired_duplicate_task_seed.json": "duplicate_episode_key",
+        }
+        for name, code in invalid_cases.items():
+            fixture = invalid_dir / name
+            for argv in (
+                ["check", fixture, "--tolerance", 0],
+                ["export", base / "bad.html", "--file", fixture, "--no-demos"],
+                ["export-site", base / "bad_site", "--no-demos", fixture],
+                ["serve", fixture, "--no-browser"],
+            ):
+                with self.subTest(fixture=name, command=argv[0]):
+                    status, _, err = invoke(argv)
+                    self.assertEqual(status, 2)
+                    self.assertIn(code, err)
+
+        for value in (float("nan"), float("inf")):
+            bad = json.loads(json.dumps(data))
+            bad[0]["runs"][1]["frames"][0][1] = value
+            path = base / "nonfinite.json"
+            path.write_text(json.dumps(bad), encoding="utf8")
+            with self.subTest(value=value):
+                for argv in (
+                    ["check", path],
+                    ["export", base / "nan.html", "--file", path, "--no-demos"],
+                    ["export-site", base / "nan_site", "--no-demos", path],
+                    ["serve", path, "--no-browser"],
+                ):
+                    status, _, err = invoke(argv)
+                    self.assertEqual(status, 2)
+                    self.assertIn("non_finite_value", err)
 
     def test_tracking(self):
         metrics=tracking(self.a,self.b,'q',.02,4)
@@ -2137,6 +2532,46 @@ class TabularAdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(ImportError, r"pip install 'policydiff\[logs\]'"):
                 parquet_log(pq_path, time="t", state="q_*", action="cmd_*")
 
+    def test_cli_tabular_gzip_output(self):
+        csv_a = FIXTURES / "tabular_sample.csv"
+        out_single = self.root / "single.json.gz"
+        self._run_cli(
+            "tabular",
+            "--time", "t",
+            "--state", "q_*",
+            "--action", "cmd_*",
+            "--episode", "episode",
+            "--seed", "seed",
+            csv_a,
+            out_single,
+        )
+        raw = out_single.read_bytes()
+        self.assertTrue(raw.startswith(b"\x1f\x8b"))
+        single_data = json.loads(gzip.decompress(raw).decode("utf8"))
+        self.assertEqual(len(single_data), 2)
+        doc_out, _ = self._run_cli("doctor", out_single, "--json")
+        self.assertEqual(json.loads(doc_out)["errors"], [])
+
+        out_pair = self.root / "pair.json.gz"
+        self._run_cli(
+            "tabular",
+            csv_a,
+            csv_a,
+            "-o", out_pair,
+            "--time", "t",
+            "--state", "q_*",
+            "--action", "cmd_*",
+            "--episode", "episode",
+            "--seed", "seed",
+        )
+        raw = out_pair.read_bytes()
+        self.assertTrue(raw.startswith(b"\x1f\x8b"))
+        pair_data = json.loads(gzip.decompress(raw).decode("utf8"))
+        self.assertEqual(len(pair_data), 2)
+        self.assertTrue(all(len(ep["runs"]) == 2 for ep in pair_data))
+        diff_out, _ = self._run_cli("diff", out_pair, "--json")
+        self.assertEqual(len(json.loads(diff_out)["episodes"]), 2)
+
     def test_cli_tabular_single_and_paired_and_diff(self):
         csv_a = FIXTURES / "tabular_sample.csv"
         csv_b = self.root / "candidate.csv"
@@ -2949,3 +3384,628 @@ class RosMcapIntegrationTests(unittest.TestCase):
             # Backwards-compatible save() works on the resulting paired runs
             save(out_json, run_a, run_b, dt=dt_a, task='ROS Multi-Topic')
             self.assertTrue(out_json.is_file())
+
+class LogAdapterRegressionTests(unittest.TestCase):
+    """Regression tests for LeRobot, ROS/MCAP, ROS bag and HDF5 ingestion."""
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / 'fixture'
+
+    def test_lerobot_float32_dt_snaps_to_fps_and_pairs(self):
+        dt_a = 0.03333333264226499
+        dt_b = 0.03333333347524915
+        nominal = 1.0 / 30.0
+        self.assertEqual(_lerobot_interval([0.0, dt_a, 2 * dt_a], fps=30.0), nominal)
+        self.assertEqual(_lerobot_interval([0.0, dt_b, 2 * dt_b], fps=30.0), nominal)
+        a = _make_episode(dt=dt_a)
+        b = _make_episode(dt=dt_b)
+        self.assertEqual(check_pair(a, b), [])
+        c = _make_episode(dt=0.04)
+        self.assertIn('dt_mismatch', [issue.code for issue in check_pair(a, c)])
+
+    def test_ros_topics_nonfinite_values_rejected(self):
+        ms = 10**6
+        events = [
+            (0, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[float('nan')], velocity=[], effort=[])),
+            (0, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[1.0])),
+        ]
+        with self.assertRaisesRegex(ValueError, r"Non-finite.*'j1'.*'/joint_states'"):
+            merge_topic_streams(
+                events, state='/joint_states:position', action='/cmd:data'
+            )
+        wrench = SimpleNamespace(
+            force=SimpleNamespace(x=float('inf'), y=0.0, z=0.0),
+            torque=SimpleNamespace(x=0.0, y=0.0, z=0.0),
+        )
+        with self.assertRaisesRegex(ValueError, r"Non-finite.*'/wrench'"):
+            extract_message(wrench, 'Wrench', topic='/wrench')
+        clean = [
+            (0, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[0.0], velocity=[], effort=[])),
+            (0, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[1.0])),
+            (100 * ms, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[1.0], velocity=[], effort=[])),
+        ]
+        run, dt = merge_topic_streams(
+            clean, state='/joint_states:position', action='/cmd:data'
+        )
+        self.assertAlmostEqual(dt, 0.1)
+        self.assertEqual(len(run.frames), 2)
+
+    def test_late_tf_frame_is_excluded_with_warning_not_truncated(self):
+        ms = 10**6
+        events = [
+            (0, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[0.0], velocity=[], effort=[])),
+            (0, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[1.0])),
+            (0, '/tf', 'TFMessage', _ns_tf(
+                ('base', (0.0, 0.0, 0.0), (0, 0, 0, 1)))),
+            (100 * ms, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[1.0], velocity=[], effort=[])),
+            (200 * ms, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[2.0], velocity=[], effort=[])),
+            (200 * ms, '/tf', 'TFMessage', _ns_tf(
+                ('late', (0.2, 0.0, 0.0), (0, 0, 0, 1)))),
+            (300 * ms, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[3.0], velocity=[], effort=[])),
+        ]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            run, dt = merge_topic_streams(
+                events,
+                state=['/joint_states:position', '/tf:translation'],
+                action='/cmd:data',
+            )
+        self.assertAlmostEqual(dt, 0.1)
+        self.assertEqual(len(run.frames), 4)
+        self.assertIn('base.translation.x', run.schema[0])
+        self.assertNotIn('late.translation.x', run.schema[0])
+        messages = [str(item.message) for item in caught]
+        self.assertTrue(any(
+            'late-joining' in message and "'late'" in message
+            for message in messages
+        ))
+
+    def _tf_events(self, late_frame_ms):
+        ms = 10**6
+        events = [
+            (0, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[1.0])),
+            (0, '/tf', 'TFMessage', _ns_tf(('base', (0.0, 0.0, 0.0), (0, 0, 0, 1)))),
+            (late_frame_ms * ms, '/tf', 'TFMessage', _ns_tf(
+                ('arm', (0.5, 0.0, 0.0), (0, 0, 0, 1)))),
+        ]
+        for i in range(11):
+            events.append((100 * i * ms, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[float(i)], velocity=[], effort=[])))
+        return events
+
+    def test_slightly_late_tf_frame_is_kept_without_warning(self):
+        # A second TF publisher starting 20 ms after the others (2% of a 1 s
+        # recording) is startup jitter: keep the frame, don't drop it.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            run, dt = merge_topic_streams(
+                self._tf_events(20),
+                state=['/joint_states:position', '/tf:translation'],
+                action='/cmd:data',
+            )
+        self.assertAlmostEqual(dt, 0.1)
+        self.assertIn('arm.translation.x', run.schema[0])
+        self.assertIn('base.translation.x', run.schema[0])
+        self.assertEqual(len(run.frames), 10)
+        self.assertFalse(any('late-joining' in str(item.message) for item in caught))
+
+    def test_late_tf_frame_rate_hz_and_explicit_frames(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            run, dt = merge_topic_streams(
+                self._tf_events(800),
+                state=['/joint_states:position', '/tf:translation'],
+                action='/cmd:data',
+                rate_hz=10,
+            )
+        self.assertAlmostEqual(dt, 0.1)
+        self.assertEqual(len(run.frames), 11)
+        self.assertNotIn('arm.translation.x', run.schema[0])
+        self.assertTrue(any(
+            'late-joining' in str(item.message) and "'arm'" in str(item.message)
+            for item in caught
+        ))
+
+        # Explicitly requested frames are always required (no warning, no drop).
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter('always')
+            run, _ = merge_topic_streams(
+                self._tf_events(800),
+                state=[
+                    '/joint_states:position',
+                    {'topic': '/tf', 'field': 'translation', 'frames': ['base', 'arm']},
+                ],
+                action='/cmd:data',
+            )
+        self.assertIn('arm.translation.x', run.schema[0])
+        self.assertEqual(len(run.frames), 3)
+        self.assertFalse(any('late-joining' in str(item.message) for item in caught))
+
+    def test_tf_nonfinite_value_names_frame(self):
+        events = self._tf_events(20)
+        events.append((300 * 10**6, '/tf', 'TFMessage', _ns_tf(
+            ('arm', (float('nan'), 0.0, 0.0), (0, 0, 0, 1)))))
+        with self.assertRaisesRegex(ValueError, r"Non-finite.*'/tf'.*frame 'arm'"):
+            merge_topic_streams(
+                events,
+                state=['/joint_states:position', '/tf:translation'],
+                action='/cmd:data',
+            )
+
+    @unittest.skipUnless(
+        importlib.util.find_spec('pyarrow') and importlib.util.find_spec('numpy'),
+        'logs extra',
+    )
+    def test_lerobot_float32_timestamps_end_to_end_pairing(self):
+        import numpy as np
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        root = self.path.parent / 'lerobot_f32'
+        (root / 'meta').mkdir(parents=True)
+        (root / 'data' / 'chunk-000').mkdir(parents=True)
+        (root / 'meta' / 'info.json').write_text(json.dumps({
+            'codebase_version': 'v2.1',
+            'chunks_size': 1000,
+            'fps': 30,
+            'data_path': 'data/chunk-{episode_chunk:03d}/episode_{episode_index:06d}.parquet',
+        }), encoding='utf8')
+        lengths = {0: 10, 1: 97}
+        (root / 'meta' / 'episodes.jsonl').write_text(
+            ''.join(f'{{"episode_index": {ep}, "length": {n}}}\n' for ep, n in lengths.items()),
+            encoding='utf8',
+        )
+        for ep, n in lengths.items():
+            ts = np.arange(n, dtype=np.float32) / np.float32(30)
+            pq.write_table(pa.table({
+                'episode_index': pa.array([ep] * n, pa.int64()),
+                'frame_index': pa.array(list(range(n)), pa.int64()),
+                'timestamp': pa.array(ts, pa.float32()),
+                'observation.state': [[float(i)] for i in range(n)],
+                'action': [[0.0] for _ in range(n)],
+            }), root / 'data' / 'chunk-000' / f'episode_{ep:06d}.parquet')
+
+        run_a, dt_a = lerobot(root, 0, 'A')
+        run_b, dt_b = lerobot(root, 1, 'B')
+        self.assertEqual(dt_a, 1.0 / 30.0)
+        self.assertEqual(dt_b, 1.0 / 30.0)
+        out = self.path.with_name('lerobot_pair.json')
+        save(out, run_a, run_b, dt=dt_a)
+        self.assertTrue(out.is_file())
+
+    def test_clock_topic_and_rate_hz_are_mutually_exclusive(self):
+        ms = 10**6
+        events = [
+            (0, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[0.0], velocity=[], effort=[])),
+            (0, '/cmd', 'Float64MultiArray', SimpleNamespace(data=[1.0])),
+            (100 * ms, '/joint_states', 'JointState', SimpleNamespace(
+                name=['j1'], position=[1.0], velocity=[], effort=[])),
+        ]
+        with self.assertRaisesRegex(ValueError, r"rate_hz.*clock_topic.*not both"):
+            merge_topic_streams(
+                events,
+                state='/joint_states:position',
+                action='/cmd:data',
+                rate_hz=10,
+                clock_topic='/joint_states',
+            )
+        with self.assertRaisesRegex(ValueError, r"rate_hz.*clock_topic.*not both"):
+            ros2_mcap(
+                self.path.with_suffix('.mcap'),
+                'A',
+                state='/joint_states:position',
+                action='/cmd:data',
+                rate_hz=10,
+                clock_topic='/joint_states',
+            )
+
+    @unittest.skipUnless(importlib.util.find_spec('mcap_ros2'), 'logs extra')
+    def test_ros2_mcap_invalid_magic_and_nonfinite(self):
+        bad = self.path.with_name('bad.mcap')
+        bad.write_text('not an mcap recording', encoding='utf8')
+        with self.assertRaisesRegex(ValueError, r'Invalid MCAP'):
+            ros2_mcap(bad, 'A')
+
+        from mcap_ros2.writer import Writer
+        nan_mcap = self.path.with_name('nan.mcap')
+        with Writer(str(nan_mcap)) as writer:
+            schema = writer.register_msgdef(
+                'sensor_msgs/msg/JointState',
+                'string[] name\nfloat64[] position\nfloat64[] effort',
+            )
+            for i in range(3):
+                writer.write_message(
+                    '/joint_states',
+                    schema,
+                    {
+                        'name': ['arm'],
+                        'position': [float('nan') if i == 1 else float(i)],
+                        'effort': [0.0],
+                    },
+                    log_time=10**8 * (i + 1),
+                )
+        with self.assertRaisesRegex(
+            ValueError, r"Non-finite.*'arm'.*'/joint_states'"
+        ):
+            ros2_mcap(nan_mcap, 'A')
+
+    @unittest.skipUnless(importlib.util.find_spec('rosbags'), 'ros extra')
+    def test_rosbag_nonfinite_values_rejected(self):
+        import numpy as np
+        from rosbags.rosbag1 import Writer
+        from rosbags.typesys import Stores, get_typestore
+
+        ts = get_typestore(Stores.ROS1_NOETIC)
+        JointState = ts.types['sensor_msgs/msg/JointState']
+        Header = ts.types['std_msgs/msg/Header']
+        Time = ts.types['builtin_interfaces/msg/Time']
+
+        def write_bag(bag_path, *, position, effort):
+            with Writer(bag_path) as writer:
+                connection = writer.add_connection(
+                    '/joint_states', JointState.__msgtype__, typestore=ts
+                )
+                for i in range(3):
+                    t_ns = 10**8 * (i + 1)
+                    msg = JointState(
+                        header=Header(
+                            seq=i,
+                            stamp=Time(sec=t_ns // 10**9, nanosec=t_ns % 10**9),
+                            frame_id='',
+                        ),
+                        name=['shoulder', 'elbow'],
+                        position=np.array(position(i), dtype=np.float64),
+                        velocity=np.array([0.0, 0.0]),
+                        effort=np.array(effort(i), dtype=np.float64),
+                    )
+                    writer.write(
+                        connection, t_ns, ts.serialize_ros1(msg, JointState.__msgtype__)
+                    )
+
+        pos_bag = self.path.with_name('nan_position.bag')
+        write_bag(
+            pos_bag,
+            position=lambda i: [float('nan'), 0.0] if i == 1 else [float(i), 0.0],
+            effort=lambda i: [0.0, 0.0],
+        )
+        with self.assertRaisesRegex(ValueError, r"Non-finite position.*'shoulder'"):
+            rosbag(pos_bag, 'A')
+
+        act_bag = self.path.with_name('nan_action.bag')
+        write_bag(
+            act_bag,
+            position=lambda i: [float(i), 0.0],
+            effort=lambda i: [float('inf'), 0.0] if i == 2 else [0.0, 0.0],
+        )
+        with self.assertRaisesRegex(ValueError, r"Non-finite effort.*'shoulder'"):
+            rosbag(act_bag, 'A')
+
+    @unittest.skipUnless(
+        importlib.util.find_spec('h5py') and importlib.util.find_spec('numpy'),
+        'hdf5 extra',
+    )
+    def test_hdf5_uint8_1d_explicit_and_nonfinite(self):
+        import h5py
+        import numpy as np
+
+        path = self.path.with_suffix('.hdf5')
+        with h5py.File(path, 'w') as f:
+            data = f.create_group('data')
+            demo = data.create_group('demo_0')
+            obs = demo.create_group('obs')
+            obs.create_dataset('q', data=np.zeros((4, 2), dtype=np.float32))
+            obs.create_dataset('contact', data=np.array([0, 1, 0, 1], dtype=np.uint8))
+            demo.create_dataset('actions', data=np.zeros((4, 2), dtype=np.float32))
+
+        explicit, _ = hdf5(
+            path, 'Contact', demo='demo_0', obs_keys=['contact'], dt=0.1
+        )
+        self.assertEqual(explicit.schema[0], ['contact'])
+        self.assertEqual([frame[1] for frame in explicit.frames], [0.0, 1.0, 0.0, 1.0])
+
+        automatic, _ = hdf5(path, 'Auto', demo='demo_0', dt=0.1)
+        self.assertNotIn('contact', automatic.schema[0])
+
+        with h5py.File(path, 'a') as f:
+            f['data']['demo_0']['obs']['q'][1, 0] = np.nan
+        with self.assertRaisesRegex(ValueError, r"Non-finite.*observation 'q'.*frame 1"):
+            hdf5(path, 'NanObs', demo='demo_0', obs_keys=['q'], dt=0.1)
+
+        with h5py.File(path, 'a') as f:
+            f['data']['demo_0']['actions'][2, 1] = np.inf
+        with self.assertRaisesRegex(ValueError, r"Non-finite.*action dataset 'actions'.*frame 2"):
+            hdf5(path, 'NanAction', demo='demo_0', obs_keys=['contact'], dt=0.1)
+
+        with h5py.File(path, 'a') as f:
+            f['data']['demo_0']['actions'][2, 1] = 0.0
+            f['data']['demo_0'].create_dataset(
+                'rewards', data=np.array([0.0, 1.0, np.nan, 0.0])
+            )
+        with self.assertRaisesRegex(ValueError, r"Non-finite.*rewards dataset 'rewards'.*frame 2"):
+            hdf5(path, 'NanReward', demo='demo_0', obs_keys=['contact'], dt=0.1)
+
+
+class PolicyRunnerEdgeCaseTests(unittest.TestCase):
+    def test_callable_runner_positional_only_reset(self):
+        from policydiff import CallableRunner
+
+        calls = []
+
+        def reset(seed, /):
+            calls.append(seed)
+
+        runner = CallableRunner(lambda obs: [obs[0]], reset_fn=reset)
+        runner.reset(seed=7)
+        self.assertEqual(calls, [7])
+
+        calls.clear()
+
+        def reset_default(seed=None, /):
+            calls.append(seed)
+
+        CallableRunner(lambda obs: [obs[0]], reset_fn=reset_default).reset(seed=3)
+        self.assertEqual(calls, [3])
+
+    @unittest.skipUnless(importlib.util.find_spec('numpy'), 'numpy extra')
+    def test_hopper_actor_runner_accepts_list_observations(self):
+        import numpy as np
+        from policydiff import HopperActorRunner, same_input_actions
+
+        def predict(obs):
+            return [float(obs.astype(np.float32)[0] + 0.5)]
+
+        runner = HopperActorRunner('sac', predict_fn=predict)
+        actions = same_input_actions(runner, [[1.0, 2.0], [3.0, 4.0]])
+        self.assertEqual(actions, [[1.5], [3.5]])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec('onnx')
+    and importlib.util.find_spec('onnxruntime')
+    and importlib.util.find_spec('numpy'),
+    'onnx extra',
+)
+class OnnxRunnerEdgeCaseTests(unittest.TestCase):
+    def _make_model(self, root, name, nodes, inputs, outputs, initializers=()):
+        from onnx import TensorProto, helper, save_model
+
+        graph = helper.make_graph(
+            nodes,
+            name,
+            [
+                helper.make_tensor_value_info(n, TensorProto.FLOAT, shape)
+                for n, shape in inputs
+            ],
+            [
+                helper.make_tensor_value_info(n, TensorProto.FLOAT, shape)
+                for n, shape in outputs
+            ],
+            list(initializers),
+        )
+        path = Path(root) / f'{name}.onnx'
+        save_model(
+            helper.make_model(
+                graph,
+                ir_version=9,
+                opset_imports=[helper.make_opsetid('', 17)],
+            ),
+            str(path),
+        )
+        return path
+
+    def test_independent_dynamic_axis_extra_input_is_not_repeated(self):
+        import numpy as np
+        from onnx import helper, numpy_helper
+        from policydiff import OnnxRunner
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'context',
+                [
+                    helper.make_node(
+                        'ReduceSum', ['context', 'axes'], ['summary'], keepdims=0
+                    ),
+                    helper.make_node('Add', ['obs', 'summary'], ['actions']),
+                ],
+                inputs=[('obs', ['batch', 2]), ('context', ['tokens', 2])],
+                outputs=[('actions', ['batch', 2])],
+                initializers=[
+                    numpy_helper.from_array(np.array([0], dtype=np.int64), 'axes')
+                ],
+            )
+            runner = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'context': [[1.0, 2.0]]},
+            )
+            batched = runner([[0.0, 0.0], [0.0, 0.0]])
+            np.testing.assert_array_equal(batched, [[1.0, 2.0], [1.0, 2.0]])
+
+    def test_multi_row_extra_input_preserves_output_dims(self):
+        import numpy as np
+        from onnx import helper
+        from policydiff import OnnxRunner, onnx_same_input
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'multi_row',
+                [helper.make_node('Add', ['obs', 'context'], ['actions'])],
+                inputs=[('obs', ['batch', 2]), ('context', ['tokens', 2])],
+                outputs=[('actions', ['tokens', 2])],
+            )
+            runner = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'context': [[1.0, 0.0], [0.0, 1.0]]},
+            )
+            single = runner([1.0, 2.0])
+            self.assertEqual(single.shape, (2, 2))
+            np.testing.assert_array_equal(single, [[2.0, 2.0], [1.0, 3.0]])
+            batched = onnx_same_input(runner, [[1.0, 2.0], [3.0, 4.0]])
+            self.assertEqual(batched.shape, (2, 2, 2))
+            np.testing.assert_array_equal(batched[1], [[4.0, 4.0], [3.0, 5.0]])
+
+    def test_scalar_input_and_output_rank_handling(self):
+        import numpy as np
+        from onnx import helper, numpy_helper
+        from policydiff import OnnxRunner, onnx_same_input
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'scalar',
+                [helper.make_node('Add', ['obs', 'offset'], ['actions'])],
+                inputs=[('obs', [])],
+                outputs=[('actions', [])],
+                initializers=[
+                    numpy_helper.from_array(
+                        np.array(3.0, dtype=np.float32), 'offset'
+                    )
+                ],
+            )
+            runner = OnnxRunner(path)
+            out = runner(2.0)
+            self.assertEqual(out.shape, (1,))
+            np.testing.assert_array_equal(out, [5.0])
+            np.testing.assert_array_equal(runner(np.array(4.0)), [7.0])
+            # Gymnasium Box(shape=(1,)) observations squeeze to the scalar input.
+            out = runner([2.0])
+            self.assertEqual(out.shape, (1,))
+            np.testing.assert_array_equal(out, [5.0])
+            np.testing.assert_array_equal(
+                runner(np.array([[1.0], [2.0]])), [[4.0], [5.0]]
+            )
+            with self.assertRaises(ValueError):
+                runner([2.0, 3.0])
+            with self.assertRaises(ValueError):
+                runner([[1.0, 2.0]])
+
+            actions = onnx_same_input(path, [[1.0], [2.0]])
+            np.testing.assert_array_equal(actions, [[4.0], [5.0]])
+
+    def test_scalar_extra_input_accepts_size_one_vector(self):
+        import numpy as np
+        from onnx import helper
+        from policydiff import OnnxRunner
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'scalar_extra',
+                [helper.make_node('Add', ['obs', 'gain'], ['actions'])],
+                inputs=[('obs', ['batch', 2]), ('gain', [])],
+                outputs=[('actions', ['batch', 2])],
+            )
+            for gain in (1.0, [1.0]):
+                runner = OnnxRunner(
+                    path,
+                    input_name='obs',
+                    output_name='actions',
+                    extra_inputs={'gain': gain},
+                )
+                np.testing.assert_array_equal(runner([1.0, 2.0]), [2.0, 3.0])
+            with self.assertRaises(ValueError):
+                OnnxRunner(
+                    path,
+                    input_name='obs',
+                    output_name='actions',
+                    extra_inputs={'gain': [1.0, 2.0]},
+                )
+
+    def test_unknown_rank_input_and_extra_input_accept_any_shape(self):
+        import numpy as np
+        from onnx import helper
+        from policydiff import OnnxRunner, onnx_same_input
+
+        with TemporaryDirectory() as tmp:
+            # ``None`` shape -> tensor type without a ``shape`` field (unknown rank).
+            path = self._make_model(
+                tmp,
+                'unknown_rank',
+                [helper.make_node('Add', ['obs', 'bias'], ['actions'])],
+                inputs=[('obs', None), ('bias', None)],
+                outputs=[('actions', None)],
+            )
+            runner = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'bias': [1.0, 2.0, 3.0]},
+            )
+            self.assertIsNone(runner.input_shape)
+            np.testing.assert_array_equal(
+                runner([1.0, 1.0, 1.0]), [2.0, 3.0, 4.0]
+            )
+            np.testing.assert_array_equal(
+                runner([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]),
+                [[1.0, 2.0, 3.0], [2.0, 3.0, 4.0]],
+            )
+            np.testing.assert_array_equal(
+                onnx_same_input(runner, [[0.0, 0.0, 0.0]]), [[1.0, 2.0, 3.0]]
+            )
+
+            scalar_bias = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'bias': 0.5},
+            )
+            np.testing.assert_array_equal(scalar_bias([1.0, 2.0]), [1.5, 2.5])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec('torch') and importlib.util.find_spec('numpy'),
+    'weights extra',
+)
+class TorchScriptRunnerEdgeCaseTests(unittest.TestCase):
+    def test_unbatched_1d_stateful_module_is_not_double_stepped(self):
+        import numpy as np
+        import torch
+        import torch.nn as nn
+        from policydiff.adapters import torchscript_runner
+
+        class Strict1DPolicy(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.hidden = torch.zeros(2)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.hidden = self.hidden + 1.0
+                if x.dim() != 1:
+                    raise RuntimeError('expected 1D observation')
+                return self.hidden
+
+            @torch.jit.export
+            def reset(self):
+                self.hidden.zero_()
+
+        reference = Strict1DPolicy().eval()
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'strict_1d.pt'
+            torch.jit.script(reference).save(str(path))
+            runner = torchscript_runner(path, allow_torchscript=True)
+            obs = np.array([1.0, 2.0], dtype=np.float32)
+
+            reference.reset()
+            first = reference(torch.as_tensor(obs)).detach().cpu().numpy()
+            second = reference(torch.as_tensor(obs)).detach().cpu().numpy()
+            np.testing.assert_array_equal(runner(obs), first)
+            np.testing.assert_array_equal(runner(obs), second)
+
+            runner.reset()
+            np.testing.assert_array_equal(runner(obs), first)
+
