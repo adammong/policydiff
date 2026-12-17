@@ -225,7 +225,7 @@ def pairs(items, separator, flag):
     out = {}
     for item in items:
         name, sep, value = item.partition(separator)
-        if not sep or not name or not value:
+        if not sep or not name:
             raise ValueError(f"{flag} expects NAME{separator}VALUE, got {item!r}")
         out[name] = value
     return out

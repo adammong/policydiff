@@ -1,5 +1,6 @@
 """Model export and alignment tests."""
 
+import copy
 import importlib.util
 import json
 import tempfile
@@ -88,3 +89,108 @@ class Geometry(unittest.TestCase):
             attach_model(self.a, self.model, self.poses, action_unit="rad")
         with self.assertRaises(ValueError):
             attach_model(self.a, self.model, self.poses, groups=[4])
+
+    def test_geometry_issues_validate_geom_fields_and_meshes(self):
+        from policydiff.geometry import check_geometry, geometry_issues
+
+        for r in (self.a, self.b):
+            attach_model(r, self.model, self.poses)
+        path = self.root / "pair.json"
+        save(path, self.a, self.b, dt=0.01)
+        ep = json.loads(path.read_text())[0]
+        check_geometry(ep)
+
+        missing_field = copy.deepcopy(ep)
+        missing_field["model"]["geoms"][0].pop("pos")
+        self.assertIn(
+            "geometry_invalid_geom",
+            [i.code for i in geometry_issues(missing_field)],
+        )
+        with self.assertRaises(ValueError):
+            check_geometry(missing_field)
+
+        dangling = copy.deepcopy(ep)
+        dangling["model"]["geoms"][0]["kind"] = "mesh"
+        dangling["model"]["geoms"][0]["mesh"] = "missing"
+        self.assertIn(
+            "geometry_invalid_geom",
+            [i.code for i in geometry_issues(dangling)],
+        )
+        with self.assertRaises(ValueError):
+            check_geometry(dangling)
+
+        bad_kind = copy.deepcopy(ep)
+        bad_kind["model"]["geoms"][0]["kind"] = "cone"
+        with self.assertRaises(ValueError):
+            check_geometry(bad_kind)
+
+    def test_transparent_visual_falls_back_to_collision(self):
+        urdf = self.root / "transparent.urdf"
+        urdf.write_text("""<robot name="r"><link name="base"/><link name="arm">
+        <visual><geometry><box size=".2 .2 .2"/></geometry>
+        <material name="clear"><color rgba="1 0 0 0"/></material></visual>
+        <collision><geometry><box size=".1 .1 .1"/></geometry></collision>
+        </link><joint name="elbow" type="continuous"><parent link="base"/>
+        <child link="arm"/><axis xyz="0 0 1"/></joint></robot>""")
+        run = Run("A")
+        for q in (0.0, 1.0):
+            run.log({"elbow": q}, {"u": 0.0})
+        attach_model(run, urdf, [[0.0], [1.0]])
+        self.assertEqual([g["kind"] for g in run.model["geoms"]], ["box"])
+        self.assertGreater(run.model["geoms"][0]["color"][3], 0)
+
+    def test_mimic_joint_binding_and_doctor(self):
+        from types import SimpleNamespace
+
+        from policydiff.diff import doctor
+        from policydiff.geometry import bind_recordings
+
+        urdf = self.root / "mimic.urdf"
+        urdf.write_text("""<robot name="r"><link name="base"/><link name="arm">
+        <visual><geometry><box size=".1 .1 .1"/></geometry></visual></link>
+        <link name="tip"/><joint name="shoulder" type="continuous">
+        <parent link="base"/><child link="arm"/><axis xyz="0 0 1"/></joint>
+        <joint name="finger" type="continuous"><parent link="arm"/>
+        <child link="tip"/><axis xyz="0 0 1"/>
+        <mimic joint="shoulder" multiplier="2" offset="0.25"/></joint></robot>""")
+        run = Run("A")
+        for q in (0.5, 1.0):
+            run.log({"shoulder": q}, {"u": 0.0})
+        trace = self.root / "mimic.json"
+        save_run(trace, run, dt=0.01)
+        data = json.loads(trace.read_text())
+        bind_recordings(data, urdf)
+        self.assertEqual(
+            [j["name"] for j in data[0]["model"]["joints"]], ["shoulder"]
+        )
+        self.assertEqual(
+            data[0]["runs"][0]["motion"]["qpos"], [[0.5, 1.25], [1.0, 2.25]]
+        )
+
+        dep = self.root / "deployment.json"
+        dep.write_text('{"joint_names": ["shoulder"], "action_dim": 1}')
+        result = doctor(
+            SimpleNamespace(
+                input=trace,
+                second=None,
+                deployment=dep,
+                robot=urdf,
+                allow_torchscript=False,
+            )
+        )
+        self.assertEqual(result["errors"], [])
+
+        bad = self.root / "unnamed.urdf"
+        bad.write_text("""<robot name="r"><link name="base"/><link name="arm"/>
+        <joint type="continuous"><parent link="base"/><child link="arm"/>
+        <axis xyz="0 0 1"/></joint></robot>""")
+        with self.assertRaisesRegex(ValueError, "missing name"):
+            doctor(
+                SimpleNamespace(
+                    input=trace,
+                    second=None,
+                    deployment=dep,
+                    robot=bad,
+                    allow_torchscript=False,
+                )
+            )

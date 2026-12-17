@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlparse
 import math
 import os
 import tempfile
+import weakref
 import xml.etree.ElementTree as ET
 
 NATIVE_MESHES = {".stl", ".obj", ".msh"}
@@ -74,20 +75,69 @@ def load_model(path, *, packages=None, xacro_args=None):
     if xacro_args and not is_xacro(path):
         raise ValueError("xacro arguments require a .xacro file")
     resolver = PackageResolver(path, packages)
-    if is_xacro(path):
-        robot = ET.fromstring(expand_xacro(path, xacro_args, resolver))
-    elif sdf:
-        robot = ET.fromstring(sdf_to_urdf(path))
-    else:
-        robot = ET.parse(path).getroot()
+    try:
+        if is_xacro(path):
+            robot = ET.fromstring(expand_xacro(path, xacro_args, resolver))
+        elif sdf:
+            robot = ET.fromstring(sdf_to_urdf(path))
+        else:
+            robot = ET.parse(path).getroot()
+    except ET.ParseError as exc:
+        raise ValueError(f"Malformed URDF XML in {path}: {exc}") from exc
     if robot.tag != "robot":
         raise ValueError(f"Expected a URDF <robot> in {path}")
+    mimics = _urdf_mimics(robot)
     with tempfile.TemporaryDirectory(prefix="policydiff-mesh-") as scratch:
         prepare_urdf(robot, path, resolver, Path(scratch))
         try:
-            return mj.MjModel.from_xml_string(ET.tostring(robot, encoding="unicode"))
+            model = mj.MjModel.from_xml_string(ET.tostring(robot, encoding="unicode"))
         except ValueError as exc:
             raise ValueError(f"MuJoCo cannot compile {path.name}: {exc}") from exc
+    if mimics:
+        _MODEL_MIMICS[model] = mimics
+    return model
+
+
+_MODEL_MIMICS = weakref.WeakKeyDictionary()
+
+
+def _urdf_mimics(robot):
+    mimics = {}
+    for joint in robot.findall("joint"):
+        mimic = joint.find("mimic")
+        if mimic is None:
+            continue
+        name = (joint.get("name") or "").strip()
+        if not name:
+            continue
+
+        def number(attr, default):
+            text = mimic.get(attr)
+            if text is None or not text.strip():
+                return default
+            try:
+                value = float(text)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid URDF mimic {attr} on joint {name!r}: {text!r}"
+                ) from exc
+            if not math.isfinite(value):
+                raise ValueError(
+                    f"Non-finite URDF mimic {attr} on joint {name!r}: {text!r}"
+                )
+            return value
+
+        mimics[name] = (
+            (mimic.get("joint") or "").strip(),
+            number("multiplier", 1.0),
+            number("offset", 0.0),
+        )
+    return mimics
+
+
+def mimic_joints(model):
+    """Return URDF mimic joint metadata for a model returned by ``load_model``."""
+    return dict(_MODEL_MIMICS.get(model, {}))
 
 
 class PackageResolver:

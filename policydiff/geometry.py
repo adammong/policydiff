@@ -42,6 +42,7 @@ def attach_model(
     """
     import mujoco as mj
     import numpy as np
+    from .description import mimic_joints as model_mimics
 
     m = (
         model_path
@@ -53,33 +54,59 @@ def attach_model(
         raise ValueError(
             f"Expected {len(run.frames)} finite poses with {m.nq} entries each"
         )
-    geoms = []
-    meshes = {}
-    visuals = {
-        int(m.geom_bodyid[i])
-        for i in range(m.ngeom)
-        if not (m.geom_contype[i] or m.geom_conaffinity[i]) and m.geom_rgba[i, 3] > 0
-    }
-    for i in range(m.ngeom):
-        body = int(m.geom_bodyid[i])
-        if not body:
-            continue
-        if groups is not None:
-            if m.geom_group[i] not in groups:
-                continue
-        elif body in visuals and (m.geom_contype[i] or m.geom_conaffinity[i]):
-            continue
-        kind = mj.mjtGeom(int(m.geom_type[i])).name.removeprefix("mjGEOM_").lower()
-        if kind not in {"box", "sphere", "capsule", "cylinder", "ellipsoid", "mesh"}:
-            raise ValueError(f"Unsupported robot geometry {kind}")
+
+    def geom_rgba(i):
         mat = m.geom_matid[i]
-        rgba = (
+        return (
             m.mat_rgba[mat]
             if mat >= 0 and np.allclose(m.geom_rgba[i], [0.5, 0.5, 0.5, 1])
             else m.geom_rgba[i]
         )
-        if not rgba[3]:
+
+    def is_visual(i):
+        return not (m.geom_contype[i] or m.geom_conaffinity[i])
+
+    visual_rgbas = {}
+    for i in range(m.ngeom):
+        body = int(m.geom_bodyid[i])
+        if body and is_visual(i):
+            visual_rgbas.setdefault(body, []).append(geom_rgba(i))
+    visuals = {
+        body
+        for body, rgbas in visual_rgbas.items()
+        if any(rgba[3] > 0 for rgba in rgbas)
+    }
+    mimics = model_mimics(m)
+    geoms = []
+    meshes = {}
+    for i in range(m.ngeom):
+        body = int(m.geom_bodyid[i])
+        if not body:
             continue
+        visual = is_visual(i)
+        if groups is not None:
+            if m.geom_group[i] not in groups:
+                continue
+        elif not visual and body in visuals:
+            continue
+        kind = mj.mjtGeom(int(m.geom_type[i])).name.removeprefix("mjGEOM_").lower()
+        if kind not in {"box", "sphere", "capsule", "cylinder", "ellipsoid", "mesh"}:
+            raise ValueError(f"Unsupported robot geometry {kind}")
+        rgba = geom_rgba(i)
+        if not rgba[3]:
+            # A transparent visual can be inherited by collision geoms on the
+            # same body. If every visual geom is transparent, fall back to an
+            # opaque collision geom instead of dropping the body.
+            if (
+                groups is None
+                and not visual
+                and body in visual_rgbas
+                and body not in visuals
+                and any(np.allclose(r, rgba) for r in visual_rgbas[body])
+            ):
+                rgba = np.array([0.5, 0.5, 0.5, 1.0])
+            else:
+                continue
         g = dict(
             body=body,
             kind=kind,
@@ -102,9 +129,12 @@ def attach_model(
         kind = int(m.jnt_type[j])
         if kind not in (int(mj.mjtJoint.mjJNT_HINGE), int(mj.mjtJoint.mjJNT_SLIDE)):
             continue
+        name = m.joint(j).name or f"Joint {j}"
+        if name in mimics:
+            continue
         joints.append(
             dict(
-                name=m.joint(j).name or f"Joint {j}",
+                name=name,
                 body=int(m.jnt_bodyid[j]),
                 unit="rad" if kind == int(mj.mjtJoint.mjJNT_HINGE) else "m",
                 column=int(m.jnt_qposadr[j]),
@@ -150,6 +180,7 @@ def bind_recordings(episodes, path, *, action_unit=None, packages=None, xacro_ar
     """Bind generic trace columns by name for models with scalar joints only."""
     import mujoco as mj
     from types import SimpleNamespace
+    from .description import mimic_joints as model_mimics
 
     model = (
         path if isinstance(path, mj.MjModel) else _load(path, packages, xacro_args)
@@ -160,19 +191,36 @@ def bind_recordings(episodes, path, *, action_unit=None, packages=None, xacro_ar
     ):
         raise ValueError("Use attach_model with full qpos for free or ball joints")
     names = [model.joint(i).name for i in range(model.njnt)]
+    mimics = model_mimics(model)
+    required = [name for name in names if not (name and name in mimics)]
     for ep in episodes:
         if "signals" not in ep:
             raise ValueError("Expected a generic PolicyDiff recording")
         state = ep["signals"][0]
-        missing = [name for name in names if not name or state.count(name) != 1]
+        missing = [name for name in required if not name or state.count(name) != 1]
         if missing:
             raise ValueError(
                 f"Expected exactly one state column per joint. Check {missing}"
             )
-        cols = [state.index(name) + 1 for name in names]
+        cols = {name: state.index(name) + 1 for name in required if name}
         for r in ep["runs"]:
             run = SimpleNamespace(frames=r["frames"], schema=ep["signals"])
-            poses = [[row[j] for j in cols] for row in run.frames]
+
+            def joint_value(row, name, values, seen=()):
+                if name in values:
+                    return values[name]
+                spec = mimics.get(name)
+                if spec is None or name in seen:
+                    return 0.0
+                target, multiplier, offset = spec
+                return multiplier * joint_value(
+                    row, target, values, seen + (name,)
+                ) + offset
+
+            poses = []
+            for row in run.frames:
+                values = {name: row[col] for name, col in cols.items()}
+                poses.append([joint_value(row, name, values) for name in names])
             attach_model(run, model, poses, action_unit=action_unit)
             ep["model"] = run.model
             r["motion"] = run.motion
@@ -187,6 +235,20 @@ def _is_finite_number(value):
     from math import isfinite
 
     return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
+
+
+def _is_vec(value, length):
+    return (
+        isinstance(value, list)
+        and len(value) == length
+        and all(_is_finite_number(x) for x in value)
+    )
+
+
+def _has_mesh(meshes, key):
+    if isinstance(key, bool) or not isinstance(key, (str, int)):
+        return False
+    return isinstance(meshes, dict) and (key in meshes or str(key) in meshes)
 
 
 def geometry_issues(ep):
@@ -213,6 +275,7 @@ def geometry_issues(ep):
     parents = m.get("parents")
     geoms = m.get("geoms")
     joints = m.get("joints")
+    meshes = m.get("meshes")
     valid_n = _is_int(n) and n >= 2
     if (
         not valid_n
@@ -220,6 +283,7 @@ def geometry_issues(ep):
         or len(parents) != n
         or not isinstance(geoms, list)
         or not geoms
+        or not isinstance(meshes, dict)
     ):
         issues.append(
             Issue(
@@ -243,6 +307,7 @@ def geometry_issues(ep):
                     )
                 )
     if isinstance(geoms, list) and valid_n:
+        supported = {"box", "sphere", "capsule", "cylinder", "ellipsoid", "mesh"}
         for i, part in enumerate(geoms):
             if not isinstance(part, dict) or not _is_int(part.get("body")) or not 0 < part["body"] < n:
                 issues.append(
@@ -251,6 +316,29 @@ def geometry_issues(ep):
                         "error",
                         f"model.geoms[{i}]",
                         "Invalid body index",
+                        None,
+                    )
+                )
+            if not isinstance(part, dict):
+                continue
+            valid_geom = (
+                part.get("kind") in supported
+                and _is_vec(part.get("pos"), 3)
+                and _is_vec(part.get("quat"), 4)
+                and _is_vec(part.get("size"), 3)
+                and _is_vec(part.get("color"), 4)
+                and (
+                    part.get("kind") != "mesh"
+                    or _has_mesh(meshes, part.get("mesh"))
+                )
+            )
+            if not valid_geom:
+                issues.append(
+                    Issue(
+                        "geometry_invalid_geom",
+                        "error",
+                        f"model.geoms[{i}]",
+                        "Invalid geometry descriptor",
                         None,
                     )
                 )
