@@ -9,6 +9,7 @@ from statistics import fmean
 from .milestones import analyze as analyze_milestones, format_lines as format_milestones
 from .artifacts import (
     DEMO,
+    Issue,
     check,
     check_pair,
     compare_weights,
@@ -21,6 +22,13 @@ from .artifacts import (
 )
 
 KINDS = {"trace", "config", "weights"}
+CONFIG_COMPARE_KEYS = (
+    "control_hz",
+    "joint_names",
+    "observation_dim",
+    "action_dim",
+    "units",
+)
 OBS = [
     "height",
     "pitch",
@@ -220,6 +228,14 @@ def _format_issue_error(issue):
     return f"[{issue['code']}]{loc}: {issue['message']}"
 
 
+def _finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return True
+
+
 def doctor(args):
     second = getattr(args, "second", None)
     files = discover(args.input or DEMO, KINDS)
@@ -228,67 +244,212 @@ def doctor(args):
     messages = []
     errors = []
     issues = []
-    configs = []
-    for f in all_files:
-        if "config" in f:
-            configs.append(config(f["config"]))
-    if args.deployment:
-        configs.append(config(Path(args.deployment)))
-    for c in configs:
+    mismatches = []
+    config_entries = []
+    role_paths = {}
+    trace_episodes = []
+
+    def add_issue(code, severity, location, message, fix=None, error_text=None):
+        item = Issue(code, severity, location, message, fix).to_dict()
+        issues.append(item)
+        if severity == "error":
+            errors.append(
+                _format_issue_error(item) if error_text is None else error_text
+            )
+        return item
+
+    def add_config(role, path):
+        role_paths[role] = str(path)
+        try:
+            loaded = config(Path(path))
+        except OSError as exc:
+            add_issue(
+                "config_io_error",
+                "error",
+                str(path),
+                f"Cannot read configuration {path}: {exc}",
+            )
+            return
+        except json.JSONDecodeError as exc:
+            add_issue(
+                "config_parse_error",
+                "error",
+                str(path),
+                f"Invalid JSON in {path}: {exc}",
+            )
+            return
+        except UnicodeDecodeError as exc:
+            add_issue(
+                "config_parse_error",
+                "error",
+                str(path),
+                f"Cannot decode configuration {path}: {exc}",
+            )
+            return
+        except ValueError as exc:
+            message = str(exc)
+            code = (
+                "config_parse_error"
+                if "yaml" in message.lower() or "json" in message.lower()
+                else "invalid_config"
+            )
+            add_issue(code, "error", str(path), message)
+            return
+        except TypeError as exc:
+            add_issue("invalid_config", "error", str(path), str(exc))
+            return
         for key in ("control_hz", "action_dim", "observation_dim"):
-            if key in c and (
-                type(c[key]) not in (int, float)
-                or c[key] <= 0
-                or (key != "control_hz" and type(c[key]) != int)
+            if key not in loaded:
+                continue
+            value = loaded[key]
+            if (
+                not _finite_number(value)
+                or value <= 0
+                or (key != "control_hz" and type(value) is not int)
             ):
-                errors.append(f"Invalid {key}")
-        if "joint_names" in c:
-            names = c["joint_names"]
+                message = f"Invalid {key}"
+                add_issue(
+                    "invalid_config_field",
+                    "error",
+                    f"{role}.{key}",
+                    message,
+                    error_text=message,
+                )
+        if "joint_names" in loaded:
+            names = loaded["joint_names"]
             if (
                 not isinstance(names, list)
                 or not names
                 or not all(isinstance(n, str) and n for n in names)
                 or len(names) != len(set(names))
             ):
-                errors.append("Invalid or duplicate joint_names")
-            elif "action_dim" in c and len(names) != c["action_dim"]:
-                errors.append("joint_names length differs from action_dim")
+                message = "Invalid or duplicate joint_names"
+                add_issue(
+                    "invalid_joint_names",
+                    "error",
+                    f"{role}.joint_names",
+                    message,
+                    error_text=message,
+                )
+            elif "action_dim" in loaded and len(names) != loaded["action_dim"]:
+                message = "joint_names length differs from action_dim"
+                add_issue(
+                    "joint_names_dimension_mismatch",
+                    "error",
+                    f"{role}.joint_names",
+                    message,
+                    error_text=message,
+                )
+        config_entries.append({"role": role, "path": Path(path), "config": loaded})
         messages.append("Configuration parsed")
+
+    if "config" in files:
+        add_config("baseline", files["config"])
+    if second_files is not None and "config" in second_files:
+        add_config("candidate", second_files["config"])
+    if args.deployment:
+        add_config("deployment", Path(args.deployment))
+
+    robot_joints = None
     if args.robot:
         from xml.etree import ElementTree
 
+        role_paths["robot"] = str(args.robot)
         try:
-            robot = ElementTree.parse(args.robot).getroot()
-        except ElementTree.ParseError as exc:
-            raise ValueError("Malformed URDF") from exc
-        joints = [
-            j.attrib["name"]
-            for j in robot.findall("joint")
-            if j.get("type") in ("revolute", "continuous", "prismatic")
-            and j.find("mimic") is None
-        ]
-        if robot.tag != "robot" or not joints or len(joints) != len(set(joints)):
-            raise ValueError("Expected URDF with unique movable joints")
-        messages.append(f"{len(joints)} movable non-mimic URDF joints")
-        if not any("joint_names" in c for c in configs):
-            errors.append("Provide joint_names to check URDF mapping")
-        for c in configs:
-            if "joint_names" in c and joints != c["joint_names"]:
-                errors.append("joint_names differ from URDF document order")
-    if len(configs) == 2:
-        for key in (
-            "control_hz",
-            "joint_names",
-            "observation_dim",
-            "action_dim",
-            "units",
-        ):
+            try:
+                from .description import load_urdf_root, urdf_binding_joints
+
+                robot_root = load_urdf_root(args.robot)
+                if robot_root is None:
+                    robot_root = ElementTree.parse(args.robot).getroot()
+                joints, _ = urdf_binding_joints(robot_root)
+            except ElementTree.ParseError as exc:
+                raise ValueError("Malformed URDF") from exc
+        except (OSError, ValueError, KeyError) as exc:
+            message = str(exc) or "Malformed URDF"
+            add_issue(
+                "invalid_robot",
+                "error",
+                str(args.robot),
+                message,
+                error_text=message,
+            )
+        else:
+            robot_joints = joints
+            messages.append(f"{len(joints)} movable non-mimic URDF joints")
+            if not any("joint_names" in e["config"] for e in config_entries):
+                message = "Provide joint_names to check URDF mapping"
+                add_issue(
+                    "robot_joint_names_missing",
+                    "error",
+                    "robot.joint_names",
+                    message,
+                    error_text=message,
+                )
+            for entry in config_entries:
+                config_value = entry["config"]
+                if (
+                    "joint_names" in config_value
+                    and joints != config_value["joint_names"]
+                ):
+                    message = "joint_names differ from URDF document order"
+                    add_issue(
+                        "robot_joint_mismatch",
+                        "error",
+                        f"{entry['role']}.joint_names",
+                        message,
+                        error_text=message,
+                    )
+                    mismatches.append(
+                        {
+                            "key": "joint_names",
+                            "reference": "robot",
+                            "role": entry["role"],
+                            "expected": joints,
+                            "actual": config_value["joint_names"],
+                            "code": "robot_joint_mismatch",
+                        }
+                    )
+
+    by_role = {entry["role"]: entry["config"] for entry in config_entries}
+    role_order = [role for role in ("baseline", "candidate", "deployment") if role in by_role]
+    reference_role = None
+
+    def compare_pair(role, reference, code, prefix):
+        for key in CONFIG_COMPARE_KEYS:
             if (
-                key in configs[0]
-                and key in configs[1]
-                and configs[0][key] != configs[1][key]
+                key in by_role[role]
+                and key in by_role[reference]
+                and by_role[role][key] != by_role[reference][key]
             ):
-                errors.append(f"Deployment mismatch in {key}")
+                message = f"{prefix} in {key}"
+                add_issue(
+                    code,
+                    "error",
+                    f"{role}.{key}",
+                    message,
+                    error_text=message,
+                )
+                mismatches.append(
+                    {
+                        "key": key,
+                        "reference": reference,
+                        "role": role,
+                        "expected": by_role[reference][key],
+                        "actual": by_role[role][key],
+                        "code": code,
+                    }
+                )
+
+    if "deployment" in by_role:
+        reference_role = "deployment"
+        for role in role_order:
+            if role != "deployment":
+                compare_pair(role, "deployment", "deployment_mismatch", "Deployment mismatch")
+    elif "baseline" in by_role and "candidate" in by_role:
+        reference_role = "baseline"
+        compare_pair("candidate", "baseline", "config_mismatch", "Configuration mismatch")
+
     for f in all_files:
         if "weights" in f:
             tensors = weights(
@@ -306,16 +467,26 @@ def doctor(args):
                     )
                     # Only a single tensor with a fixed last axis has an unambiguous width.
                     last = rows[0]["shape"][-1] if len(rows) == 1 and rows[0]["shape"] else None
-                    for c in configs:
-                        if isinstance(last, int) and key in c and c[key] != last:
-                            errors.append(f"{key} {c[key]} differs from ONNX {side} width {last}")
+                    for entry in config_entries:
+                        config_value = entry["config"]
+                        if isinstance(last, int) and key in config_value and config_value[key] != last:
+                            message = (
+                                f"{key} {config_value[key]} differs from ONNX {side} width {last}"
+                            )
+                            add_issue(
+                                "onnx_dim_mismatch",
+                                "error",
+                                f"{entry['role']}.{key}",
+                                message,
+                                error_text=message,
+                            )
 
     def check_trace_configs(eps_list):
         for ep in eps_list:
             if not isinstance(ep, dict):
                 continue
             dt = ep.get("dt")
-            if not isinstance(dt, (int, float)) or isinstance(dt, bool) or not math.isfinite(dt) or dt <= 0:
+            if not _finite_number(dt) or dt <= 0:
                 continue
             signals = ep.get("signals")
             if signals is not None:
@@ -324,21 +495,39 @@ def doctor(args):
                 obs, act = len(signals[0]), len(signals[1])
             else:
                 obs, act = len(OBS), 3
-            for c in configs:
+            for entry in config_entries:
+                config_value = entry["config"]
                 for key, value in [
                     ("observation_dim", obs),
                     ("action_dim", act),
                     ("control_hz", 1 / dt),
                 ]:
-                    if key in c and not math.isclose(c[key], value, rel_tol=0.0001):
-                        errors.append(
+                    if key not in config_value:
+                        continue
+                    actual = config_value[key]
+                    if not _finite_number(actual):
+                        continue
+                    try:
+                        same = math.isclose(actual, value, rel_tol=0.0001)
+                    except (TypeError, ValueError, OverflowError):
+                        continue
+                    if not same:
+                        message = (
                             f"Seed {ep.get('seed')} {key} differs from trace ({value:g})"
+                        )
+                        add_issue(
+                            "trace_config_mismatch",
+                            "error",
+                            f"{entry['role']}.{key}",
+                            message,
+                            error_text=message,
                         )
 
     if second_files is not None:
         has_a, has_b = "trace" in files, "trace" in second_files
         if has_a != has_b:
-            errors.append("Only one input contains a trace file")
+            message = "Only one input contains a trace file"
+            add_issue("trace_pair_mismatch", "error", "trace", message, error_text=message)
         elif has_a and has_b:
             data_a = json.loads(files["trace"].read_text(encoding="utf8"))
             data_b = json.loads(second_files["trace"].read_text(encoding="utf8"))
@@ -350,8 +539,34 @@ def doctor(args):
                     errors.append(_format_issue_error(item))
             list_a = [data_a] if isinstance(data_a, dict) else (data_a if isinstance(data_a, list) else [])
             list_b = [data_b] if isinstance(data_b, dict) else (data_b if isinstance(data_b, list) else [])
+            pair_run_ok = True
+            for side, path, items in (
+                ("a", files["trace"], list_a),
+                ("b", second_files["trace"], list_b),
+            ):
+                if not isinstance(items, list):
+                    continue
+                for i, ep in enumerate(items):
+                    if not isinstance(ep, dict):
+                        continue
+                    runs = ep.get("runs")
+                    if isinstance(runs, list) and len(runs) == 1:
+                        continue
+                    message = (
+                        f"Expected 1 run(s) per episode in {path}. "
+                        "Use one paired file or two single-run files."
+                    )
+                    add_issue(
+                        "invalid_run_count",
+                        "error",
+                        f"{side}[{i}].runs",
+                        message,
+                        error_text=message,
+                    )
+                    pair_run_ok = False
             check_trace_configs(list_a + list_b)
-            if not any(i.severity == "error" for i in found):
+            trace_episodes.extend(ep for ep in list_a + list_b if isinstance(ep, dict))
+            if not any(i.severity == "error" for i in found) and pair_run_ok:
                 messages.append(f"{len(list_a)} valid paired episode(s)")
     elif "trace" in files:
         data = json.loads(files["trace"].read_text(encoding="utf8"))
@@ -364,11 +579,88 @@ def doctor(args):
                 errors.append(_format_issue_error(item))
         if isinstance(eps_list, list):
             check_trace_configs(eps_list)
+            trace_episodes.extend(ep for ep in eps_list if isinstance(ep, dict))
         if not any(i.severity == "error" for i in found) and isinstance(eps_list, list):
             messages.append(f"{len(eps_list)} valid episode(s)")
-    if not configs:
+
+    if robot_joints is not None:
+        for index, ep in enumerate(trace_episodes):
+            if "signals" not in ep:
+                message = "Expected a generic PolicyDiff recording"
+                add_issue(
+                    "robot_requires_generic_trace",
+                    "error",
+                    f"episodes[{index}]",
+                    message,
+                    error_text=message,
+                )
+                continue
+            signals = ep.get("signals")
+            if (
+                not isinstance(signals, list)
+                or len(signals) != 2
+                or not isinstance(signals[0], list)
+            ):
+                continue
+            state = signals[0]
+            missing = [name for name in robot_joints if state.count(name) != 1]
+            if missing:
+                message = f"Expected exactly one state column per joint. Check {missing}"
+                add_issue(
+                    "robot_state_joint_mismatch",
+                    "error",
+                    f"episodes[{index}].signals[0]",
+                    message,
+                    error_text=message,
+                )
+
+    matrix = {}
+    for key in CONFIG_COMPARE_KEYS:
+        row = {
+            role: (by_role[role][key] if key in by_role[role] else None)
+            for role in role_order
+        }
+        if robot_joints is not None:
+            row["robot"] = robot_joints if key == "joint_names" else None
+        present = {
+            role: by_role[role][key]
+            for role in role_order
+            if key in by_role[role]
+        }
+        if robot_joints is not None and key == "joint_names":
+            present["robot"] = robot_joints
+        if not present:
+            continue
+        reference = (
+            "deployment"
+            if "deployment" in present
+            else ("baseline" if "baseline" in present else next(iter(present)))
+        )
+        expected = present[reference]
+        mismatched_roles = [role for role, value in present.items() if value != expected]
+        row["match"] = not mismatched_roles
+        row["status"] = "match" if not mismatched_roles else "mismatch"
+        row["mismatched_roles"] = mismatched_roles
+        matrix[key] = row
+
+    if not config_entries and not any(
+        role in role_paths for role in ("baseline", "candidate", "deployment")
+    ):
         messages.append("No configuration supplied. Deployment checks skipped.")
-    return {"checks": messages, "errors": errors, "issues": issues}
+    comparison = {
+        "roles": [role for role in ("baseline", "candidate", "deployment", "robot") if role in role_paths],
+        "reference": reference_role,
+        "matrix": matrix,
+        "mismatches": mismatches,
+    }
+    return {
+        "checks": messages,
+        "errors": errors,
+        "issues": issues,
+        "roles": role_paths,
+        "matrix": matrix,
+        "comparison": comparison,
+    }
 
 
 def fmt(v):
@@ -514,12 +806,32 @@ def run(args):
         try:
             result = doctor(args)
         except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
-            result = {"checks": [], "errors": [str(exc)], "issues": []}
+            result = {
+                "checks": [],
+                "errors": [str(exc)],
+                "issues": [],
+                "roles": {},
+                "matrix": {},
+                "comparison": {"roles": [], "reference": None, "matrix": {}, "mismatches": []},
+            }
         if args.json:
             print(json.dumps(result))
         else:
             for s in result["checks"]:
                 print("  ", s)
+            matrix = result.get("matrix") or {}
+            if matrix:
+                print("Configuration comparison")
+                for key, row in matrix.items():
+                    cells = []
+                    for role in ("baseline", "candidate", "deployment", "robot"):
+                        if role in row:
+                            value = json.dumps(row[role], default=str)
+                            if len(value) > 60:
+                                value = value[:57] + "..."
+                            cells.append(f"{role}={value}")
+                    tag = "OK  " if row.get("status") == "match" else "DIFF"
+                    print(f"  {tag} {key}: " + ", ".join(cells))
             issue_error_msgs = set()
             for issue in result.get("issues", []):
                 tag = issue["severity"].upper()

@@ -132,6 +132,66 @@ class DiffCLI(unittest.TestCase):
         self.assertTrue(any("control_hz" in e for e in errors))
         self.assertTrue(any("URDF" in e for e in errors))
 
+    def test_doctor_roles_matrix_and_validation(self):
+        dep = self.root / "deployment.json"
+        dep.write_text(json.dumps({"control_hz": 50, "action_dim": 1}))
+        result = self.call("doctor", self.left, "--deployment", dep, code=1)
+        comparison = result["comparison"]
+        self.assertEqual(comparison["reference"], "deployment")
+        self.assertEqual(comparison["matrix"]["control_hz"]["status"], "mismatch")
+        self.assertEqual(
+            comparison["mismatches"][0]["code"], "deployment_mismatch"
+        )
+        result = self.call(
+            "doctor", self.left, self.right, "--deployment", dep, code=1
+        )
+        self.assertTrue(
+            any(m["key"] == "control_hz" for m in result["comparison"]["mismatches"])
+        )
+        out = io.StringIO()
+        with (
+            patch(
+                "sys.argv",
+                [
+                    "policydiff",
+                    "doctor",
+                    str(self.left),
+                    "--deployment",
+                    str(dep),
+                ],
+            ),
+            contextlib.redirect_stdout(out),
+        ):
+            self.assertEqual(main(), 1)
+        self.assertIn("Configuration comparison", out.getvalue())
+        self.assertIn("DIFF control_hz", out.getvalue())
+
+        bad = self.root / "bad.json"
+        bad.write_text(json.dumps({"control_hz": "fifty", "action_dim": 1}))
+        result = self.call("doctor", self.left, "--deployment", bad, code=1)
+        codes = [issue["code"] for issue in result["issues"]]
+        self.assertIn("invalid_config_field", codes)
+        self.assertIn("deployment_mismatch", codes)
+
+        yaml_bad = self.root / "bad.yaml"
+        yaml_bad.write_text("control_hz: [unclosed\n")
+        result = self.call("doctor", self.left, "--deployment", yaml_bad, code=1)
+        self.assertIn(
+            "config_parse_error", [issue["code"] for issue in result["issues"]]
+        )
+        result = self.call(
+            "doctor", self.left, "--deployment", self.root / "missing.json", code=1
+        )
+        self.assertIn("config_io_error", [issue["code"] for issue in result["issues"]])
+
+        ep = json.loads((self.left / "trace.json").read_text())[0]
+        two_runs = self.root / "two.json"
+        two_runs.write_text(json.dumps([dict(ep, runs=ep["runs"] * 2)]))
+        result = self.call("doctor", self.left, two_runs, code=1)
+        self.assertIn(
+            "invalid_run_count", [issue["code"] for issue in result["issues"]]
+        )
+
     def test_config(self):
         self.assertEqual(config_diff({"a/b": None}, {})[0]["path"], "/a~1b")
         self.assertEqual(config_diff({"a": False}, {"a": 0})[0]["status"], "changed")

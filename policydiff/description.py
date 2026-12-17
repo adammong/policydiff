@@ -48,6 +48,71 @@ def is_sdf(path):
     return Path(path).suffix.lower() == ".sdf"
 
 
+_MOVABLE_JOINT_TYPES = frozenset({"revolute", "continuous", "prismatic"})
+
+
+def load_urdf_root(path, *, packages=None, xacro_args=None):
+    """Return the normalized URDF root element for URDF, xacro or SDF paths."""
+    path = Path(path).resolve()
+    if not path.is_file():
+        raise ValueError(f"Missing robot description {path}")
+    urdf = path.suffix.lower() == ".urdf" or is_xacro(path)
+    sdf = is_sdf(path)
+    if not (urdf or sdf):
+        return None
+    if xacro_args and not is_xacro(path):
+        raise ValueError("xacro arguments require a .xacro file")
+    resolver = PackageResolver(path, packages)
+    if is_xacro(path):
+        robot = ET.fromstring(expand_xacro(path, xacro_args, resolver))
+    elif sdf:
+        robot = ET.fromstring(sdf_to_urdf(path))
+    else:
+        robot = ET.parse(path).getroot()
+    if robot.tag != "robot":
+        raise ValueError(f"Expected a URDF <robot> in {path}")
+    return robot
+
+
+def urdf_binding_joints(robot):
+    """Return movable non-mimic joint names and mimic definitions in URDF order."""
+    if robot.tag != "robot":
+        raise ValueError("Expected URDF with unique movable joints")
+    names = []
+    mimic = {}
+    seen = set()
+    for joint in robot.findall("joint"):
+        kind = joint.get("type")
+        name = joint.get("name")
+        if kind == "fixed":
+            continue
+        if kind not in _MOVABLE_JOINT_TYPES:
+            raise ValueError("Use attach_model with full qpos for free or ball joints")
+        if not isinstance(name, str) or not name or name in seen:
+            raise ValueError("Expected URDF with unique movable joints")
+        seen.add(name)
+        mimic_element = joint.find("mimic")
+        if mimic_element is None:
+            names.append(name)
+            continue
+        parent = mimic_element.get("joint")
+        if not isinstance(parent, str) or not parent:
+            raise ValueError(f"Mimic joint {name!r} is missing a parent joint")
+        try:
+            multiplier = float(mimic_element.get("multiplier", "1"))
+            offset = float(mimic_element.get("offset", "0"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid mimic settings on joint {name!r}") from exc
+        mimic[name] = (parent, multiplier, offset)
+    if not names:
+        raise ValueError("Expected URDF with unique movable joints")
+    movable = set(names) | set(mimic)
+    for name, (parent, _, _) in mimic.items():
+        if parent not in movable:
+            raise ValueError(f"Mimic joint {name!r} references unknown joint {parent!r}")
+    return names, mimic
+
+
 def load_model(path, *, packages=None, xacro_args=None):
     """Compile a local MJCF, URDF, xacro or Gazebo SDF file into an MjModel.
 

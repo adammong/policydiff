@@ -29,6 +29,7 @@ def attach_model(
     groups=None,
     attribution=None,
     action_unit=None,
+    action_joint_names=None,
     packages=None,
     xacro_args=None,
 ):
@@ -116,10 +117,15 @@ def attach_model(
         data.qpos[:] = row
         mj.mj_forward(m, data)
         poses.append(np.column_stack((data.xpos, data.xquat)).round(8).tolist())
+    action_joints = (
+        [j["name"] for j in joints]
+        if action_joint_names is None
+        else list(action_joint_names)
+    )
     if action_unit is not None and (
         not isinstance(action_unit, str)
         or not action_unit
-        or any(j["name"] not in run.schema[1] for j in joints)
+        or any(name not in run.schema[1] for name in action_joints)
     ):
         raise ValueError(
             "Action heatmaps require a unit and matching joint names in actions"
@@ -159,21 +165,59 @@ def bind_recordings(episodes, path, *, action_unit=None, packages=None, xacro_ar
         for k in model.jnt_type
     ):
         raise ValueError("Use attach_model with full qpos for free or ball joints")
-    names = [model.joint(i).name for i in range(model.njnt)]
+    model_names = [model.joint(i).name for i in range(model.njnt)]
+    required_names = model_names
+    mimic = {}
+    if not isinstance(path, mj.MjModel):
+        from .description import load_urdf_root, urdf_binding_joints
+
+        root = load_urdf_root(path, packages=packages, xacro_args=xacro_args)
+        if root is not None:
+            required_names, mimic = urdf_binding_joints(root)
+            known = set(required_names) | set(mimic)
+            if any(name not in known for name in model_names):
+                required_names, mimic = model_names, {}
+    action_joints = (
+        [name for name in model_names if name not in mimic] if mimic else None
+    )
     for ep in episodes:
         if "signals" not in ep:
             raise ValueError("Expected a generic PolicyDiff recording")
         state = ep["signals"][0]
-        missing = [name for name in names if not name or state.count(name) != 1]
+        missing = [name for name in required_names if not name or state.count(name) != 1]
         if missing:
             raise ValueError(
                 f"Expected exactly one state column per joint. Check {missing}"
             )
-        cols = [state.index(name) + 1 for name in names]
+        cols = {name: state.index(name) + 1 for name in required_names}
         for r in ep["runs"]:
             run = SimpleNamespace(frames=r["frames"], schema=ep["signals"])
-            poses = [[row[j] for j in cols] for row in run.frames]
-            attach_model(run, model, poses, action_unit=action_unit)
+            poses = []
+            for row in run.frames:
+                values = {name: row[cols[name]] for name in required_names}
+
+                def resolve(name, stack=()):
+                    if name in values:
+                        return values[name]
+                    if name not in mimic:
+                        raise ValueError(
+                            f"Expected exactly one state column per joint. Check {[name]}"
+                        )
+                    if name in stack:
+                        raise ValueError(f"Cyclic mimic joint definition for {name!r}")
+                    parent, multiplier, offset = mimic[name]
+                    value = multiplier * resolve(parent, stack + (name,)) + offset
+                    values[name] = value
+                    return value
+
+                poses.append([resolve(name) for name in model_names])
+            attach_model(
+                run,
+                model,
+                poses,
+                action_unit=action_unit,
+                action_joint_names=action_joints,
+            )
             ep["model"] = run.model
             r["motion"] = run.motion
     return episodes
