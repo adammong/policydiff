@@ -8,7 +8,7 @@ import sys
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .artifacts import check, read_json
 from .geometry import bind_recordings
@@ -147,6 +147,60 @@ def render(path=None, *, episodes=None, demos=True):
     ).replace("DATA_HERE", payload, 1)
 
 
+def render_comparison(inputs, *, classic=False):
+    """Build a self-contained comparison from paired or separate recordings."""
+    from .artifacts import discover, paired
+
+    if len(inputs) > 2:
+        raise ValueError("Provide one paired recording or two single-run traces")
+    paths = []
+    for source in inputs:
+        trace = discover(source, {"trace"}).get("trace")
+        if not trace:
+            raise ValueError(f"Expected a recording in {source}")
+        paths.append(trace)
+    episodes = paired(paths) if paths else read(None)
+    if any(
+        ep.get("model")
+        or any(r.get("skeleton") or r.get("motion") for r in ep["runs"])
+        for ep in episodes
+    ):
+        # Preserve mesh rendering and joint heatmaps for articulated recordings.
+        return render(episodes=episodes, demos=False)
+    from .milestones import detect, resolve_signal
+
+    for episode in episodes:
+        episode.pop("gripperEvents", None)
+        signal = resolve_signal(episode) if "signals" in episode else None
+        if signal:
+            _, name, column = signal
+            runs = episode["runs"]
+            common = min(len(run["frames"]) for run in runs)
+            values = [[row[column] for row in run["frames"]] for run in runs]
+            events = detect(values, episode["dt"], name)
+            episode["gripperEvents"] = [
+                {"row": event["row"], "run": i, "label": event["label"], "column": column}
+                for i, switches in enumerate(events)
+                for event in switches
+                if event["row"] < common
+            ]
+    payload = json.dumps(episodes, allow_nan=False, separators=(",", ":")).replace(
+        "<", r"\u003c"
+    )
+    classic_attr = " data-classic" if classic else ""
+    css = (ROOT / "compare.css").read_text(encoding="utf8")
+    js = (ROOT / "compare.js").read_text(encoding="utf8")
+    notices = (ROOT / "compare-LICENSE.txt").read_text(encoding="utf8")
+    return (
+        '<!doctype html><html lang="en"><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f'<meta name="color-scheme" content="dark"><title>PolicyDiff · Compare</title><style>{css}</style>'
+        f'<div id="root"{classic_attr}></div>'
+        f'<script type="application/json" id="recordings">{payload}</script>'
+        f'<script>{js}</script><!--{notices}--></html>'
+    )
+
+
 def render_site(out_dir, *, path=None, episodes=None, demos=True):
     if not demos and episodes == "arm":
         raise ValueError("Cannot select --arm when demos are disabled")
@@ -189,25 +243,31 @@ def render_site(out_dir, *, path=None, episodes=None, demos=True):
     return out
 
 
-def _viewer_handler(html):
+def _viewer_handler(html, classic=False):
     content = html.encode()
 
     class Viewer(BaseHTTPRequestHandler):
         def do_GET(self):
-            if urlsplit(self.path).path not in ("/", "/index.html"):
+            url = urlsplit(self.path)
+            home = url.path in ("/", "/index.html")
+            if classic and (url.path == "/classic" or (home and "url" in parse_qs(url.query))):
+                page = render().encode()
+            elif home:
+                page = content
+            else:
                 return self.send_error(404)
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(content)))
+            self.send_header("Content-Length", str(len(page)))
             self.end_headers()
-            self.wfile.write(content)
+            self.wfile.write(page)
 
     return Viewer
 
 
-def serve(html, port, launch):
-    with ThreadingHTTPServer(("127.0.0.1", port), _viewer_handler(html)) as server:
+def serve(html, port, launch, *, classic=False):
+    with ThreadingHTTPServer(("127.0.0.1", port), _viewer_handler(html, classic)) as server:
         url = f"http://127.0.0.1:{server.server_port}/"
         print(f"PolicyDiff at {url} (Ctrl+C to stop)", flush=True)
         if launch:
@@ -266,6 +326,11 @@ def main():
     from . import diff
 
     diff.register(cmd)
+    compare = cmd.add_parser("compare", help="Explore paired recordings in the React viewer")
+    compare.add_argument("inputs", nargs="*", type=Path)
+    compare.add_argument("--html", type=Path, help="Save an offline comparison instead of serving")
+    compare.add_argument("--port", type=int, default=8765)
+    compare.add_argument("--no-browser", action="store_true")
     view = cmd.add_parser("serve", help="Start the viewer with optional paired JSON")
     view.add_argument("file", nargs="?")
     view.add_argument("--arm", action="store_true", help="Open the UR5e mesh demo")
@@ -416,6 +481,17 @@ def main():
     else:
         args = parser.parse_args(argv)
     try:
+        if args.command is None:
+            html = render_comparison([], classic=True)
+            serve(html, 8765, True, classic=True)
+            return 0
+        if args.command == "compare":
+            html = render_comparison(args.inputs)
+            if args.html:
+                args.html.write_text(html, encoding="utf8")
+            else:
+                serve(html, args.port, not args.no_browser)
+            return 0
         if args.command in ("diff", "doctor", "test"):
             return diff.run(args)
         if args.command == "tabular":

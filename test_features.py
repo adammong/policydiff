@@ -765,6 +765,26 @@ class Features(unittest.TestCase):
         self.assertIn('.json.gz',html)
         self.assertEqual(sum(r['regression'] for r in report()),1)
 
+    def test_default_viewer_keeps_recording_links(self):
+        import threading
+        from http.server import ThreadingHTTPServer
+        from urllib.request import urlopen
+        from unittest.mock import patch
+        from policydiff.cli import _viewer_handler
+
+        handler = _viewer_handler("react", classic=True)
+        handler.log_message = lambda *args: None
+        with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with patch("policydiff.cli.render", return_value="classic"):
+                    for path, expected in (("/", b"react"), ("/classic", b"classic"),
+                                           ("/?url=recording.json", b"classic")):
+                        with urlopen(f"http://127.0.0.1:{server.server_port}{path}") as resp:
+                            self.assertEqual(resp.read(), expected)
+            finally:
+                server.shutdown()
+
     def test_viewer_server_query_params(self):
         import threading
         from http.server import ThreadingHTTPServer

@@ -22,6 +22,23 @@ Watch SAC and TD3 hop side by side on seed 42. **Peak Δ** jumps to the largest 
 
 [Watch the full 17-second demo (MP4)](https://raw.githubusercontent.com/adammong/policydiff/main/demo.mp4)
 
+## Interactive comparison
+
+Run `policydiff` or `policydiff compare` after installation for the dark 3D Hopper replay. Drag to orbit, scroll to zoom, and scrub the signal chart to move both recordings. **Peak gap** jumps to the largest absolute difference in the selected signal over the shared frames. **Inspect** shows frame values.
+
+```bash
+policydiff compare
+policydiff compare pair.json
+policydiff compare baseline.json candidate.json
+policydiff compare pair.json --html review.html
+```
+
+On recordings with detected gripper events, the viewer starts at the first close in the baseline, or the candidate if only it closes. Choose **Gripper events** to jump to a threshold crossing. A close indicates a signal drop, not confirmed contact. Other recordings start at the peak gap in the first signal.
+
+The first run is the baseline. Episodes are ordered by candidate return minus baseline return, lowest first. Two input files must each contain single-run recordings with matching task and seed. The viewer replays saved data locally and does not execute policies. Generic recordings show camera frames or signal values. Recordings with robot models or skeletons open in the existing viewer, which also remains available via `policydiff serve`.
+
+The Python package includes the compiled frontend. To rebuild after editing the React source, run `npm ci` and `npm run build` in `frontend/`, then rebuild the wheel. Include the generated JS, CSS and license notices with source changes.
+
 ## Install and launch
 
 Once published on PyPI, run it directly or install it as an isolated CLI tool:
@@ -38,7 +55,7 @@ python -m pip install .
 policydiff
 ```
 
-Alternatively install a built wheel with `python -m pip install policydiff-*.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/ and serves only the viewer page. Use Ctrl+C to quit.
+Alternatively install a built wheel with `python -m pip install policydiff-*.whl`. Run `python -m policydiff` if the scripts folder is outside PATH. The viewer opens http://127.0.0.1:8765/. Use **Classic viewer** from the default demo for file import, evaluation summaries and the UR5e demo. Use Ctrl+C to quit.
 
 ```bash
 policydiff serve pair.json --no-browser --port 8765
@@ -251,7 +268,7 @@ b = capture('Candidate', 'Hardware', robot_samples)
 save('pair.json', a, b, dt=0.02, task='Arm reach')
 ```
 
-Choose **Import**, drop a `.json` or `.json.gz` file onto the viewer, or open `?url=https://...` for a CORS-enabled recording URL (such as Hugging Face `resolve/` or GitHub raw). Files are processed in your browser and never uploaded. Supply at least two frames per run. Use identical signal names, ordering, units, frames of reference, time origin and sampling intervals. Align different clocks and sample rates before recording. JPEG bytes are optional. Without images, each panel displays the selected signal. When runs were recorded independently, as with real-robot evaluations, pick **Sync: motion start** to line up the moment each run first leaves its starting pose and skip the later run's leading idle, **Sync: milestones** to line up task events such as grasp and release, or **Sync: phase (DTW)** to match corresponding phases with dynamic time warping when one run is faster. The chart and frame inspector then compare matched samples, the clock shows each run's own time, and Peak Δ reflects the alignment. Phase sync can match genuinely different motions to each other, so treat it as a viewing aid rather than evidence. Sync is available for imported recordings without a 3D model.
+In the classic viewer (`policydiff serve`), choose **Import**, drop a `.json` or `.json.gz` file onto the viewer, or open `?url=https://...` for a CORS-enabled recording URL (such as Hugging Face `resolve/` or GitHub raw). Files are processed in your browser and never uploaded. Supply at least two frames per run. Use identical signal names, ordering, units, frames of reference, time origin and sampling intervals. Align different clocks and sample rates before recording. JPEG bytes are optional. Without images, each panel displays the selected signal. When runs were recorded independently, as with real-robot evaluations, pick **Sync: motion start** to line up the moment each run first leaves its starting pose and skip the later run's leading idle, **Sync: milestones** to line up task events such as grasp and release, or **Sync: phase (DTW)** to match corresponding phases with dynamic time warping when one run is faster. The chart and frame inspector then compare matched samples, the clock shows each run's own time, and Peak Δ reflects the alignment. Phase sync can match genuinely different motions to each other, so treat it as a viewing aid rather than evidence. Sync is available for imported recordings without a 3D model.
 
 ### Milestones
 
