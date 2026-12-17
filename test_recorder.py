@@ -110,6 +110,50 @@ class RecorderTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 recorder.save(path, short, short, dt=0.1)
 
+    def test_writers_validate_dt_seed_and_task(self):
+        a = self.make_run("a")
+        b = self.make_run("b")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "episode.json"
+            for dt in (0, 61, 120, -0.1, float("nan"), float("inf"), True, "0.02", None):
+                with self.subTest(dt=dt):
+                    with self.assertRaises(ValueError):
+                        recorder.episode(a, b, dt=dt)
+                    with self.assertRaises(ValueError):
+                        recorder.save(path, a, b, dt=dt)
+                    with self.assertRaises(ValueError):
+                        recorder.save_run(path, a, dt=dt)
+            for seed in (True, False, "s1", 1.5, None):
+                with self.subTest(seed=seed):
+                    with self.assertRaises(ValueError):
+                        recorder.episode(a, b, dt=0.02, seed=seed)
+                    with self.assertRaises(ValueError):
+                        recorder.save(path, a, b, dt=0.02, seed=seed)
+                    with self.assertRaises(ValueError):
+                        recorder.save_run(path, a, dt=0.02, seed=seed)
+            for task in (None, 123, ["Reach"]):
+                with self.subTest(task=task):
+                    with self.assertRaises(ValueError):
+                        recorder.episode(a, b, dt=0.02, task=task)
+                    with self.assertRaises(ValueError):
+                        recorder.save(path, a, b, dt=0.02, task=task)
+                    with self.assertRaises(ValueError):
+                        recorder.save_run(path, a, dt=0.02, task=task)
+
+            valid = recorder.episode(a, b, dt=0.02, seed=1, task="Reach")
+            for field, value in (
+                ("dt", 120),
+                ("dt", float("nan")),
+                ("seed", True),
+                ("seed", "s1"),
+                ("task", None),
+            ):
+                bad = dict(valid)
+                bad[field] = value
+                with self.subTest(field=field, value=value):
+                    with self.assertRaises(ValueError):
+                        recorder.save_episodes(path, [bad])
+
     def test_record_gym_collects_samples_and_stops_on_termination(self):
         class FakeEnv:
             def __init__(self):
@@ -664,8 +708,56 @@ class FormatConformanceTests(unittest.TestCase):
             with self.subTest(fixture=path.name):
                 data = json.loads(path.read_text(encoding="utf8"))
                 with self.assertRaises(ValueError):
-                    for ep in _iter_episodes(data):
-                        validate(ep)
+                    validate(data)
+
+    def test_cli_read_enforces_full_validation_and_accepts_single_episode_dict(self):
+        a = recorder.Run("a")
+        b = recorder.Run("b")
+        for i in range(2):
+            a.log({"q": i}, {"u": i}, i)
+            b.log({"q": i + 1}, {"u": i + 1}, i)
+        base = recorder.episode(a, b, dt=0.02, seed=0, task="Read")
+        expected = {
+            "paired_bad_seed_bool.json": "invalid_seed",
+            "paired_bool_frame.json": "non_finite_value",
+            "paired_string_frames.json": "invalid_frames",
+            "paired_string_frame_value.json": "non_finite_value",
+            "paired_duplicate_task_seed.json": "duplicate_episode_key",
+        }
+        for name, code in expected.items():
+            with self.subTest(fixture=name):
+                with self.assertRaisesRegex(ValueError, code):
+                    read(FIXTURES / "invalid" / name)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for value in (float("nan"), float("inf")):
+                bad = json.loads(json.dumps(base))
+                bad["runs"][1]["frames"][1][2] = value
+                path = root / "nonfinite.json"
+                path.write_text(json.dumps([bad]), encoding="utf8")
+                with self.subTest(value=value):
+                    with self.assertRaisesRegex(ValueError, "non_finite_value"):
+                        read(path)
+
+            duplicate = json.loads(json.dumps([base, base]))
+            path = root / "duplicate.json"
+            path.write_text(json.dumps(duplicate), encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "duplicate_episode_key"):
+                read(path)
+
+            single = root / "single.json"
+            single.write_text(json.dumps(base), encoding="utf8")
+            loaded = read(single)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["task"], "Read")
+
+            unpaired = root / "single_run.json"
+            unpaired.write_text(
+                json.dumps([dict(base, runs=base["runs"][:1])]), encoding="utf8"
+            )
+            with self.assertRaisesRegex(ValueError, "Expected paired runs"):
+                read(unpaired)
 
     def test_bundled_recordings_pass_validate(self):
         hopper = json.loads((ROOT / "policydiff" / "episodes.json").read_text(encoding="utf8"))
@@ -703,8 +795,14 @@ class FormatSchemaTests(unittest.TestCase):
         for path in invalid_files:
             with self.subTest(fixture=path.name):
                 data = json.loads(path.read_text(encoding="utf8"))
-                with self.assertRaises(self.jsonschema.ValidationError):
+                try:
                     self.validator.validate(data)
+                except self.jsonschema.ValidationError:
+                    continue
+                # Semantic-only errors such as duplicate (task, seed) keys cannot be
+                # expressed in JSON Schema, but still must fail validation.
+                with self.assertRaises(ValueError):
+                    validate(data)
 
     def test_bundled_examples_match_schema(self):
         hopper = json.loads((ROOT / "policydiff" / "episodes.json").read_text(encoding="utf8"))
