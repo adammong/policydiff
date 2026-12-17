@@ -3160,7 +3160,7 @@ class OnnxRunnerEdgeCaseTests(unittest.TestCase):
     def test_scalar_input_and_output_rank_handling(self):
         import numpy as np
         from onnx import helper, numpy_helper
-        from policydiff import OnnxRunner
+        from policydiff import OnnxRunner, onnx_same_input
 
         with TemporaryDirectory() as tmp:
             path = self._make_model(
@@ -3180,8 +3180,89 @@ class OnnxRunnerEdgeCaseTests(unittest.TestCase):
             self.assertEqual(out.shape, (1,))
             np.testing.assert_array_equal(out, [5.0])
             np.testing.assert_array_equal(runner(np.array(4.0)), [7.0])
+            # Gymnasium Box(shape=(1,)) observations squeeze to the scalar input.
+            out = runner([2.0])
+            self.assertEqual(out.shape, (1,))
+            np.testing.assert_array_equal(out, [5.0])
+            np.testing.assert_array_equal(
+                runner(np.array([[1.0], [2.0]])), [[4.0], [5.0]]
+            )
             with self.assertRaises(ValueError):
-                runner([2.0])
+                runner([2.0, 3.0])
+            with self.assertRaises(ValueError):
+                runner([[1.0, 2.0]])
+
+            actions = onnx_same_input(path, [[1.0], [2.0]])
+            np.testing.assert_array_equal(actions, [[4.0], [5.0]])
+
+    def test_scalar_extra_input_accepts_size_one_vector(self):
+        import numpy as np
+        from onnx import helper
+        from policydiff import OnnxRunner
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'scalar_extra',
+                [helper.make_node('Add', ['obs', 'gain'], ['actions'])],
+                inputs=[('obs', ['batch', 2]), ('gain', [])],
+                outputs=[('actions', ['batch', 2])],
+            )
+            for gain in (1.0, [1.0]):
+                runner = OnnxRunner(
+                    path,
+                    input_name='obs',
+                    output_name='actions',
+                    extra_inputs={'gain': gain},
+                )
+                np.testing.assert_array_equal(runner([1.0, 2.0]), [2.0, 3.0])
+            with self.assertRaises(ValueError):
+                OnnxRunner(
+                    path,
+                    input_name='obs',
+                    output_name='actions',
+                    extra_inputs={'gain': [1.0, 2.0]},
+                )
+
+    def test_unknown_rank_input_and_extra_input_accept_any_shape(self):
+        import numpy as np
+        from onnx import helper
+        from policydiff import OnnxRunner, onnx_same_input
+
+        with TemporaryDirectory() as tmp:
+            # ``None`` shape -> tensor type without a ``shape`` field (unknown rank).
+            path = self._make_model(
+                tmp,
+                'unknown_rank',
+                [helper.make_node('Add', ['obs', 'bias'], ['actions'])],
+                inputs=[('obs', None), ('bias', None)],
+                outputs=[('actions', None)],
+            )
+            runner = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'bias': [1.0, 2.0, 3.0]},
+            )
+            self.assertIsNone(runner.input_shape)
+            np.testing.assert_array_equal(
+                runner([1.0, 1.0, 1.0]), [2.0, 3.0, 4.0]
+            )
+            np.testing.assert_array_equal(
+                runner([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]),
+                [[1.0, 2.0, 3.0], [2.0, 3.0, 4.0]],
+            )
+            np.testing.assert_array_equal(
+                onnx_same_input(runner, [[0.0, 0.0, 0.0]]), [[1.0, 2.0, 3.0]]
+            )
+
+            scalar_bias = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'bias': 0.5},
+            )
+            np.testing.assert_array_equal(scalar_bias([1.0, 2.0]), [1.5, 2.5])
 
 
 @unittest.skipUnless(
