@@ -58,6 +58,21 @@ class DiffCLI(unittest.TestCase):
         if code != 2:
             return json.loads(stdout.getvalue())
 
+    def call_check(self, path, *args, code=0):
+        stdout = io.StringIO()
+        with (
+            patch("sys.argv", ["policydiff", "check", str(path), *map(str, args)]),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            try:
+                status = main()
+            except SystemExit as e:
+                status = e.code
+        self.assertEqual(status, code)
+        if code != 2:
+            return json.loads(stdout.getvalue())
+
     def test_demo(self):
         result = self.call("diff", "--stat", "--failures-only")
         self.assertEqual(result["episodes"][0]["seed"], 7)
@@ -160,6 +175,127 @@ class DiffCLI(unittest.TestCase):
         row = self.call("diff", self.trace, "--frequency")["episodes"][0]["actions"][0]
         self.assertEqual(row["a_hz"], 10)
         self.assertIsNone(row["b_hz"])
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "analysis extra")
+    def test_frequency_zero_spectrum(self):
+        a, b = Run("base"), Run("candidate")
+        for value in (1.0, 0.0, 0.0, -1.0):
+            a.log({"q": 0.0}, {"u": value}, 0)
+            b.log({"q": 0.0}, {"u": value}, 0)
+        path = self.root / "hanning.json"
+        save(path, a, b, dt=0.02)
+        row = self.call("diff", path, "--frequency")["episodes"][0]["actions"][0]
+        self.assertIsNone(row["a_hz"])
+        self.assertIsNone(row["b_hz"])
+
+    def test_signal_stats_numerical_edges(self):
+        from policydiff.diff import signal_stats
+
+        def stats_for(x, y):
+            ep = {
+                "dt": 0.1,
+                "seed": 0,
+                "task": "Edge",
+                "signals": [[], ["u"]],
+                "runs": [
+                    {
+                        "name": "a",
+                        "source": "Simulation",
+                        "outcome": "Recorded",
+                        "score": 0.0,
+                        "frames": [[0.0, float(v)] for v in x],
+                    },
+                    {
+                        "name": "b",
+                        "source": "Simulation",
+                        "outcome": "Recorded",
+                        "score": 0.0,
+                        "frames": [[0.0, float(v)] for v in y],
+                    },
+                ],
+            }
+            return signal_stats(ep, False, False)[0]
+
+        for x, y in (
+            ([0.1] * 8, [0.1] * 8),
+            ([0.1] * 8, [i / 10 for i in range(8)]),
+        ):
+            self.assertIsNone(stats_for(x, y)["correlation"])
+
+        for tiny in (1e-100, 1e-160):
+            ramp = [i * tiny for i in range(8)]
+            row = stats_for(ramp, ramp)
+            self.assertAlmostEqual(row["correlation"], 1.0)
+            for key in ("mae", "rmse", "peak", "seconds", "correlation"):
+                self.assertTrue(math.isfinite(row[key]), (tiny, key, row))
+
+        for huge in (1e200, 1e308):
+            for x, y in (
+                ([huge] * 8, [0.0] * 8),
+                ([huge, -huge] * 4, [-huge, huge] * 4),
+            ):
+                row = stats_for(x, y)
+                for key in ("mae", "rmse", "peak", "seconds", "correlation"):
+                    if row[key] is not None:
+                        self.assertTrue(math.isfinite(row[key]), (huge, key, row))
+                json.dumps(row, allow_nan=False)
+
+    def test_diff_extreme_finite_frames_json(self):
+        for huge in (1e200, 1e308):
+            a, b = Run("base"), Run("candidate")
+            for _ in range(4):
+                a.log({"q": huge}, {"u": huge}, 0)
+                b.log({"q": 0.0}, {"u": 0.0}, 0)
+            path = self.root / f"extreme-{huge!r}.json"
+            save(path, a, b, dt=0.05)
+            result = self.call("diff", path, "--actions", "--observations")
+            episode = result["episodes"][0]
+            for section in ("actions", "observations"):
+                row = episode[section][0]
+                for key in ("mae", "rmse", "peak", "seconds"):
+                    self.assertTrue(math.isfinite(row[key]), (huge, section, key, row))
+
+    def test_score_delta_overflow_is_rejected(self):
+        data = json.loads(self.trace.read_text())
+        data[0]["runs"][0]["score"] = 1e308
+        data[0]["runs"][1]["score"] = -1e308
+        path = self.root / "score-overflow.json"
+        path.write_text(json.dumps(data))
+        self.call_check(path, code=2)
+        spec = self.root / "spec.json"
+        spec.write_text(
+            json.dumps({"tests": [{"metric": "return_delta", "max": 0}]})
+        )
+        self.call("test", spec, path, code=2)
+
+    def test_float_noise_delta_consistency(self):
+        data = json.loads(self.trace.read_text())
+        first = dict(data[0], seed=0)
+        first["runs"] = [
+            dict(first["runs"][0], score=0.6000000000000001),
+            dict(first["runs"][1], score=0.6),
+        ]
+        second = dict(data[0], seed=1)
+        second["runs"] = [
+            dict(second["runs"][0], score=1.00000000001),
+            dict(second["runs"][1], score=1.0),
+        ]
+        path = self.root / "float-noise.json"
+        path.write_text(json.dumps([first, second]))
+
+        checks = self.call_check(path, code=0)
+        self.assertEqual([row["regression"] for row in checks], [False, False])
+        self.assertEqual([row["delta"] for row in checks], [0, 0])
+
+        failures = self.call("diff", path, "--failures-only", "--stat")
+        self.assertEqual(failures["summary"]["total"], 2)
+        self.assertEqual(failures["summary"]["shown"], 0)
+        self.assertEqual(failures["summary"]["lower_returns"], 0)
+        self.assertEqual(failures["episodes"], [])
+
+        rows = self.call("diff", path, "--stat")
+        self.assertEqual(rows["summary"]["lower_returns"], 0)
+        self.assertEqual([row["delta"] for row in rows["episodes"]], [0, 0])
 
     @unittest.skipUnless(importlib.util.find_spec("numpy"), "weights extra")
     def test_weights(self):

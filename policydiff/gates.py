@@ -15,7 +15,6 @@ def test_suite(spec, path=None):
     for ep in paired([path or DEMO]):
         a, b = ep["runs"]
         metrics = {
-            "return_delta": b["score"] - a["score"],
             "return": b["score"],
             "duration": len(b["frames"]) * ep["dt"],
         }
@@ -38,10 +37,15 @@ def test_suite(spec, path=None):
                 raise ValueError("Specify finite numeric min or max")
             if len(bounds) == 2 and test["min"] > test["max"]:
                 raise ValueError("min exceeds max")
-            if metric in metrics:
+            if metric == "return_delta" or metric in metrics:
                 if "signal" in test:
                     raise ValueError("Unexpected signal on episode metric")
-                value = metrics[metric]
+                if metric == "return_delta":
+                    value = b["score"] - a["score"]
+                    if not isfinite(value):
+                        raise ValueError("Score delta overflows the finite range")
+                else:
+                    value = metrics[metric]
             else:
                 group, _, measure = metric.partition(".")
                 if group not in (
@@ -58,6 +62,8 @@ def test_suite(spec, path=None):
                         )
                     }
                 value = signals[group][test["signal"]][measure]
+            if not isfinite(value):
+                raise ValueError(f"Non-finite value for metric {metric}")
             passed = (
                 test.get("min", -float("inf")) <= value <= test.get("max", float("inf"))
             )

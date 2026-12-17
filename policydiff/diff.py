@@ -2,6 +2,7 @@
 
 import json
 import math
+import sys
 from html import escape
 from pathlib import Path
 from statistics import fmean
@@ -21,6 +22,89 @@ from .artifacts import (
 )
 
 KINDS = {"trace", "config", "weights"}
+DELTA_EPSILON = 1e-9
+
+
+def score_delta(baseline, candidate):
+    delta = candidate - baseline
+    if not math.isfinite(delta):
+        raise ValueError("Score delta overflows the finite range")
+    return 0.0 if abs(delta) <= DELTA_EPSILON else delta
+
+
+def _finite_or_max(value):
+    if math.isfinite(value):
+        return value
+    return math.copysign(sys.float_info.max, value)
+
+
+def _safe_mean(values):
+    try:
+        result = fmean(values)
+    except OverflowError:
+        result = math.inf
+    if math.isfinite(result):
+        return result
+    scale = max((abs(v) for v in values), default=0.0)
+    if not scale:
+        return 0.0
+    return _finite_or_max(
+        scale * (math.fsum(v / scale for v in values) / len(values))
+    )
+
+
+def _safe_rms(values):
+    if not values:
+        return 0.0
+    try:
+        result = math.sqrt(fmean(v * v for v in values))
+        if math.isfinite(result):
+            return result
+    except OverflowError:
+        pass
+    scale = max(abs(v) for v in values)
+    if not scale:
+        return 0.0
+    scaled = math.sqrt(
+        math.fsum((v / scale) ** 2 for v in values) / len(values)
+    )
+    return _finite_or_max(scale * scaled)
+
+
+def _differences(x, y):
+    d = [abs(u - v) for u, v in zip(x, y)]
+    if all(math.isfinite(v) for v in d):
+        return d
+    scale = max([*(abs(v) for v in x), *(abs(v) for v in y), 0.0])
+    if not scale:
+        return [0.0] * len(d)
+    return [
+        _finite_or_max(scale * abs(u / scale - v / scale))
+        for u, v in zip(x, y)
+    ]
+
+
+def _correlation(x, y):
+    scale = max([*(abs(v) for v in x), *(abs(v) for v in y), 0.0])
+    if not scale:
+        return None
+    xs = [v / scale for v in x]
+    ys = [v / scale for v in y]
+    mx, my = fmean(xs), fmean(ys)
+    dx = [v - mx for v in xs]
+    dy = [v - my for v in ys]
+    xx = math.fsum(v * v for v in dx)
+    yy = math.fsum(v * v for v in dy)
+    tolerance = len(x) * 1e-24
+    if xx <= tolerance or yy <= tolerance:
+        return None
+    xy = math.fsum(u * v for u, v in zip(dx, dy))
+    denominator = math.sqrt(xx * yy)
+    if not denominator or not math.isfinite(denominator):
+        return None
+    return max(-1.0, min(1.0, xy / denominator))
+
+
 OBS = [
     "height",
     "pitch",
@@ -85,25 +169,17 @@ def signal_stats(ep, observations, same_input, frequency=False):
             y = [float(r[idx]) for _, r in rows]
         else:
             y = [sample(r, j + 3 if same_input else j) for _, r in rows]
-        d = [abs(u - v) for u, v in zip(x, y)]
+        d = _differences(x, y)
         peak = d.index(max(d))
-        mx, my = fmean(x), fmean(y)
-        xx = sum((v - mx) ** 2 for v in x)
-        yy = sum((v - my) ** 2 for v in y)
-        corr = (
-            sum((u - mx) * (v - my) for u, v in zip(x, y)) / math.sqrt(xx * yy)
-            if xx and yy
-            else None
-        )
         stats = {
             "signal": name,
             "samples": len(d),
-            "mae": fmean(d),
-            "rmse": math.sqrt(fmean(v * v for v in d)),
+            "mae": _safe_mean(d),
+            "rmse": _safe_rms(d),
             "peak": d[peak],
             "step": peak,
             "seconds": peak * ep["dt"],
-            "correlation": corr,
+            "correlation": _correlation(x, y),
         }
         if frequency:
             import numpy as np
@@ -111,11 +187,20 @@ def signal_stats(ep, observations, same_input, frequency=False):
             def dominant(values):
                 if len(values) < 4 or min(values) == max(values):
                     return None
+                scale = max(abs(v) for v in values)
+                if not scale:
+                    return None
+                normalized = [v / scale for v in values]
+                centered = [v - fmean(normalized) for v in normalized]
                 spectrum = np.abs(
                     np.fft.rfft(
-                        (np.array(values) - fmean(values)) * np.hanning(len(values))
+                        np.array(centered) * np.hanning(len(values))
                     )
                 )
+                if not spectrum.size or not np.isfinite(spectrum).all():
+                    return None
+                if not np.any(spectrum > 0):
+                    return None
                 return (int(np.argmax(spectrum[1:])) + 1) / (len(values) * ep["dt"])
 
             stats.update(a_hz=dominant(x), b_hz=dominant(y))
@@ -168,7 +253,7 @@ def compare(args):
         details = []
         for ep in all_eps:
             a, b = ep["runs"]
-            delta = b["score"] - a["score"]
+            delta = score_delta(a["score"], b["score"])
             if args.failures_only and delta >= 0:
                 continue
             episodes.append(ep)
@@ -201,7 +286,9 @@ def compare(args):
             "total": len(all_eps),
             "shown": len(details),
             "lower_returns": sum(r["delta"] < 0 for r in details),
-            "mean_delta": fmean(r["delta"] for r in details) if details else None,
+            "mean_delta": _safe_mean([r["delta"] for r in details])
+            if details
+            else None,
         }
         out["episodes"] = details
     if args.stat:
@@ -497,7 +584,7 @@ def run(args):
 
         rows = test_suite(args.suite, args.trace)
         if args.json:
-            print(json.dumps(rows, indent=2))
+            print(json.dumps(rows, indent=2, allow_nan=False))
         else:
             for r in rows:
                 t = r["test"]
@@ -516,7 +603,7 @@ def run(args):
         except (ValueError, KeyError, TypeError, IndexError, OSError) as exc:
             result = {"checks": [], "errors": [str(exc)], "issues": []}
         if args.json:
-            print(json.dumps(result))
+            print(json.dumps(result, allow_nan=False))
         else:
             for s in result["checks"]:
                 print("  ", s)
