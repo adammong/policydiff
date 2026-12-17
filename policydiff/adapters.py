@@ -1780,6 +1780,7 @@ class TorchScriptRunner:
         self._torch = torch
         self.path = path
         self.module = module
+        self._input_mode = None
         if dtype is None:
             self.dtype = next(
                 (p.dtype for p in module.parameters() if p.is_floating_point()),
@@ -1802,22 +1803,46 @@ class TorchScriptRunner:
                     fn()
                 return
 
+    def _detect_input_mode(self, tensor):
+        """Detect whether the module expects unbatched 1D or batched 2D input.
+
+        Probing uses a fresh copy loaded from the archive so stateful modules do
+        not advance their hidden state twice.
+        """
+        torch = self._torch
+        try:
+            probe = torch.jit.load(str(self.path), map_location="cpu")
+            probe.eval()
+        except Exception:
+            return "batched"
+        with torch.no_grad():
+            try:
+                probe(tensor.unsqueeze(0))
+                return "batched"
+            except Exception:
+                pass
+            try:
+                probe(tensor)
+                return "unbatched"
+            except Exception:
+                return "batched"
+
     def predict(self, obs):
         """Compute deterministic policy action on CPU without gradients."""
         torch = self._torch
         tensor = torch.as_tensor(obs, dtype=self.dtype, device="cpu")
         unbatched = tensor.ndim == 1
-        inp = tensor.unsqueeze(0) if unbatched else tensor
+        if unbatched:
+            if self._input_mode is None:
+                self._input_mode = self._detect_input_mode(tensor)
+            if self._input_mode == "unbatched":
+                inp = tensor
+            else:
+                inp = tensor.unsqueeze(0)
+        else:
+            inp = tensor
         with torch.no_grad():
-            try:
-                out = self.module(inp)
-            except RuntimeError as first_err:
-                if not unbatched:
-                    raise
-                try:
-                    out = self.module(tensor)
-                except RuntimeError:
-                    raise first_err from None
+            out = self.module(inp)
         if isinstance(out, (tuple, list)):
             out = out[0]
         if not torch.is_tensor(out):

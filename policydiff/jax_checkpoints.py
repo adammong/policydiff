@@ -55,7 +55,13 @@ def flatten(tree, prefix=""):
         items = None
     if items is not None:
         for key, value in items:
-            out.update(flatten(value, f"{prefix}{key}/"))
+            for name, array in flatten(value, f"{prefix}{key}/").items():
+                if name in out:
+                    raise ValueError(
+                        f"Duplicate tensor name {name!r} after flattening; "
+                        "a key containing '/' can collide with a nested key"
+                    )
+                out[name] = array
         return out
     if tree is None or isinstance(tree, (str, bytes, bool, int, float, complex)):
         return out  # Hyperparameters and Python scalars are not tensors.
@@ -79,11 +85,15 @@ def msgpack_tensors(path):
         try:
             return np.dtype(name)
         except TypeError:
-            try:
-                import ml_dtypes
-            except ImportError as exc:
-                raise ValueError(f"Install ml_dtypes to read {name} tensors") from exc
+            pass
+        try:
+            import ml_dtypes
+        except ImportError as exc:
+            raise ValueError(f"Install ml_dtypes to read {name} tensors") from exc
+        try:
             return np.dtype(getattr(ml_dtypes, name))
+        except (AttributeError, TypeError) as exc:
+            raise ValueError(f"Unknown tensor dtype {name!r}") from exc
 
     def ndarray(data):
         shape, name, buffer = msgpack.unpackb(data, raw=True)
@@ -123,14 +133,17 @@ def _unchunk(tree):
 def orbax_tensors(path):
     """Restore an Orbax PyTree checkpoint folder on the CPU."""
     path = Path(path).resolve()
-    steps = [p.name for p in sorted(path.iterdir()) if is_orbax(p)] if path.is_dir() else []
     if not is_orbax(path):
-        if steps:
+        steps = [p for p in sorted(path.iterdir()) if is_orbax(p)] if path.is_dir() else []
+        if len(steps) == 1:
+            path = steps[0].resolve()
+        elif steps:
             raise ValueError(
-                f"{path} holds several checkpoint steps ({', '.join(steps[-3:])}). "
-                "Pass one step folder"
+                f"{path} holds several checkpoint steps "
+                f"({', '.join(p.name for p in steps[-3:])}). Pass one step folder"
             )
-        raise ValueError(f"{path} is not an Orbax checkpoint folder")
+        else:
+            raise ValueError(f"{path} is not an Orbax checkpoint folder")
     try:
         import orbax.checkpoint as ocp
     except ImportError as exc:

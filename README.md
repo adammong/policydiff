@@ -111,8 +111,11 @@ policydiff diff --stat
 policydiff diff --failures-only --actions
 policydiff diff --same-input --observations --visual
 policydiff diff --actions --same-input --observations --html report.html
+policydiff diff --html report.html --no-demos
 policydiff doctor
 ```
+
+Reports embed the built-in demos by default; pass `--no-demos` to keep HTML diff reports small. Every trace-taking command accepts `.json.gz` as well as `.json`.
 
 Open **Comparison report** and choose seed 42. In the observations table, click **Jump to 2.416 s** on the height row. The recorded torso heights differ by 0.624 m there. Switch to **Same input** to compare predictions on SAC's observations. The scenes always show the original rollouts.
 
@@ -302,7 +305,7 @@ policydiff tabular run_a.parquet run_a.json \
     --time t --state q_hip,q_knee --action 'cmd_*' --resample-irregular
 ```
 
-- **Grouping and pairing**. Pass one input plus an output JSON (or `-o/--output`) to write a single-run trace for `policydiff diff run_a.json run_b.json`, or pass two inputs plus an output JSON to write a paired file directly. `--episode` groups rows into separate episodes and `--seed` attaches each episode's integer seed.
+- **Grouping and pairing**. Pass one input plus an output JSON (or `-o/--output`) to write a single-run trace for `policydiff diff run_a.json run_b.json`, or pass two inputs plus an output JSON to write a paired file directly. End the output path in `.json.gz` to gzip it automatically. `--episode` groups rows into separate episodes and `--seed` attaches each episode's integer seed.
 - **Irregular timestamps**. Without `--dt` or `--resample-irregular`, timestamps must be regular (checked by `interval()`). Passing `--dt` resamples onto that exact uniform step; `--resample-irregular` resamples irregular logs onto their median step. Continuous state and reward signals use linear interpolation while action commands use zero-order hold.
 - **Python API**. Import `tabular`, `csv_log`, `parquet_log`, and `resample_samples` from `policydiff.adapters`:
 
