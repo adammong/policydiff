@@ -653,7 +653,17 @@ def _check_episode(ep, prefix=""):
                     issues.append(Issue("invalid_skeleton", "error", f"{rloc}.skeleton", "Invalid skeleton", None))
                 if "alt_actions" in run and run["alt_actions"] is not None:
                     alt = run["alt_actions"]
-                    if not isinstance(alt, list):
+                    if not generic:
+                        issues.append(
+                            Issue(
+                                "invalid_alt_actions",
+                                "error",
+                                f"{rloc}.alt_actions",
+                                "alt_actions is only supported on generic recordings",
+                                None,
+                            )
+                        )
+                    elif not isinstance(alt, list):
                         issues.append(
                             Issue(
                                 "invalid_alt_actions",
@@ -733,31 +743,76 @@ def _check_episode(ep, prefix=""):
                         )
                     )
 
-    if generic and "same_input" in ep and action_dim is not None and isinstance(runs, list) and runs and isinstance(runs[0], dict) and isinstance(runs[0].get("frames"), list):
+    if "same_input" in ep:
         alt = ep["same_input"]
-        a_frames = runs[0]["frames"]
-        if (
-            not isinstance(alt, list)
-            or len(alt) != len(a_frames)
-            or any(
-                not isinstance(row, list)
-                or len(row) != action_dim
-                or any(
-                    not _is_number(v) or not isfinite(v)
-                    for v in row
-                )
-                for row in alt
-            )
-        ):
+        if not generic:
             issues.append(
                 Issue(
                     "invalid_same_input",
                     "error",
                     loc("same_input"),
-                    "Expected finite same_input actions matching run A frames",
+                    "same_input is only supported on generic recordings",
                     None,
                 )
             )
+        else:
+            a_frames = (
+                runs[0]["frames"]
+                if isinstance(runs, list)
+                and runs
+                and isinstance(runs[0], dict)
+                and isinstance(runs[0].get("frames"), list)
+                else None
+            )
+            if not isinstance(alt, list):
+                issues.append(
+                    Issue(
+                        "invalid_same_input",
+                        "error",
+                        loc("same_input"),
+                        "same_input must be a list",
+                        None,
+                    )
+                )
+            else:
+                bad_same_input = a_frames is not None and len(alt) != len(a_frames)
+                if not bad_same_input:
+                    for row in alt:
+                        if row is None:
+                            continue
+                        if (
+                            not isinstance(row, list)
+                            or (action_dim is not None and len(row) != action_dim)
+                            or any(not _is_number(v) or not isfinite(v) for v in row)
+                        ):
+                            bad_same_input = True
+                            break
+                if bad_same_input:
+                    issues.append(
+                        Issue(
+                            "invalid_same_input",
+                            "error",
+                            loc("same_input"),
+                            "Expected finite same_input actions (or null) matching run A frames",
+                            None,
+                        )
+                    )
+                elif (
+                    isinstance(runs, list)
+                    and runs
+                    and isinstance(runs[0], dict)
+                    and isinstance(runs[0].get("alt_actions"), list)
+                    and runs[0]["alt_actions"] != alt
+                ):
+                    issues.append(
+                        Issue(
+                            "same_input_mismatch",
+                            "error",
+                            loc("same_input"),
+                            "Episode same_input disagrees with runs[0].alt_actions",
+                            None,
+                        )
+                    )
 
     if "timestamps" in ep and ep["timestamps"] is not None:
         frame_lens = (
@@ -1148,7 +1203,16 @@ def paired(paths):
             for run in a["runs"] + b["runs"]:
                 for row in run["frames"]:
                     row[15:18] = [None] * 3
-        pairs.append(dict(a, runs=a["runs"] + b["runs"]))
+            pairs.append(dict(a, runs=a["runs"] + b["runs"]))
+        else:
+            # Independent single-run generic files cannot carry verified same-input predictions.
+            combined_runs = [
+                {k: v for k, v in run.items() if k != "alt_actions"}
+                for run in a["runs"] + b["runs"]
+            ]
+            combined = {k: v for k, v in a.items() if k != "same_input"}
+            combined["runs"] = combined_runs
+            pairs.append(combined)
     return pairs
 
 

@@ -279,6 +279,14 @@
         }
       }
     },
+    "timestamps": {
+      "type": "array",
+      "minItems": 2,
+      "description": "Optional per-frame strictly increasing timestamps in seconds matching frame count and dt.",
+      "items": {
+        "type": "number"
+      }
+    },
     "altActions": {
       "type": "array",
       "minItems": 2,
@@ -349,6 +357,9 @@
         "alt_actions": {
           "$ref": "#/$defs/altActions"
         },
+        "timestamps": {
+          "$ref": "#/$defs/timestamps"
+        },
         "motion": {
           "$ref": "#/$defs/motion"
         },
@@ -398,6 +409,13 @@
           "items": {
             "$ref": "#/$defs/genericRun"
           }
+        },
+        "same_input": {
+          "$ref": "#/$defs/altActions",
+          "description": "Canonical episode-level counterfactual action predictions from policy B evaluated on run A's observations, matching signals[1] in order, or null when unavailable for a frame."
+        },
+        "timestamps": {
+          "$ref": "#/$defs/timestamps"
         },
         "model": {
           "$ref": "#/$defs/model"
@@ -483,6 +501,9 @@
           "items": {
             "$ref": "#/$defs/legacyHopperFrame"
           }
+        },
+        "timestamps": {
+          "$ref": "#/$defs/timestamps"
         }
       }
     },
@@ -513,6 +534,9 @@
           "items": {
             "$ref": "#/$defs/legacyHopperRun"
           }
+        },
+        "timestamps": {
+          "$ref": "#/$defs/timestamps"
         }
       }
     }

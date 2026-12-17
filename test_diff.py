@@ -843,6 +843,136 @@ class DiffCLI(unittest.TestCase):
         np.savez(b, u=[float("nan")])
         self.call("doctor", b, code=1)
 
+    def test_generic_same_input_alt_actions_and_html_report(self):
+        from policydiff.artifacts import check, paired
+        from policydiff.diff import signal_stats
+
+        fixture = (
+            Path(__file__).parent
+            / "tests"
+            / "fixtures"
+            / "format"
+            / "valid"
+            / "generic_with_skeleton_and_alt_actions.json"
+        )
+        result = self.call("diff", fixture, "--same-input")
+        ep = result["episodes"][0]
+        self.assertEqual(len(ep["same_input"]), 1)
+        si = ep["same_input"][0]
+        self.assertEqual(si["signal"], "Hip torque (Nm)")
+        self.assertEqual(si["samples"], 1)
+        self.assertAlmostEqual(si["mae"], 0.05)
+        self.assertAlmostEqual(si["rmse"], 0.05)
+        self.assertAlmostEqual(si["peak"], 0.05)
+        self.assertEqual(si["step"], 0)
+        self.assertAlmostEqual(si["seconds"], 0.0)
+        self.assertIsNone(si["correlation"])
+
+        # HTML report emits inspectPeak for generic same_input pointing to action col 3, step 0.
+        html = self.root / "generic_si.html"
+        self.call("diff", fixture, "--same-input", "--html", html, "--no-demos")
+        self.assertIn("inspectPeak(0,'replay',3,0)", html.read_text(encoding="utf8"))
+
+        # Behavioral test suite works with same_input metrics on alt_actions fixture.
+        suite = self.root / "suite.json"
+        suite.write_text(
+            json.dumps(
+                {
+                    "tests": [
+                        {
+                            "name": "generic same input peak",
+                            "metric": "same_input.peak",
+                            "signal": "Hip torque (Nm)",
+                            "max": 0.1,
+                        }
+                    ]
+                }
+            ),
+            encoding="utf8",
+        )
+        rows = self.call("test", suite, fixture)
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0]["passed"])
+        self.assertAlmostEqual(rows[0]["value"], 0.05)
+
+        # Partial nulls preserve original frame step and timestamp for peak.
+        base = json.loads(self.trace.read_text(encoding="utf8"))[0]
+        partial = json.loads(json.dumps(base))
+        partial["dt"] = 0.05
+        partial["runs"][0]["frames"] = [
+            [1.0, 0.0, 0.1, None],
+            [1.0, 1.0, 0.2, None],
+            [1.0, 2.0, 0.1, None],
+        ]
+        partial["runs"][1]["frames"] = partial["runs"][1]["frames"][:3]
+        partial["runs"][0]["alt_actions"] = [None, [0.4], [0.9]]
+        self.assertEqual(check(partial), [])
+        stats = signal_stats(partial, observations=False, same_input=True)
+        self.assertEqual(stats[0]["samples"], 2)
+        self.assertEqual(stats[0]["step"], 2)
+        self.assertAlmostEqual(stats[0]["seconds"], 0.10)
+        self.assertAlmostEqual(stats[0]["peak"], 0.8)
+
+        # Matching episode same_input and runs[0].alt_actions succeeds; disagreement fails.
+        both_ok = json.loads(json.dumps(partial))
+        both_ok["same_input"] = [None, [0.4], [0.9]]
+        self.assertEqual(check(both_ok), [])
+        self.assertEqual(signal_stats(both_ok, False, True)[0]["step"], 2)
+
+        both_bad = json.loads(json.dumps(partial))
+        both_bad["same_input"] = [None, [0.5], [0.9]]
+        self.assertIn("same_input_mismatch", {i.code for i in check(both_bad)})
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            signal_stats(both_bad, False, True)
+
+        # All-null predictions validate structurally but fail --same-input.
+        for key in ("same_input", "alt_actions"):
+            all_null = json.loads(json.dumps(partial))
+            all_null["runs"][0].pop("alt_actions", None)
+            all_null.pop("same_input", None)
+            if key == "same_input":
+                all_null["same_input"] = [None, None, None]
+            else:
+                all_null["runs"][0]["alt_actions"] = [None, None, None]
+            self.assertEqual(check(all_null), [])
+            p = self.root / f"all_null_{key}.json"
+            p.write_text(json.dumps([all_null]), encoding="utf8")
+            self.call("diff", p, "--same-input", code=2)
+
+        # Single-file paired() preserves verified same_input / alt_actions.
+        kept = paired([fixture])
+        self.assertIn("alt_actions", kept[0]["runs"][0])
+
+    def test_paired_strips_unverified_generic_same_input_and_alt_actions(self):
+        from policydiff.artifacts import paired
+
+        left_path = self.left / "trace.json"
+        right_path = self.right / "trace.json"
+        left_data = json.loads(left_path.read_text(encoding="utf8"))
+        right_data = json.loads(right_path.read_text(encoding="utf8"))
+
+        n_left = len(left_data[0]["runs"][0]["frames"])
+        n_right = len(right_data[0]["runs"][0]["frames"])
+        stale_left = [[0.25] for _ in range(n_left)]
+        stale_right = [[0.75] for _ in range(n_right)]
+        left_data[0]["same_input"] = stale_left
+        left_data[0]["runs"][0]["alt_actions"] = stale_left
+        right_data[0]["same_input"] = stale_right
+        right_data[0]["runs"][0]["alt_actions"] = stale_right
+        left_path.write_text(json.dumps(left_data), encoding="utf8")
+        right_path.write_text(json.dumps(right_data), encoding="utf8")
+
+        combined = paired([left_path, right_path])
+        self.assertEqual(len(combined), 1)
+        self.assertNotIn("same_input", combined[0])
+        self.assertNotIn("alt_actions", combined[0]["runs"][0])
+        self.assertNotIn("alt_actions", combined[0]["runs"][1])
+
+        # Two-file diff refuses unverified --same-input but allows --actions.
+        self.call("diff", left_path, right_path, "--same-input", code=2)
+        ok = self.call("diff", left_path, right_path, "--actions")
+        self.assertEqual(len(ok["episodes"]), 1)
+
 
 def tiny_onnx(path, inp="obs", scale=1.0, metadata=None, width=3):
     """A one-layer MatMul policy with optional JSON metadata."""

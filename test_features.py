@@ -351,6 +351,126 @@ class ValidationTests(unittest.TestCase):
             {"alt_actions_length_mismatch", "alt_actions_width_mismatch", "alt_actions_non_finite"},
         )
 
+    def test_same_input_validation_and_agreement(self):
+        # Valid episode-level same_input including null entries
+        ep = _make_episode()
+        ep["same_input"] = [[0.1, 0.2], None, [0.5, 0.6]]
+        self.assertEqual(check(ep), [])
+
+        # Matching same_input and runs[0].alt_actions is valid
+        ep["runs"][0]["alt_actions"] = [[0.1, 0.2], None, [0.5, 0.6]]
+        self.assertEqual(check(ep), [])
+
+        # Conflicting same_input and runs[0].alt_actions fails
+        ep_conflict = copy.deepcopy(ep)
+        ep_conflict["runs"][0]["alt_actions"][0] = [0.9, 0.2]
+        self.assertEqual([i.code for i in check(ep_conflict)], ["same_input_mismatch"])
+
+        # Invalid same_input values (non-list, null, wrong length, wrong width, non-finite, bool)
+        for bad in (
+            None,
+            "bad",
+            [[0.1, 0.2]],
+            [[0.1], [0.2, 0.3], [0.4, 0.5]],
+            [[float("nan"), 0.2], [0.3, 0.4], [0.5, 0.6]],
+            [[True, 0.2], [0.3, 0.4], [0.5, 0.6]],
+        ):
+            ep_bad = _make_episode()
+            ep_bad["same_input"] = bad
+            self.assertEqual([i.code for i in check(ep_bad)], ["invalid_same_input"])
+
+        # Legacy Hopper episodes reject generic same_input / alt_actions fields
+        hopper_row = [0.0] * 35
+        hopper = {
+            "seed": 1,
+            "dt": 0.008,
+            "runs": [
+                {
+                    "name": "A",
+                    "source": "Sim",
+                    "outcome": "Recorded",
+                    "score": 0.0,
+                    "frames": [hopper_row[:], hopper_row[:]],
+                    "alt_actions": [[0.1, 0.2, 0.3], [0.1, 0.2, 0.3]],
+                }
+            ],
+            "same_input": [[0.1, 0.2, 0.3], [0.1, 0.2, 0.3]],
+        }
+        self.assertEqual(
+            {i.code for i in check(hopper)},
+            {"invalid_same_input", "invalid_alt_actions"},
+        )
+
+    @unittest.skipUnless(importlib.util.find_spec("jsonschema"), "requires schema extra")
+    def test_evaluate_runners_same_input_and_timestamps_match_schema(self):
+        import jsonschema
+
+        schema_path = Path(__file__).parent / "docs" / "format.schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf8"))
+        jsonschema.Draft202012Validator.check_schema(schema)
+        validator = jsonschema.Draft202012Validator(schema)
+
+        class TinyEnv:
+            dt = 0.05
+
+            def reset(self, seed=None):
+                self.t = 0
+                self.obs = [float(seed or 0), 0.5]
+                return list(self.obs), {}
+
+            def step(self, action):
+                self.t += 1
+                self.obs = [self.obs[0] + float(action[0]), float(self.t)]
+                return list(self.obs), 1.0, self.t >= 4, False, {}
+
+        episodes = evaluate_runners(
+            TinyEnv(),
+            lambda obs: [obs[0] * 0.1, -0.2],
+            lambda obs: [obs[0] * 0.1 + 0.5, 0.3],
+            seeds=[1, 2],
+            steps=4,
+            task="SchemaCheck",
+            same_input=True,
+        )
+        validator.validate(episodes)
+        self.assertEqual(check(episodes), [])
+
+        # Nullable same_input and episode/run timestamps match schema and artifacts.check().
+        with_ts = copy.deepcopy(episodes[0])
+        with_ts["same_input"][1] = None
+        with_ts["timestamps"] = [0.0, 0.05, 0.10, 0.15]
+        with_ts["runs"][0]["timestamps"] = [0.0, 0.05, 0.10, 0.15]
+        with_ts["runs"][1]["timestamps"] = [0.0, 0.05, 0.10, 0.15]
+        validator.validate([with_ts])
+        self.assertEqual(check(with_ts), [])
+
+        # Legacy Hopper episode with timestamps matches schema and artifacts.check().
+        hopper_row = [0.0] * 35
+        hopper_ts = {
+            "format": 1,
+            "seed": 3,
+            "dt": 0.008,
+            "timestamps": [0.0, 0.008],
+            "runs": [
+                {
+                    "name": "A",
+                    "source": "Sim",
+                    "outcome": "Recorded",
+                    "score": 0.0,
+                    "frames": [hopper_row[:], hopper_row[:]],
+                    "timestamps": [0.0, 0.008],
+                }
+            ],
+        }
+        validator.validate([hopper_ts])
+        self.assertEqual(check(hopper_ts), [])
+
+        # Legacy Hopper with same_input fails JSON Schema as well as artifacts.check().
+        hopper_bad = copy.deepcopy(hopper_ts)
+        hopper_bad["same_input"] = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+        with self.assertRaises(jsonschema.ValidationError):
+            validator.validate([hopper_bad])
+
     def test_geometry_validation_collects_all_issues(self):
         model, motion = _make_model(frames_count=3)
         ep = _make_episode(model=model)
@@ -942,6 +1062,9 @@ class Features(unittest.TestCase):
                 extract(viewer, "validGeometryUnsafe"),
                 extract(viewer, "pickJoint"),
                 extract(app, "validRig"),
+                extract(app, "validAltActions"),
+                extract(app, "sameAltActions"),
+                extract(app, "genericSameInput"),
                 extract(app, "validateEpisodes"),
                 """
 const clone = x => JSON.parse(JSON.stringify(x));
@@ -1024,6 +1147,25 @@ for (const signals of [[['', 'state'], ['act']], [['state'], ['']]]) {
   const bad = {...generic, signals};
   assert.throws(() => validateEpisodes([bad]), /Invalid trace/);
 }
+const genericSI = clone(generic);
+genericSI.same_input = [[0.25], null];
+assert.strictEqual(validateEpisodes([genericSI]).length, 1);
+assert.deepStrictEqual(genericSameInput(genericSI), [[0.25], null]);
+const genericAlt = clone(generic);
+genericAlt.runs[0].alt_actions = [[0.5], null];
+assert.strictEqual(validateEpisodes([genericAlt]).length, 1);
+assert.deepStrictEqual(genericSameInput(genericAlt), [[0.5], null]);
+const genericAllNull = clone(generic);
+genericAllNull.runs[0].alt_actions = [null, null];
+assert.strictEqual(validateEpisodes([genericAllNull]).length, 1);
+assert.strictEqual(genericSameInput(genericAllNull), null);
+const genericConflict = clone(genericSI);
+genericConflict.runs[0].alt_actions = [[0.9], null];
+assert.throws(() => validateEpisodes([genericConflict]), /Invalid trace/);
+assert.strictEqual(genericSameInput(genericConflict), null);
+const badSameInput = clone(generic);
+badSameInput.same_input = [[0.1, 0.2], [0.3, 0.4]];
+assert.throws(() => validateEpisodes([badSameInput]), /Invalid trace/);
 console.log('js assertions ok');
 """,
             ]
@@ -1036,6 +1178,330 @@ console.log('js assertions ok');
         )
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("js assertions ok", proc.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for JS unit checks")
+    def test_viewer_generic_same_input_and_inspect_peak_node_harness(self):
+        import os
+
+        root = Path(policydiff.__file__).parent
+        app_path = root / "app.js"
+        fixture_path = (
+            Path(__file__).parent
+            / "tests"
+            / "fixtures"
+            / "format"
+            / "valid"
+            / "generic_with_skeleton_and_alt_actions.json"
+        )
+        harness = r"""
+const assert = require('assert');
+const fs = require('fs');
+const vm = require('vm');
+
+const appSrc = fs.readFileSync(process.env.APP_JS, 'utf8');
+const fixture = JSON.parse(fs.readFileSync(process.env.FIXTURE_JSON, 'utf8'));
+
+function makeHarness(initialEpisodes, demoEpisodes = null) {
+  const byId = new Map();
+  class ClassList {
+    constructor() { this.set = new Set(); }
+    toggle(c, force) {
+      if (force === undefined) { this.set.has(c) ? this.set.delete(c) : this.set.add(c); return this.set.has(c); }
+      if (force) this.set.add(c); else this.set.delete(c);
+      return !!force;
+    }
+    contains(c) { return this.set.has(c); }
+  }
+  class OptionEl {
+    constructor(text, value) { this.textContent = String(text); this.value = String(value); this.disabled = false; }
+  }
+  class Element {
+    constructor(tag = 'div', id = '') {
+      this.tagName = tag.toUpperCase();
+      this.id = id;
+      this.className = '';
+      this.classList = new ClassList();
+      this.style = { setProperty() {} };
+      this.dataset = {};
+      this.children = [];
+      this.options = [];
+      this._value = '';
+      this.textContent = '';
+      this._innerHTML = '';
+      this.hidden = false;
+      this.disabled = false;
+      this.checked = false;
+      this.open = true;
+      this.title = '';
+      this.max = 0;
+      this.width = 400;
+      this.height = 200;
+      this.clientWidth = 400;
+      this.clientHeight = 200;
+      this.parentElement = null;
+      this.nextElementSibling = null;
+      this.previousElementSibling = null;
+      this.rows = [{ cells: [{}, {}, {}, {}] }];
+      this.scrolled = false;
+    }
+    get value() { return this._value; }
+    set value(v) { this._value = String(v); }
+    get innerHTML() { return this._innerHTML; }
+    set innerHTML(v) {
+      this._innerHTML = String(v);
+      if (this.tagName === 'TABLE') this.rows = [{ cells: [{ textContent: '' }, { textContent: '' }, { textContent: '' }, { textContent: '' }] }];
+    }
+    add(opt) {
+      this.options.push(opt);
+      if (this.options.length === 1) this._value = opt.value;
+    }
+    replaceChildren(...items) {
+      this.children = [];
+      this.options = [];
+      for (const it of items) {
+        if (it instanceof OptionEl) this.add(it);
+        else { it.parentElement = this; this.children.push(it); }
+      }
+    }
+    append(...items) {
+      for (const it of items) {
+        it.parentElement = this;
+        this.children.push(it);
+        if (it.id) byId.set(it.id, it);
+      }
+    }
+    insertAdjacentHTML() {}
+    addEventListener() {}
+    removeEventListener() {}
+    scrollIntoView() { this.scrolled = true; }
+    getBoundingClientRect() { return { width: 400, height: 200 }; }
+    setAttribute() {}
+    querySelector(sel) {
+      if (sel === '[value=milestone]') return { disabled: false };
+      if (sel === 'canvas') {
+        if (!this._canvas) {
+          this._canvas = new Element('canvas');
+          this._canvas.nextElementSibling = new Element('div');
+          this._canvas.parentElement = new Element('div');
+          const status = new Element('span');
+          this._canvas.parentElement.previousElementSibling = { querySelector: () => status };
+        }
+        return this._canvas;
+      }
+      if (sel === 'button') return new Element('button');
+      if (sel === 'h2' || sel === 'small' || sel === '.status') return new Element('span');
+      return new Element('div');
+    }
+    getContext() {
+      return {
+        setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+        stroke() {}, arc() {}, fill() {}, fillRect() {}, fillText() {}, setLineDash() {},
+        save() {}, restore() {}, translate() {}, scale() {}, rotate() {}, roundRect() {},
+        drawImage() {},
+        createLinearGradient() { return { addColorStop() {} }; },
+        createRadialGradient() { return { addColorStop() {} }; },
+      };
+    }
+  }
+
+  const ids = [
+    'workspace', 'results', 'overlay', 'trail', 'changeRobot', 'signal', 'exportBtn',
+    'evals', 'compare', 'env', 'sync', 'ms', 'msig', 'lanes', 'msTable', 'msSummary',
+    'laneA', 'laneB', 'msCursor', 'seek', 'peakEpisode', 'seed', 'la', 'lb', 'type',
+    'source', 'replay', 'state', 'actions', 'regress', 'views', 'split', 'marker',
+    'finding', 'scope', 'plot', 'time', 'frame', 'tbl', 'note', 'play', 'rate', 'peak',
+    'back', 'next', 'summary', 'runs', 'modal', 'heading', 'body', 'details',
+    'importBtn', 'file', 'dropOverlay', 'dropStatus', 'diffReport', 'modelBar', 'heatPanel',
+  ];
+  for (const id of ids) {
+    const tag = ['signal', 'sync', 'msig', 'seed', 'rate', 'peakEpisode'].includes(id)
+      ? 'select' : id === 'tbl' || id === 'runs' || id === 'msTable'
+      ? 'table' : id === 'plot' ? 'canvas' : 'div';
+    const el = new Element(tag, id);
+    if (id === 'rate') el.value = '1×';
+    if (id === 'sync') el.value = 'time';
+    if (id === 'results') el.hidden = true;
+    byId.set(id, el);
+  }
+  byId.get('workspace').children = [byId.get('views'), byId.get('plot')];
+  const h1 = new Element('h1');
+  const body = new Element('body');
+  const peakSections = initialEpisodes.map((_, i) => { const s = new Element('section', 'peak-' + i); s.hidden = i !== 0; return s; });
+
+  const document = {
+    title: '',
+    body,
+    getElementById(id) {
+      if (!byId.has(id)) {
+        const el = new Element(id.startsWith('c') ? 'canvas' : 'div', id);
+        el.nextElementSibling = new Element('div');
+        el.parentElement = new Element('div');
+        el.parentElement.previousElementSibling = { querySelector: () => new Element('span') };
+        byId.set(id, el);
+      }
+      return byId.get(id);
+    },
+    querySelector(sel) { return sel === 'h1' ? h1 : null; },
+    querySelectorAll(sel) { return sel === '#diffReport section' ? peakSections : []; },
+    createElement(tag) { return new Element(tag); },
+  };
+  // Track canvas id registration when layout() sets panel.querySelector('canvas').id = 'c'+k.
+  const origQuerySelector = Element.prototype.querySelector;
+  Element.prototype.querySelector = function(sel) {
+    const res = origQuerySelector.call(this, sel);
+    if (sel === 'canvas') {
+      return new Proxy(res, {
+        set(target, prop, val) {
+          target[prop] = val;
+          if (prop === 'id' && val) byId.set(val, target);
+          return true;
+        },
+      });
+    }
+    return res;
+  };
+
+  const sandbox = {
+    document,
+    Option: OptionEl,
+    URLSearchParams,
+    location: { search: '', origin: 'http://localhost' },
+    devicePixelRatio: 1,
+    performance: { now: () => 0 },
+    requestAnimationFrame() {},
+    addEventListener() {},
+    alert(msg) { throw new Error('unexpected alert: ' + msg); },
+    demo: demoEpisodes,
+    armDemo: null,
+    initial: initialEpisodes,
+    sources: {},
+    modelView: { prepare() {}, release() {}, paint() { return false; }, updateHeat() {} },
+    validGeometry: () => true,
+    Math, Number, Array, Object, String, Boolean, JSON, Map, Set, WeakMap,
+    Int32Array, Float32Array, Float64Array, Uint8Array, Promise, Error, RegExp, parseFloat,
+  };
+  sandbox.window = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(appSrc, sandbox, { filename: 'app.js' });
+  return { sandbox, $: (id) => document.getElementById(id) };
+}
+
+(async () => {
+  // 1. Generic episode with canonical episode-level same_input and 2 action signals.
+  const multiAction = [{
+    format: 1,
+    task: 'TwoAct',
+    seed: 7,
+    dt: 0.05,
+    signals: [['Pos (m)', 'Vel (m/s)'], ['Motor 0 (Nm)', 'Motor 1 (Nm)']],
+    runs: [
+      {
+        name: 'Base', source: 'Sim', outcome: 'Recorded', score: 1.0,
+        frames: [
+          [0.5, 0.0, 0.1, 0.2, -0.5, null],
+          [0.5, 0.1, 0.2, 0.4, -0.2, null],
+          [0.0, 0.2, 0.3, 0.6,  0.1, null],
+        ],
+      },
+      {
+        name: 'Cand', source: 'Sim', outcome: 'Recorded', score: 0.8,
+        frames: [
+          [0.4, 0.0, 0.1, 0.1, -0.4, null],
+          [0.4, 0.2, 0.4, 0.1, -0.1, null],
+          [0.0, 0.5, 0.5, 0.1,  0.0, null],
+        ],
+      },
+    ],
+    same_input: [
+      [0.25, -0.5],
+      [0.9,  -0.1],
+      [0.6,   0.9],
+    ],
+  }];
+  let h = makeHarness(multiAction);
+  await Promise.resolve();
+  assert.strictEqual(h.$('replay').disabled, false, 'generic same_input must enable #replay');
+  // Simulate enabling non-time sync before calling inspectPeak(..., "replay", ...).
+  h.sandbox.setSync('phase');
+  assert.strictEqual(h.$('sync').value, 'phase');
+  // Jump to Motor 1 (column 4 = 1 + 2 states + 1), peak at step 2 (|0.9 - 0.1| = 0.8).
+  h.sandbox.inspectPeak(0, 'replay', 4, 2);
+  assert.strictEqual(h.$('sync').value, 'time', 'replay mode resets warp sync to time');
+  assert.strictEqual(h.$('replay').classList.contains('on'), true);
+  assert.strictEqual(h.$('signal').value, '4');
+  assert.strictEqual(h.$('seek').value, '2');
+  const opts = h.$('signal').options.map(o => [o.value, o.disabled]);
+  assert.deepStrictEqual(opts, [
+    ['1', true], ['2', true], ['3', false], ['4', false], ['0', true],
+  ], 'only generic action signals should be enabled in replay mode');
+  assert.ok(h.$('finding').textContent.includes('0.800') && h.$('finding').textContent.includes('0.100 s'), h.$('finding').textContent);
+  assert.ok(h.$('note').textContent.includes('Both actors on A'), h.$('note').textContent);
+  assert.ok(h.$('tbl').innerHTML.includes('0.900'), h.$('tbl').innerHTML);
+  assert.strictEqual(h.$('diffReport').open, false);
+  assert.strictEqual(h.$('workspace').scrolled, true);
+
+  // 2. Conformance fixture with per-run alt_actions containing a null frame.
+  h = makeHarness(fixture);
+  await Promise.resolve();
+  assert.strictEqual(h.$('replay').disabled, false, 'alt_actions fixture must enable #replay');
+  h.sandbox.inspectPeak(0, 'replay', 3, 0);
+  assert.strictEqual(h.$('replay').classList.contains('on'), true);
+  assert.strictEqual(h.$('signal').value, '3');
+  assert.strictEqual(h.$('seek').value, '0');
+  assert.ok(h.$('finding').textContent.includes('0.050') && h.$('finding').textContent.includes('0.000 s'), h.$('finding').textContent);
+  assert.ok(h.$('tbl').innerHTML.includes('0.350'), h.$('tbl').innerHTML);
+  // Frame 1 has alt_actions[1] === null -> table renders dash without NaN.
+  h.sandbox.jump(1);
+  assert.ok(h.$('tbl').innerHTML.includes('—') && !h.$('tbl').innerHTML.includes('NaN'), h.$('tbl').innerHTML);
+
+  // 3. Generic trace without same_input / alt_actions disables #replay.
+  const noSI = JSON.parse(JSON.stringify(multiAction));
+  delete noSI[0].same_input;
+  h = makeHarness(noSI);
+  await Promise.resolve();
+  assert.strictEqual(h.$('replay').disabled, true);
+  h.sandbox.setMode('replay');
+  assert.strictEqual(h.$('replay').classList.contains('on'), false);
+
+  // 4. Generic trace with all-null alt_actions disables #replay.
+  noSI[0].runs[0].alt_actions = [null, null, null];
+  h = makeHarness(noSI);
+  await Promise.resolve();
+  assert.strictEqual(h.$('replay').disabled, true);
+
+  // 5. Legacy Hopper trace still supports #replay on columns 12..14.
+  const hRow = (act, alt) => {
+    const r = Array(35).fill(0);
+    r[1] = 1.2; r[12] = act; r[15] = alt; r[16] = 0; r[17] = 0;
+    return r;
+  };
+  const hopper = [{
+    seed: 42, dt: 0.008,
+    runs: [
+      { name: 'SAC', source: 'Sim', outcome: 'Recorded', score: 1, frames: [hRow(0.1, 0.2), hRow(0.3, 0.9)] },
+      { name: 'TD3', source: 'Sim', outcome: 'Recorded', score: 1, frames: [hRow(0.1, 0.1), hRow(0.2, 0.2)] },
+    ],
+  }];
+  h = makeHarness(hopper);
+  await Promise.resolve();
+  assert.strictEqual(h.$('replay').disabled, false);
+  h.sandbox.inspectPeak(0, 'replay', 12, 1);
+  assert.strictEqual(h.$('replay').classList.contains('on'), true);
+  assert.strictEqual(h.$('signal').value, '12');
+  assert.ok(h.$('finding').textContent.includes('0.600'), h.$('finding').textContent);
+
+  console.log('node harness ok');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        proc = subprocess.run(
+            [shutil.which("node"), "-"],
+            input=harness,
+            env={**os.environ, "APP_JS": str(app_path), "FIXTURE_JSON": str(fixture_path)},
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("node harness ok", proc.stdout)
 
     def test_render_site(self):
         root = Path(policydiff.__file__).parent

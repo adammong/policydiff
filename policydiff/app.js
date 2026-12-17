@@ -4,7 +4,7 @@ const icons={
 const icon=i=>'<svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="'+(['play','pause'].includes(i)?'currentColor':'none')+'"><path d="'+icons[i]+'"/></svg>'
 document.querySelectorAll('[data-i]').forEach(e=>e.insertAdjacentHTML('afterbegin',icon(e.dataset.i)))
 // MODEL_VIEW
-let generic=false,signals,states,commands
+let generic=false,signals,states,commands,altActions=null
 const hopper={1:['Torso height','m'],0:['Position X','m'],6:['Forward speed','m/s'],2:['Torso angle','rad'],3:['Hip angle','rad'],4:['Knee angle','rad'],5:['Ankle angle','rad'],12:['Hip action',''],13:['Knee action',''],14:['Ankle action',''],34:['Reward','']}
 for(const [i,label] of ['X','Z','Pitch','Hip','Knee','Ankle'].entries())
  hopper[36+i]=[label+' velocity (observation)',i<2?'m/s':'rad/s']
@@ -36,13 +36,38 @@ function showPeaks(index){
 function inspectPeak(i,modeName,column,step){
  if(episodes!==initialData){episodes=initialData;populate(i)}else if(ep!==initialData[i])init(i)
  if($('workspace').hidden)page(false)
- $('signal').value=!generic&&column>=6&&column<=11?column+30:column
- setMode(modeName);jump(step)
+ const col=!generic&&column>=6&&column<=11?column+30:column
+ setMode(modeName)
+ $('signal').value=col
+ analyze();jump(step)
  $('diffReport').open=false
  $('workspace').scrollIntoView()
 }
+function validAltActions(alt,len,dim){
+ return Array.isArray(alt)&&alt.length===len&&alt.every(row=>row===null||Array.isArray(row)&&row.length===dim&&row.every(Number.isFinite))
+}
+function sameAltActions(a,b){
+ if(a.length!==b.length)return false
+ for(let i=0;i<a.length;i++){
+  if(a[i]===null||b[i]===null){if(a[i]!==b[i])return false;continue}
+  if(a[i].length!==b[i].length)return false
+  for(let j=0;j<a[i].length;j++)if(a[i][j]!==b[i][j])return false
+ }
+ return true
+}
+function genericSameInput(e){
+ if(!e?.signals||!Array.isArray(e.runs?.[0]?.frames))return null
+ const len=e.runs[0].frames.length,dim=e.signals[1].length
+ const hasEp=e.same_input!==undefined,hasRun=e.runs[0].alt_actions!==undefined
+ if(hasEp&&!validAltActions(e.same_input,len,dim))return null
+ if(hasRun&&!validAltActions(e.runs[0].alt_actions,len,dim))return null
+ if(hasEp&&hasRun&&!sameAltActions(e.same_input,e.runs[0].alt_actions))return null
+ const alt=hasEp?e.same_input:hasRun?e.runs[0].alt_actions:null
+ return alt&&alt.some(row=>row!==null)?alt:null
+}
 function configure(){
  generic=!!ep.signals
+ altActions=generic?genericSameInput(ep):null
  document.querySelector('h1').textContent=generic?ep.task:'Hopper'
  $('overlay').disabled=generic&&!ep.model;$('trail').disabled=generic&&!ep.model
  $('changeRobot').textContent=isArm()?'Hopper demo':'UR5e demo'
@@ -273,6 +298,7 @@ function timeline(){
 function setSync(value){
  const rowA=pos(0)
  if(value==='milestone'&&!milestoneInfo()?.pairs.length)value='time'
+ if(value!=='time'&&mode==='replay')mode='actions'
  $('sync').value=value
  sync=value;stop();timeline();full=false
  idx=warp?Math.max(0,warp[0].findIndex(r=>r>=rowA)):Math.min(rowA,last)
@@ -294,7 +320,12 @@ const sig=()=>+$('signal').value
 const values=(i,j)=>{
  const a=frame(0,i),b=frame(1,i)
  if(!generic&&j>=36&&j<=41)return [a,b].map(f=>f?Math.min(10,Math.max(-10,f[j-30])):undefined)
- return [a?.[j], mode==='replay'?a?.[j+3]:b?.[j]]
+ if(mode==='replay'){
+  if(!generic)return [a?.[j],a?.[j+3]]
+  const ai=j-commands[0]
+  return [a?.[j],ai>=0&&ai<commands.length?altActions?.[pos(0,i)]?.[ai]:undefined]
+ }
+ return [a?.[j],b?.[j]]
 }
 function init(index){
  stop(); ep=episodes[index];runs=ep.runs;configure();names=runs.map(r=>r.name)
@@ -310,7 +341,7 @@ function init(index){
  $('type').textContent=[...new Set(runs.map(r=>r.source))].join(' / ')
  $('env').hidden=!isDemo()&&!isArm()
  $('source').textContent=(isDemo()?'Stable-Baselines3  ·  Hopper-v4':isArm()?'MuJoCo · Target tracking · 180 ms command delay':'Imported traces')+'  ·  '+(1/ep.dt).toFixed(1)+' Hz  ·  '+runs.map(r=>r.frames.length).join(' / ')+' steps'
- $('replay').disabled=generic||runs[0].frames.some(f=>f.slice(15,18).includes(null))
+ $('replay').disabled=generic?!altActions:runs[0].frames.some(f=>f.slice(15,18).includes(null))
  if($('replay').disabled&&mode==='replay') mode='state'
  layout();renderMilestones();setMode(mode)
 }
@@ -481,13 +512,15 @@ function scene(k){
 function limit(){return full?last:mode==='replay'?runs[0].frames.length-1:common}
 function analyze(){
  const j=sig(),end=mode==='replay'?runs[0].frames.length-1:common
- peakDelta=-1
+ peakDelta=-1;peak=0
  for(let i=0;i<=end;i++){
-  const [a,b]=values(i,j),d=Math.abs(b-a)
+  const [a,b]=values(i,j)
+  if(a==null||b==null)continue
+  const d=Math.abs(b-a)
   if(d>peakDelta){peakDelta=d;peak=i}
  }
  $('marker').style.left=100*peak/last+'%'
- $('finding').textContent='Peak |Δ| '+num(peakDelta)+' '+signals[j][1]+' at '+sec(peak)+' s'
+ $('finding').textContent=peakDelta<0?'Peak |Δ| —':'Peak |Δ| '+num(peakDelta)+(signals[j][1]?' '+signals[j][1]:'')+' at '+sec(peak)+' s'
  $('scope').textContent=full?'Show overlap':'Full episode'
  $('scope').hidden=common===last||mode==='replay'
 }
@@ -510,8 +543,11 @@ function plot(){
  }
  for(let t=0;t<2;t++){
   c.beginPath();c.lineWidth=2;c.strokeStyle=colors[t]
+  let pen=false
   for(let i=0;i<=end;i++){
-   let v=values(i,j)[t];if(v!=null)c.lineTo(x(i),y(v))
+   let v=values(i,j)[t]
+   if(v!=null){pen?c.lineTo(x(i),y(v)):c.moveTo(x(i),y(v));pen=true}
+   else pen=false
   }
   c.stroke()
  }
@@ -536,12 +572,14 @@ function draw(){
  names.forEach((n,i)=>$('tbl').rows[0].cells[i+1].textContent=n)
 }
 function setMode(m){
+ if(m==='replay'&&$('replay').disabled)return
+ if(m==='replay'&&sync!=='time'){sync='time';$('sync').value='time';timeline();renderMilestones()}
  mode=m;full=false
  for(const id of ['state','actions','replay'])$(id).classList.toggle('on',id===m)
- for(const opt of $('signal').options)opt.disabled=m==='replay'&&![12,13,14].includes(+opt.value)
+ for(const opt of $('signal').options)opt.disabled=m==='replay'&&!commands.includes(+opt.value)
  if(m!=='state'&&!commands.includes(sig()))$('signal').value=commands[0]
  if(m==='state'&&commands.includes(sig()))$('signal').value=states[0]
- $('note').textContent=generic?(warp?.anchors?'Milestone sync on '+signals[msSignal][0]+': both runs play in real time between matched events, and the run that gets there first waits.':warp?.off?'Motion start sync: each run starts where its state first leaves the initial pose (A at '+sec2(warp.onset[0])+' s, B at '+sec2(warp.onset[1])+' s). The later run’s leading idle is skipped.':warp?'Phase sync: samples matched by dynamic time warping on the state signals. Playback speed varies per run.':'Recorded signals at matching sample indices.'):m==='replay'?'Both actors on A’s observations. The chart and table show predictions. The scenes keep their original motion.':m==='state'?'Measured at the start of each step. Angles in radians.':'Executed commands on each policy’s own trajectory, normalized to [−1, 1].'
+ $('note').textContent=m==='replay'?'Both actors on A’s observations. The chart and table show predictions. The scenes keep their original motion.':generic?(warp?.anchors?'Milestone sync on '+signals[msSignal][0]+': both runs play in real time between matched events, and the run that gets there first waits.':warp?.off?'Motion start sync: each run starts where its state first leaves the initial pose (A at '+sec2(warp.onset[0])+' s, B at '+sec2(warp.onset[1])+' s). The later run’s leading idle is skipped.':warp?'Phase sync: samples matched by dynamic time warping on the state signals. Playback speed varies per run.':'Recorded signals at matching sample indices.'):m==='state'?'Measured at the start of each step. Angles in radians.':'Executed commands on each policy’s own trajectory, normalized to [−1, 1].'
  analyze();draw()
 }
 function stop(){playing=false;$('play').innerHTML=icon('play')}
@@ -636,8 +674,8 @@ function confirmLarge(bytes,label){
  })
 }
 function validateEpisodes(data){
- const valid=(r,e)=>validRig(r)&&typeof r.name==='string'&&r.name.length>0&&['outcome','source'].every(k=>typeof r[k]==='string'&&r[k].length>0&&r[k].length<60)&&Number.isFinite(r.score)&&Array.isArray(r.frames)&&r.frames.length>=2&&r.frames.every(row=>Array.isArray(row)&&(e.signals?row.length===e.signals.flat().length+2&&row.slice(0,-1).every(Number.isFinite)&&(row.at(-1)===null||typeof row.at(-1)==='string'):row.length===35&&row.every((x,j)=>Number.isFinite(x)&&Math.abs(x)<1e7||j>=15&&j<=17&&x===null)))
- if(!Array.isArray(data)||!data.length||!data.every(e=>e&&typeof e==='object'&&(e.format===undefined||e.format===1)&&validGeometry(e)&&Number.isInteger(e.seed)&&e.dt>=.00001&&e.dt<=60&&Number.isFinite(e.dt)&&Array.isArray(e.runs)&&e.runs.length===2&&(!e.signals||typeof e.task==='string'&&Array.isArray(e.signals)&&e.signals.length===2&&e.signals.every(a=>Array.isArray(a)&&a.length&&a.every(x=>typeof x==='string'&&x.length>0&&x.length<100)))&&e.runs.every(r=>valid(r,e))))
+ const valid=(r,e)=>validRig(r)&&typeof r.name==='string'&&r.name.length>0&&['outcome','source'].every(k=>typeof r[k]==='string'&&r[k].length>0&&r[k].length<60)&&Number.isFinite(r.score)&&Array.isArray(r.frames)&&r.frames.length>=2&&r.frames.every(row=>Array.isArray(row)&&(e.signals?row.length===e.signals.flat().length+2&&row.slice(0,-1).every(Number.isFinite)&&(row.at(-1)===null||typeof row.at(-1)==='string'):row.length===35&&row.every((x,j)=>Number.isFinite(x)&&Math.abs(x)<1e7||j>=15&&j<=17&&x===null)))&&(r.alt_actions===undefined||!!e.signals&&validAltActions(r.alt_actions,r.frames.length,e.signals[1].length))
+ if(!Array.isArray(data)||!data.length||!data.every(e=>e&&typeof e==='object'&&(e.format===undefined||e.format===1)&&validGeometry(e)&&Number.isInteger(e.seed)&&e.dt>=.00001&&e.dt<=60&&Number.isFinite(e.dt)&&Array.isArray(e.runs)&&e.runs.length===2&&(!e.signals?e.same_input===undefined:typeof e.task==='string'&&Array.isArray(e.signals)&&e.signals.length===2&&e.signals.every(a=>Array.isArray(a)&&a.length&&a.every(x=>typeof x==='string'&&x.length>0&&x.length<100)))&&e.runs.every(r=>valid(r,e))&&(!e.signals||e.same_input===undefined||validAltActions(e.same_input,e.runs[0].frames.length,e.signals[1].length)&&(e.runs[0].alt_actions===undefined||sameAltActions(e.same_input,e.runs[0].alt_actions)))))
   throw new Error('Invalid trace. Expected two aligned runs from recorder.py or the Hopper export format.')
  return data
 }
