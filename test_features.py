@@ -67,7 +67,16 @@ from policydiff.adapters import (
     tabular,
     tracking,
 )
-from policydiff.artifacts import DEMO, check_timestamps, paired, validate
+from policydiff.artifacts import (
+    DEMO,
+    check_timestamps,
+    compare_weights,
+    config_diff,
+    onnx_interface,
+    onnx_tensors,
+    paired,
+    validate,
+)
 from policydiff.cli import _parse_pyproject_version, _read_pyproject_version, main, read, render
 from policydiff.ros_topics import (
     TopicSpec,
@@ -544,6 +553,145 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(payload["issues"][0]["severity"], "warning")
         self.assertEqual(payload["issues"][0]["fix"], {"op": "align_lag"})
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("safetensors"), "weights extra"
+    )
+    def test_doctor_json_reports_corrupt_safetensors(self):
+        path = self.root / "corrupt.safetensors"
+        path.write_bytes(b"not a safetensors checkpoint")
+        status, payload = self.run_doctor(path, as_json=True)
+        self.assertEqual(status, 1)
+        self.assertTrue(payload["errors"])
+        self.assertIn("Cannot read tensor checkpoint", payload["errors"][0])
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("msgpack") and importlib.util.find_spec("ml_dtypes"),
+        "requires the jax extra",
+    )
+    def test_doctor_json_reports_unknown_msgpack_dtype(self):
+        import msgpack
+
+        body = msgpack.packb(((3,), b"not_a_dtype", b"\x00" * 12), use_bin_type=True)
+        path = self.root / "unknown.msgpack"
+        path.write_bytes(
+            msgpack.packb({"w": msgpack.ExtType(1, body)}, use_bin_type=True)
+        )
+        status, payload = self.run_doctor(path, as_json=True)
+        self.assertEqual(status, 1)
+        self.assertTrue(payload["errors"])
+        self.assertIn("Unknown tensor dtype", payload["errors"][0])
+
+
+class ArtifactInspectionTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_config_diff_distinguishes_nested_bool_and_int(self):
+        changes = config_diff({"a": [True]}, {"a": [1]})
+        self.assertEqual(changes[0]["status"], "changed")
+        changes = config_diff({"a": {"b": [True, False]}}, {"a": {"b": [1, 0]}})
+        self.assertEqual(changes[0]["path"], "/a/b")
+        self.assertEqual(changes[0]["status"], "changed")
+        self.assertEqual(config_diff({"a": [1, 2]}, {"a": [1, 2]}), [])
+
+    @unittest.skipUnless(importlib.util.find_spec("numpy"), "analysis extra")
+    def test_compare_weights_keeps_int64_precision(self):
+        import numpy as np
+
+        big = 2**53
+        a = {"w": np.array([big], dtype=np.int64)}
+        b = {"w": np.array([big + 1], dtype=np.int64)}
+        row = compare_weights(a, b)[0]
+        self.assertEqual(row["status"], "changed")
+        self.assertEqual(row["l2"], 1.0)
+        self.assertEqual(compare_weights(a, a)[0]["status"], "equal")
+
+    @unittest.skipUnless(importlib.util.find_spec("onnx"), "onnx extra")
+    def test_onnx_constant_attributes_and_initializer_outputs(self):
+        import numpy as np
+        from onnx import TensorProto, helper, numpy_helper, save_model
+
+        weight = numpy_helper.from_array(np.arange(3, dtype=np.float32), "weight")
+        nodes = [
+            helper.make_node("Constant", [], ["gain"], value_float=1.5),
+            helper.make_node("Constant", [], ["gains"], value_floats=[1.0, 2.0]),
+            helper.make_node("Constant", [], ["count"], value_int=7),
+            helper.make_node("Constant", [], ["counts"], value_ints=[3, 4]),
+        ]
+        graph = helper.make_graph(
+            nodes,
+            "constants",
+            [],
+            [
+                helper.make_tensor_value_info("gain", TensorProto.FLOAT, []),
+                helper.make_tensor_value_info("gains", TensorProto.FLOAT, [2]),
+                helper.make_tensor_value_info("count", TensorProto.INT64, []),
+                helper.make_tensor_value_info("counts", TensorProto.INT64, [2]),
+                helper.make_tensor_value_info("weight", TensorProto.FLOAT, [3]),
+            ],
+            [weight],
+        )
+        model = helper.make_model(
+            graph, ir_version=9, opset_imports=[helper.make_opsetid("", 17)]
+        )
+        path = self.root / "constants.onnx"
+        save_model(model, str(path))
+
+        tensors = onnx_tensors(path)
+        self.assertEqual(float(tensors["gain"]), 1.5)
+        np.testing.assert_array_equal(tensors["gains"], [1.0, 2.0])
+        self.assertEqual(int(tensors["count"]), 7)
+        np.testing.assert_array_equal(tensors["counts"], [3, 4])
+        np.testing.assert_array_equal(tensors["weight"], [0, 1, 2])
+
+        outputs = {row["name"]: row for row in onnx_interface(path)["outputs"].values()}
+        self.assertIn("weight", outputs)
+        self.assertTrue(outputs["weight"].get("initializer"))
+        self.assertNotIn("initializer", outputs["gain"])
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("onnx") and importlib.util.find_spec("onnxruntime"),
+        "onnx extra",
+    )
+    def test_onnx_runner_ignores_initializer_backed_outputs(self):
+        import numpy as np
+        from onnx import TensorProto, helper, numpy_helper, save_model
+
+        from policydiff import OnnxRunner
+
+        w = numpy_helper.from_array(np.eye(3, 2, dtype=np.float32), "w")
+        scale = numpy_helper.from_array(np.array([2.0, 0.5], dtype=np.float32), "scale")
+        graph = helper.make_graph(
+            [helper.make_node("MatMul", ["obs", "w"], ["act"])],
+            "policy_with_scale",
+            [helper.make_tensor_value_info("obs", TensorProto.FLOAT, ["batch", 3])],
+            [
+                helper.make_tensor_value_info("act", TensorProto.FLOAT, ["batch", 2]),
+                helper.make_tensor_value_info("scale", TensorProto.FLOAT, [2]),
+            ],
+            [w, scale],
+        )
+        path = self.root / "policy_with_scale.onnx"
+        save_model(
+            helper.make_model(
+                graph, ir_version=9, opset_imports=[helper.make_opsetid("", 17)]
+            ),
+            str(path),
+        )
+
+        outputs = {row["name"]: row for row in onnx_interface(path)["outputs"].values()}
+        self.assertEqual(set(outputs), {"act", "scale"})
+        self.assertTrue(outputs["scale"].get("initializer"))
+        self.assertNotIn("initializer", outputs["act"])
+
+        runner = OnnxRunner(path)
+        self.assertEqual(runner.output_name, "act")
+        np.testing.assert_allclose(runner([1.0, 2.0, 3.0]), [1.0, 2.0])
+        explicit = OnnxRunner(path, output_name="scale")
+        self.assertEqual(explicit.output_name, "scale")
+
 
 class Features(unittest.TestCase):
     def setUp(self):
@@ -746,6 +894,128 @@ class Features(unittest.TestCase):
             expected,
         )
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for JS unit checks")
+    def test_viewer_javascript_validation_and_joint_picking(self):
+        root = Path(policydiff.__file__).parent
+        app = (root / "app.js").read_text(encoding="utf8")
+        viewer = (root / "viewer3d.js").read_text(encoding="utf8")
+
+        def extract(text, name):
+            marker = f"function {name}("
+            start = text.index(marker)
+            i = text.index("{", start)
+            depth = 0
+            for j in range(i, len(text)):
+                if text[j] == "{":
+                    depth += 1
+                elif text[j] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        return text[start : j + 1]
+            self.fail(f"unbalanced braces in {name}")
+
+        script = "\n".join(
+            [
+                "const assert = require('assert');",
+                extract(viewer, "validGeometry"),
+                extract(viewer, "validGeometryUnsafe"),
+                extract(viewer, "pickJoint"),
+                extract(app, "validRig"),
+                extract(app, "validateEpisodes"),
+                """
+const clone = x => JSON.parse(JSON.stringify(x));
+const model = {
+  bodies: 2,
+  parents: [0, 0],
+  geoms: [{body: 1, kind: 'box', pos: [0, 0, 0], quat: [1, 0, 0, 0], size: [1, 1, 1], color: [1, 1, 1, 1]}],
+  meshes: {},
+  joints: [{name: 'j', body: 1, unit: 'rad', column: 0}],
+};
+const pose = [0, 0, 0, 1, 0, 0, 0];
+const motion = {poses: [[pose, pose], [pose, pose]], qpos: [[0], [0]]};
+const run = {frames: [[], []], motion};
+const valid = {signals: [['s'], ['a']], runs: [clone(run), clone(run)], model};
+assert.strictEqual(validGeometry(valid), true);
+assert.strictEqual(validGeometry(null), false);
+for (const mutate of [
+  g => { delete g.model.meshes; },
+  g => { g.model.meshes = null; },
+  g => { g.model.meshes = []; },
+  g => { delete g.runs[0].motion; },
+  g => { g.runs[0].motion = null; },
+  g => { g.runs[0].motion = 'bad'; },
+  g => { g.runs[0].motion = {}; },
+  g => { g.runs[0].motion.poses = 'bad'; },
+  g => { g.runs[0] = null; },
+  // Regression: these used to throw TypeError instead of returning false.
+  g => { g.model.geoms = [null]; },
+  g => { g.model.joints = [null]; },
+  g => { g.model.actionUnit = 'rad'; g.signals = [['s']]; },
+  g => { g.model.actionUnit = 'rad'; g.signals = [['s'], null]; },
+  g => { g.model.actionUnit = 'rad'; g.signals = 'bad'; },
+  g => { g.model.meshes = {m: null}; },
+  g => { g.runs[0].motion.poses = [null, null]; },
+  g => { g.runs[0].motion.qpos = [null, null]; },
+]) {
+  const bad = clone(valid);
+  mutate(bad);
+  // The explicit guards must reject without relying on the try/catch wrapper.
+  assert.doesNotThrow(() => validGeometryUnsafe(bad), mutate.toString());
+  assert.strictEqual(validGeometryUnsafe(bad), false, mutate.toString());
+  assert.strictEqual(validGeometry(bad), false, mutate.toString());
+}
+const withAction = clone(valid);
+withAction.model.actionUnit = 'rad';
+withAction.signals = [['s'], ['j']];
+assert.strictEqual(validGeometry(withAction), true);
+// Belt-and-suspenders: anything that slips past the guards still returns false.
+const hostile = clone(valid);
+Object.defineProperty(hostile.model, 'joints', {get() { throw new Error('boom'); }});
+assert.strictEqual(validGeometry(hostile), false);
+const joints = [{body: 1}, {body: 1}, {body: 2}];
+const series = [
+  {arr: [1, 5], max: 5},
+  {arr: [2, 9], max: 9},
+  {arr: [100], max: 100},
+];
+assert.strictEqual(pickJoint(joints, series, 1, 0), 1);
+assert.strictEqual(pickJoint(joints, series, 1, 1), 1);
+assert.strictEqual(pickJoint(joints, series, 3, 0), -1);
+const tiedJoints = [{body: 1}, {body: 1}];
+const tiedSeries = [
+  {arr: [1, 7], max: 7},
+  {arr: [3, 2], max: 7},
+];
+assert.strictEqual(pickJoint(tiedJoints, tiedSeries, 1, 0), 1);
+assert.strictEqual(pickJoint(tiedJoints, tiedSeries, 1, 1), 0);
+const row = Array(35).fill(0);
+row[15] = row[16] = row[17] = null;
+const longName = 'huggingface/org/checkpoint-' + 'x'.repeat(60);
+assert.ok(longName.length > 60);
+const legacyRun = {name: longName, source: 's', outcome: 'o', score: 1, frames: [row.slice(), row.slice()]};
+const legacy = {seed: 0, dt: 0.1, runs: [legacyRun, {...legacyRun, name: 'B'}]};
+assert.strictEqual(validateEpisodes([legacy])[0].runs[0].name, longName);
+const genericRow = [1, 0, 0, null];
+const genericRun = {name: 'A', source: 's', outcome: 'o', score: 1, frames: [genericRow.slice(), genericRow.slice()]};
+const generic = {task: 'T', signals: [['state'], ['act']], seed: 0, dt: 0.1, runs: [genericRun, {...genericRun, name: 'B'}]};
+assert.strictEqual(validateEpisodes([generic]).length, 1);
+for (const signals of [[['', 'state'], ['act']], [['state'], ['']]]) {
+  const bad = {...generic, signals};
+  assert.throws(() => validateEpisodes([bad]), /Invalid trace/);
+}
+console.log('js assertions ok');
+""",
+            ]
+        )
+        proc = subprocess.run(
+            [shutil.which("node"), "-"],
+            input=script,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("js assertions ok", proc.stdout)
+
     def test_render_site(self):
         root = Path(policydiff.__file__).parent
         base = self.path.parent
@@ -893,6 +1163,89 @@ class Features(unittest.TestCase):
             text=True,
         )
         self.assertNotEqual(bad_site.returncode, 0)
+
+    def test_cli_validation_and_single_episode_dict(self):
+        save(self.path, self.a, self.b, dt=0.02, task="Reach")
+        data = json.loads(self.path.read_text(encoding="utf8"))
+        single = self.path.parent / "single.json"
+        single.write_text(json.dumps(data[0]), encoding="utf8")
+        self.assertEqual(read(single), [data[0]])
+        self.assertEqual(render(single, demos=False), render(self.path, demos=False))
+
+        def invoke(argv):
+            out, err = io.StringIO(), io.StringIO()
+            with (
+                patch("sys.argv", ["policydiff", *map(str, argv)]),
+                contextlib.redirect_stdout(out),
+                contextlib.redirect_stderr(err),
+            ):
+                try:
+                    status = main()
+                except SystemExit as exc:
+                    status = exc.code
+            return 0 if status is None else status, out.getvalue(), err.getvalue()
+
+        base = self.path.parent
+        status, _, err = invoke(["check", single, "--tolerance", 100])
+        self.assertEqual(status, 0, err)
+        status, _, err = invoke(
+            ["export", base / "single.html", "--file", single, "--no-demos"]
+        )
+        self.assertEqual(status, 0, err)
+        status, _, err = invoke(
+            ["export-site", base / "single_site", "--no-demos", single]
+        )
+        self.assertEqual(status, 0, err)
+        self.assertTrue((base / "single_site" / "initial.json").is_file())
+
+        captured = {}
+
+        def fake_serve(html, port, launch):
+            captured["html"] = html
+            captured["launch"] = launch
+
+        with patch("policydiff.cli.serve", fake_serve):
+            status, _, err = invoke(["serve", single, "--no-browser"])
+        self.assertEqual(status, 0, err)
+        self.assertIn("Reach", captured["html"])
+        self.assertFalse(captured["launch"])
+
+        invalid_dir = Path(__file__).parent / "tests" / "fixtures" / "format" / "invalid"
+        invalid_cases = {
+            "paired_bad_seed_bool.json": "invalid_seed",
+            "paired_bool_frame.json": "non_finite_value",
+            "paired_string_frames.json": "invalid_frames",
+            "paired_string_frame_value.json": "non_finite_value",
+            "paired_duplicate_task_seed.json": "duplicate_episode_key",
+        }
+        for name, code in invalid_cases.items():
+            fixture = invalid_dir / name
+            for argv in (
+                ["check", fixture, "--tolerance", 0],
+                ["export", base / "bad.html", "--file", fixture, "--no-demos"],
+                ["export-site", base / "bad_site", "--no-demos", fixture],
+                ["serve", fixture, "--no-browser"],
+            ):
+                with self.subTest(fixture=name, command=argv[0]):
+                    status, _, err = invoke(argv)
+                    self.assertEqual(status, 2)
+                    self.assertIn(code, err)
+
+        for value in (float("nan"), float("inf")):
+            bad = json.loads(json.dumps(data))
+            bad[0]["runs"][1]["frames"][0][1] = value
+            path = base / "nonfinite.json"
+            path.write_text(json.dumps(bad), encoding="utf8")
+            with self.subTest(value=value):
+                for argv in (
+                    ["check", path],
+                    ["export", base / "nan.html", "--file", path, "--no-demos"],
+                    ["export-site", base / "nan_site", "--no-demos", path],
+                    ["serve", path, "--no-browser"],
+                ):
+                    status, _, err = invoke(argv)
+                    self.assertEqual(status, 2)
+                    self.assertIn("non_finite_value", err)
 
     def test_tracking(self):
         metrics=tracking(self.a,self.b,'q',.02,4)
@@ -3030,3 +3383,278 @@ class RosMcapIntegrationTests(unittest.TestCase):
             # Backwards-compatible save() works on the resulting paired runs
             save(out_json, run_a, run_b, dt=dt_a, task='ROS Multi-Topic')
             self.assertTrue(out_json.is_file())
+
+class PolicyRunnerEdgeCaseTests(unittest.TestCase):
+    def test_callable_runner_positional_only_reset(self):
+        from policydiff import CallableRunner
+
+        calls = []
+
+        def reset(seed, /):
+            calls.append(seed)
+
+        runner = CallableRunner(lambda obs: [obs[0]], reset_fn=reset)
+        runner.reset(seed=7)
+        self.assertEqual(calls, [7])
+
+        calls.clear()
+
+        def reset_default(seed=None, /):
+            calls.append(seed)
+
+        CallableRunner(lambda obs: [obs[0]], reset_fn=reset_default).reset(seed=3)
+        self.assertEqual(calls, [3])
+
+    @unittest.skipUnless(importlib.util.find_spec('numpy'), 'numpy extra')
+    def test_hopper_actor_runner_accepts_list_observations(self):
+        import numpy as np
+        from policydiff import HopperActorRunner, same_input_actions
+
+        def predict(obs):
+            return [float(obs.astype(np.float32)[0] + 0.5)]
+
+        runner = HopperActorRunner('sac', predict_fn=predict)
+        actions = same_input_actions(runner, [[1.0, 2.0], [3.0, 4.0]])
+        self.assertEqual(actions, [[1.5], [3.5]])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec('onnx')
+    and importlib.util.find_spec('onnxruntime')
+    and importlib.util.find_spec('numpy'),
+    'onnx extra',
+)
+class OnnxRunnerEdgeCaseTests(unittest.TestCase):
+    def _make_model(self, root, name, nodes, inputs, outputs, initializers=()):
+        from onnx import TensorProto, helper, save_model
+
+        graph = helper.make_graph(
+            nodes,
+            name,
+            [
+                helper.make_tensor_value_info(n, TensorProto.FLOAT, shape)
+                for n, shape in inputs
+            ],
+            [
+                helper.make_tensor_value_info(n, TensorProto.FLOAT, shape)
+                for n, shape in outputs
+            ],
+            list(initializers),
+        )
+        path = Path(root) / f'{name}.onnx'
+        save_model(
+            helper.make_model(
+                graph,
+                ir_version=9,
+                opset_imports=[helper.make_opsetid('', 17)],
+            ),
+            str(path),
+        )
+        return path
+
+    def test_independent_dynamic_axis_extra_input_is_not_repeated(self):
+        import numpy as np
+        from onnx import helper, numpy_helper
+        from policydiff import OnnxRunner
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'context',
+                [
+                    helper.make_node(
+                        'ReduceSum', ['context', 'axes'], ['summary'], keepdims=0
+                    ),
+                    helper.make_node('Add', ['obs', 'summary'], ['actions']),
+                ],
+                inputs=[('obs', ['batch', 2]), ('context', ['tokens', 2])],
+                outputs=[('actions', ['batch', 2])],
+                initializers=[
+                    numpy_helper.from_array(np.array([0], dtype=np.int64), 'axes')
+                ],
+            )
+            runner = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'context': [[1.0, 2.0]]},
+            )
+            batched = runner([[0.0, 0.0], [0.0, 0.0]])
+            np.testing.assert_array_equal(batched, [[1.0, 2.0], [1.0, 2.0]])
+
+    def test_multi_row_extra_input_preserves_output_dims(self):
+        import numpy as np
+        from onnx import helper
+        from policydiff import OnnxRunner, onnx_same_input
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'multi_row',
+                [helper.make_node('Add', ['obs', 'context'], ['actions'])],
+                inputs=[('obs', ['batch', 2]), ('context', ['tokens', 2])],
+                outputs=[('actions', ['tokens', 2])],
+            )
+            runner = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'context': [[1.0, 0.0], [0.0, 1.0]]},
+            )
+            single = runner([1.0, 2.0])
+            self.assertEqual(single.shape, (2, 2))
+            np.testing.assert_array_equal(single, [[2.0, 2.0], [1.0, 3.0]])
+            batched = onnx_same_input(runner, [[1.0, 2.0], [3.0, 4.0]])
+            self.assertEqual(batched.shape, (2, 2, 2))
+            np.testing.assert_array_equal(batched[1], [[4.0, 4.0], [3.0, 5.0]])
+
+    def test_scalar_input_and_output_rank_handling(self):
+        import numpy as np
+        from onnx import helper, numpy_helper
+        from policydiff import OnnxRunner, onnx_same_input
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'scalar',
+                [helper.make_node('Add', ['obs', 'offset'], ['actions'])],
+                inputs=[('obs', [])],
+                outputs=[('actions', [])],
+                initializers=[
+                    numpy_helper.from_array(
+                        np.array(3.0, dtype=np.float32), 'offset'
+                    )
+                ],
+            )
+            runner = OnnxRunner(path)
+            out = runner(2.0)
+            self.assertEqual(out.shape, (1,))
+            np.testing.assert_array_equal(out, [5.0])
+            np.testing.assert_array_equal(runner(np.array(4.0)), [7.0])
+            # Gymnasium Box(shape=(1,)) observations squeeze to the scalar input.
+            out = runner([2.0])
+            self.assertEqual(out.shape, (1,))
+            np.testing.assert_array_equal(out, [5.0])
+            np.testing.assert_array_equal(
+                runner(np.array([[1.0], [2.0]])), [[4.0], [5.0]]
+            )
+            with self.assertRaises(ValueError):
+                runner([2.0, 3.0])
+            with self.assertRaises(ValueError):
+                runner([[1.0, 2.0]])
+
+            actions = onnx_same_input(path, [[1.0], [2.0]])
+            np.testing.assert_array_equal(actions, [[4.0], [5.0]])
+
+    def test_scalar_extra_input_accepts_size_one_vector(self):
+        import numpy as np
+        from onnx import helper
+        from policydiff import OnnxRunner
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'scalar_extra',
+                [helper.make_node('Add', ['obs', 'gain'], ['actions'])],
+                inputs=[('obs', ['batch', 2]), ('gain', [])],
+                outputs=[('actions', ['batch', 2])],
+            )
+            for gain in (1.0, [1.0]):
+                runner = OnnxRunner(
+                    path,
+                    input_name='obs',
+                    output_name='actions',
+                    extra_inputs={'gain': gain},
+                )
+                np.testing.assert_array_equal(runner([1.0, 2.0]), [2.0, 3.0])
+            with self.assertRaises(ValueError):
+                OnnxRunner(
+                    path,
+                    input_name='obs',
+                    output_name='actions',
+                    extra_inputs={'gain': [1.0, 2.0]},
+                )
+
+    def test_unknown_rank_input_and_extra_input_accept_any_shape(self):
+        import numpy as np
+        from onnx import helper
+        from policydiff import OnnxRunner, onnx_same_input
+
+        with TemporaryDirectory() as tmp:
+            # ``None`` shape -> tensor type without a ``shape`` field (unknown rank).
+            path = self._make_model(
+                tmp,
+                'unknown_rank',
+                [helper.make_node('Add', ['obs', 'bias'], ['actions'])],
+                inputs=[('obs', None), ('bias', None)],
+                outputs=[('actions', None)],
+            )
+            runner = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'bias': [1.0, 2.0, 3.0]},
+            )
+            self.assertIsNone(runner.input_shape)
+            np.testing.assert_array_equal(
+                runner([1.0, 1.0, 1.0]), [2.0, 3.0, 4.0]
+            )
+            np.testing.assert_array_equal(
+                runner([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]),
+                [[1.0, 2.0, 3.0], [2.0, 3.0, 4.0]],
+            )
+            np.testing.assert_array_equal(
+                onnx_same_input(runner, [[0.0, 0.0, 0.0]]), [[1.0, 2.0, 3.0]]
+            )
+
+            scalar_bias = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'bias': 0.5},
+            )
+            np.testing.assert_array_equal(scalar_bias([1.0, 2.0]), [1.5, 2.5])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec('torch') and importlib.util.find_spec('numpy'),
+    'weights extra',
+)
+class TorchScriptRunnerEdgeCaseTests(unittest.TestCase):
+    def test_unbatched_1d_stateful_module_is_not_double_stepped(self):
+        import numpy as np
+        import torch
+        import torch.nn as nn
+        from policydiff.adapters import torchscript_runner
+
+        class Strict1DPolicy(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.hidden = torch.zeros(2)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.hidden = self.hidden + 1.0
+                if x.dim() != 1:
+                    raise RuntimeError('expected 1D observation')
+                return self.hidden
+
+            @torch.jit.export
+            def reset(self):
+                self.hidden.zero_()
+
+        reference = Strict1DPolicy().eval()
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'strict_1d.pt'
+            torch.jit.script(reference).save(str(path))
+            runner = torchscript_runner(path, allow_torchscript=True)
+            obs = np.array([1.0, 2.0], dtype=np.float32)
+
+            reference.reset()
+            first = reference(torch.as_tensor(obs)).detach().cpu().numpy()
+            second = reference(torch.as_tensor(obs)).detach().cpu().numpy()
+            np.testing.assert_array_equal(runner(obs), first)
+            np.testing.assert_array_equal(runner(obs), second)
+
+            runner.reset()
+            np.testing.assert_array_equal(runner(obs), first)
+
