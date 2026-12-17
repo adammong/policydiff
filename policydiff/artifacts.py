@@ -1329,7 +1329,7 @@ def onnx_interface(path):
     model = load_onnx(path, tensors=False)
     weights = {t.name for t in model.graph.initializer}
 
-    def describe(values, skip=()):
+    def describe(values, skip=(), flag=()):
         rows = {}
         for i, v in enumerate(x for x in values if x.name not in skip):
             kind = v.type.tensor_type
@@ -1339,6 +1339,9 @@ def onnx_interface(path):
                 "shape": [d.dim_param or (d.dim_value if d.HasField("dim_value") else None)
                           for d in kind.shape.dim],
             }
+            if v.name in flag:
+                # Outputs that just re-export a stored weight, not computed values.
+                rows[str(i)]["initializer"] = True
         return rows
 
     metadata = {}
@@ -1350,7 +1353,7 @@ def onnx_interface(path):
         metadata[prop.key] = value
     return {
         "inputs": describe(model.graph.input, weights),
-        "outputs": describe(model.graph.output),
+        "outputs": describe(model.graph.output, flag=weights),
         "opset": {o.domain or "ai.onnx": o.version for o in model.opset_import},
         "producer": f"{model.producer_name} {model.producer_version}".strip(),
         "metadata": metadata,

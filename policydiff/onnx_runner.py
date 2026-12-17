@@ -44,6 +44,12 @@ def _select_io(specs_map, selected, kind):
     if not specs:
         raise ValueError(f"ONNX model has no {kind} tensors")
     if selected is None:
+        if len(specs) > 1:
+            # Initializer-backed outputs re-export stored weights; ignore them
+            # when exactly one output is actually computed by the graph.
+            computed = [s for s in specs if not s.get("initializer")]
+            if len(computed) == 1:
+                return computed[0]
         if len(specs) != 1:
             names = ", ".join(s["name"] for s in specs)
             param = "input_name" if kind == "input" else "output_name"

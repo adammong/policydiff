@@ -644,8 +644,51 @@ class ArtifactInspectionTests(unittest.TestCase):
         np.testing.assert_array_equal(tensors["counts"], [3, 4])
         np.testing.assert_array_equal(tensors["weight"], [0, 1, 2])
 
-        outputs = {row["name"] for row in onnx_interface(path)["outputs"].values()}
+        outputs = {row["name"]: row for row in onnx_interface(path)["outputs"].values()}
         self.assertIn("weight", outputs)
+        self.assertTrue(outputs["weight"].get("initializer"))
+        self.assertNotIn("initializer", outputs["gain"])
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("onnx") and importlib.util.find_spec("onnxruntime"),
+        "onnx extra",
+    )
+    def test_onnx_runner_ignores_initializer_backed_outputs(self):
+        import numpy as np
+        from onnx import TensorProto, helper, numpy_helper, save_model
+
+        from policydiff import OnnxRunner
+
+        w = numpy_helper.from_array(np.eye(3, 2, dtype=np.float32), "w")
+        scale = numpy_helper.from_array(np.array([2.0, 0.5], dtype=np.float32), "scale")
+        graph = helper.make_graph(
+            [helper.make_node("MatMul", ["obs", "w"], ["act"])],
+            "policy_with_scale",
+            [helper.make_tensor_value_info("obs", TensorProto.FLOAT, ["batch", 3])],
+            [
+                helper.make_tensor_value_info("act", TensorProto.FLOAT, ["batch", 2]),
+                helper.make_tensor_value_info("scale", TensorProto.FLOAT, [2]),
+            ],
+            [w, scale],
+        )
+        path = self.root / "policy_with_scale.onnx"
+        save_model(
+            helper.make_model(
+                graph, ir_version=9, opset_imports=[helper.make_opsetid("", 17)]
+            ),
+            str(path),
+        )
+
+        outputs = {row["name"]: row for row in onnx_interface(path)["outputs"].values()}
+        self.assertEqual(set(outputs), {"act", "scale"})
+        self.assertTrue(outputs["scale"].get("initializer"))
+        self.assertNotIn("initializer", outputs["act"])
+
+        runner = OnnxRunner(path)
+        self.assertEqual(runner.output_name, "act")
+        np.testing.assert_allclose(runner([1.0, 2.0, 3.0]), [1.0, 2.0])
+        explicit = OnnxRunner(path, output_name="scale")
+        self.assertEqual(explicit.output_name, "scale")
 
 
 class Features(unittest.TestCase):
