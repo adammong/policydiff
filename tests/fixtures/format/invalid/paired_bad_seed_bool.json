@@ -1,0 +1,58 @@
+[
+  {
+    "format": 1,
+    "task": "Paired",
+    "signals": [
+      [
+        "q"
+      ],
+      [
+        "u"
+      ]
+    ],
+    "seed": true,
+    "dt": 0.02,
+    "runs": [
+      {
+        "name": "A",
+        "source": "Simulation",
+        "outcome": "Recorded",
+        "score": 0.0,
+        "frames": [
+          [
+            0.0,
+            0.0,
+            0.0,
+            null
+          ],
+          [
+            0.0,
+            0.1,
+            0.1,
+            null
+          ]
+        ]
+      },
+      {
+        "name": "B",
+        "source": "Simulation",
+        "outcome": "Recorded",
+        "score": 0.0,
+        "frames": [
+          [
+            0.0,
+            0.0,
+            0.0,
+            null
+          ],
+          [
+            0.0,
+            0.1,
+            0.1,
+            null
+          ]
+        ]
+      }
+    ]
+  }
+]

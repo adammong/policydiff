@@ -4,6 +4,7 @@ import base64
 from copy import deepcopy
 from collections.abc import Mapping
 import json
+import math
 import operator
 from pathlib import Path
 from .geometry import model_fields
@@ -18,6 +19,23 @@ def _validate_seed(seed):
         return operator.index(seed)
     except TypeError as exc:
         raise ValueError("Seeds must be integers") from exc
+
+
+def _validate_dt(dt):
+    if (
+        isinstance(dt, bool)
+        or not isinstance(dt, (int, float))
+        or not math.isfinite(dt)
+        or not 0.00001 <= dt <= 60
+    ):
+        raise ValueError("Expected a finite dt in [1e-5, 60] seconds")
+    return dt
+
+
+def _validate_task(task):
+    if not isinstance(task, str):
+        raise ValueError(f"Task must be a string, got {task!r}")
+    return task
 
 
 def _validate_seeds(seeds):
@@ -308,7 +326,10 @@ class BatchedRecorder:
 
 def episode(a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorded")):
     """Build one paired episode for save_episodes."""
-    if a.schema != b.schema or min(len(a.frames), len(b.frames)) < 2 or dt <= 0:
+    _validate_dt(dt)
+    seed = _validate_seed(seed)
+    _validate_task(task)
+    if a.schema != b.schema or min(len(a.frames), len(b.frames)) < 2:
         raise ValueError(
             "Supply at least two samples per run with matching schemas and a positive dt"
         )
@@ -433,8 +454,19 @@ def save(path, a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorde
 def save_episodes(path, episodes):
     """Write several paired episodes, for example one per seed, to one file."""
     items = list(episodes)
-    keys = [(e["task"], e["seed"]) for e in items]
-    if not items or len(set(keys)) != len(keys):
+    if not items:
+        raise ValueError("Supply at least one episode and unique task and seed pairs")
+    keys = []
+    for e in items:
+        if not isinstance(e, Mapping):
+            raise ValueError("Each episode must be a mapping")
+        if "task" not in e or "seed" not in e or "dt" not in e:
+            raise ValueError("Each episode must include task, seed and dt")
+        _validate_task(e["task"])
+        _validate_seed(e["seed"])
+        _validate_dt(e["dt"])
+        keys.append((e["task"], e["seed"]))
+    if len(set(keys)) != len(keys):
         raise ValueError("Supply at least one episode and unique task and seed pairs")
     payload = [
         e if "format" in e else {"format": FORMAT_VERSION, **e} for e in items
@@ -513,7 +545,10 @@ def record_vector_gym(
 
 def save_run(path, run, *, dt, seed=0, task="Robot", outcome="Recorded"):
     """Write one side of a future two-file diff."""
-    if len(run.frames) < 2 or not 0.00001 <= dt <= 60:
+    _validate_dt(dt)
+    seed = _validate_seed(seed)
+    _validate_task(task)
+    if len(run.frames) < 2:
         raise ValueError("Expected at least two frames and a valid timestep")
     episode = dict(
         format=FORMAT_VERSION,
