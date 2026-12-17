@@ -8,7 +8,7 @@ import sys
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .artifacts import check, read_json
 from .geometry import bind_recordings
@@ -248,10 +248,11 @@ def _viewer_handler(html, classic=False):
 
     class Viewer(BaseHTTPRequestHandler):
         def do_GET(self):
-            path = urlsplit(self.path).path
-            if classic and path == "/classic":
+            url = urlsplit(self.path)
+            home = url.path in ("/", "/index.html")
+            if classic and (url.path == "/classic" or (home and "url" in parse_qs(url.query))):
                 page = render().encode()
-            elif path in ("/", "/index.html"):
+            elif home:
                 page = content
             else:
                 return self.send_error(404)

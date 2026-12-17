@@ -201,8 +201,8 @@ function App() {
             ) : null}
             <div className="ml-auto" />
             {document.getElementById("root")?.hasAttribute("data-classic") && (
-              <a className="wide" href="/classic">
-                Classic viewer ↗
+              <a href="/classic" aria-label="Classic viewer">
+                Classic<span className="wide"> viewer ↗</span>
               </a>
             )}
             {!ep.signals && (
