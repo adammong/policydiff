@@ -1721,30 +1721,15 @@ def skeleton(run, model_path, qpos):
     return run
 
 
-def tracking(a, b, signal, dt, max_shift=20):
-    """Estimate B's lag vs A by minimizing RMSE over a fixed central window."""
-    from math import sqrt
+def tracking(a, b, signal, dt, max_shift=20, *, signals=None):
+    """Estimate B's lag vs A by minimizing RMSE over a fixed central window.
 
-    if a.schema != b.schema or dt <= 0 or max_shift < 0:
-        raise ValueError("Check signal schemas, interval and lag range")
-    index = a.schema[0].index(signal) + 1
-    length = min(len(a.frames), len(b.frames)) - 2 * max_shift
-    if length < 3:
-        raise ValueError("Reduce max_shift or supply more samples")
+    Accepts Run objects or run dicts from a saved recording (pass
+    ``signals=episode['signals']``). See policydiff.simreal.tracking.
+    """
+    from .simreal import tracking as _tracking
 
-    def rmse(shift):
-        return sqrt(
-            sum(
-                (a.frames[i][index] - b.frames[i + shift][index]) ** 2
-                for i in range(max_shift, max_shift + length)
-            )
-            / length
-        )
-
-    lag = min(range(-max_shift, max_shift + 1), key=lambda i: (rmse(i), abs(i)))
-    return dict(
-        lag_seconds=lag * dt, rmse=rmse(0), aligned_rmse=rmse(lag), samples=length
-    )
+    return _tracking(a, b, signal, dt, max_shift, signals=signals)
 
 
 class TorchScriptRunner:

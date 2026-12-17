@@ -317,6 +317,54 @@ def playground(args):
     return 0
 
 
+def replay_command(args):
+    from .recorder import episode as make_episode, save_episodes
+    from .simreal import format_lag, lag, parse_view, replay
+
+    if args.camera and args.view:
+        raise ValueError("Choose --camera or --view")
+    if (args.camera or args.view) and not args.images:
+        raise ValueError("--camera and --view require --images")
+    try:
+        size = tuple(int(v) for v in args.image_size.lower().split("x"))
+    except ValueError:
+        size = ()
+    if len(size) != 2 or min(size) < 16:
+        raise ValueError("--image-size takes WIDTHxHEIGHT, e.g. 400x300")
+    eps = read(args.input)
+    if args.episode is not None:
+        if not 0 <= args.episode < len(eps):
+            raise ValueError(f"--episode must be between 0 and {len(eps) - 1}")
+        eps = [eps[args.episode]]
+    out = []
+    for ep in eps:
+        if not 0 <= args.run < len(ep["runs"]):
+            raise ValueError(f"--run must be between 0 and {len(ep['runs']) - 1}")
+        sim, real = replay(
+            ep,
+            args.model,
+            run=args.run,
+            units=args.units,
+            flip=args.flip,
+            joints=args.joints,
+            images=args.images,
+            camera=args.camera,
+            view=parse_view(args.view) if args.view else None,
+            image_size=size,
+            name=args.name,
+        )
+        paired = make_episode(sim, real, dt=ep["dt"], seed=ep["seed"], task=ep.get("task", "Robot"))
+        out.append(paired)
+        print(f"{paired['task']} seed {paired['seed']}: {sim.name} vs {real.name}, {len(sim.frames)} steps")
+        try:
+            print("\n".join(format_lag(lag(paired, max_shift=args.max_shift))))
+        except ValueError as exc:
+            print(f"  lag not estimated: {exc}")
+    save_episodes(args.output, out)
+    print(f"Wrote {args.output}. Open it with: policydiff compare {args.output}")
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description="Compare two robot policy recordings")
     parser.add_argument(
@@ -474,6 +522,29 @@ def main():
     tab.add_argument(
         "--source", default="Hardware", help="Run source label (default: Hardware)"
     )
+    rp = cmd.add_parser(
+        "replay",
+        help="Replay a hardware recording's commands in MuJoCo and pair sim with real",
+    )
+    rp.add_argument("input", type=Path, help="Recording with joint positions and commands")
+    rp.add_argument("--model", required=True, type=Path, help="MJCF scene with position actuators")
+    rp.add_argument("-o", "--output", required=True, type=Path, help="Paired sim/real recording to write")
+    rp.add_argument("--run", type=int, default=0, help="Run index to replay in each episode (default 0)")
+    rp.add_argument("--episode", type=int, help="Only replay this episode index")
+    rp.add_argument(
+        "--units",
+        choices=["rad", "deg", "lerobot"],
+        default="rad",
+        help="Units of the recorded joints. lerobot maps -100..100 (0..100 for grippers) onto model joint ranges",
+    )
+    rp.add_argument("--flip", action="append", default=[], metavar="SIGNAL", help="Reverse one joint's direction (repeatable)")
+    rp.add_argument("--joints", nargs="+", metavar="JOINT", help="Model joints for the state signals, in order")
+    rp.add_argument("--images", action="store_true", help="Render a JPEG per frame")
+    rp.add_argument("--camera", help="Named model camera for --images")
+    rp.add_argument("--view", help="Free camera AZ,EL,DIST[,X,Y,Z] for --images")
+    rp.add_argument("--image-size", default="400x300", metavar="WxH")
+    rp.add_argument("--name", default="MuJoCo replay", help="Name of the simulated run")
+    rp.add_argument("--max-shift", type=int, default=20, metavar="N", help="Largest lag searched, in samples")
     argv = sys.argv[1:]
     if argv[:1] == ["export-site"]:
         args = site.parse_intermixed_args(argv[1:])
@@ -494,6 +565,8 @@ def main():
             return 0
         if args.command in ("diff", "doctor", "test"):
             return diff.run(args)
+        if args.command == "replay":
+            return replay_command(args)
         if args.command == "tabular":
             from .tabular import convert_tabular
 

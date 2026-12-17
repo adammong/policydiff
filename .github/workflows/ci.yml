@@ -15,7 +15,7 @@ permissions:
 
 env:
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
-  UNIT_TESTS: test_recorder test_features test_diff test_geometry test_vla test_description test_jax test_mjx test_milestones
+  UNIT_TESTS: test_recorder test_features test_diff test_geometry test_vla test_description test_jax test_mjx test_milestones test_simreal
 
 jobs:
   tests:

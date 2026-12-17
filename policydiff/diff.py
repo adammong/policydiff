@@ -8,6 +8,7 @@ from pathlib import Path
 from statistics import fmean
 
 from .milestones import analyze as analyze_milestones, format_lines as format_milestones
+from .simreal import format_lag, lag as lag_rows
 from .artifacts import (
     DEMO,
     Issue,
@@ -232,8 +233,14 @@ def compare(args):
     if args.interface:
         selected.add("weights")
     milestones = args.milestones or args.milestone_signal is not None
+    lag = getattr(args, "lag", False) or getattr(args, "lag_signal", None) is not None
     explicit = (
-        args.actions or args.observations or args.same_input or args.frequency or milestones
+        args.actions
+        or args.observations
+        or args.same_input
+        or args.frequency
+        or milestones
+        or lag
     )
     if explicit or args.failures_only:
         selected.add("trace")
@@ -300,6 +307,8 @@ def compare(args):
                     row["observations"] = signal_stats(ep, True, False, args.frequency)
                 if milestones:
                     row["milestones"] = analyze_milestones(ep, args.milestone_signal)
+                if lag:
+                    row["lag"] = lag_rows(ep, args.lag_signal, args.max_shift)
             details.append(row)
         out["summary"] = {
             "total": len(all_eps),
@@ -746,6 +755,8 @@ def terminal(data):
                 )
         if "milestones" in r:
             lines.extend(format_milestones(r["milestones"], (r["a"], r["b"])))
+        if "lag" in r:
+            lines.extend(format_lag(r["lag"]))
     return "\n".join(lines)
 
 
@@ -766,6 +777,7 @@ def register(cmd):
         "frequency": "Estimate dominant non-DC frequency",
         "failures_only": "Only show lower candidate returns",
         "milestones": "Gripper grasp/release events and per-segment timings",
+        "lag": "Estimate B's delay behind A on each state signal (sim-to-real)",
         "json": "Machine-readable output",
         "visual": "Launch browser report",
         "no_browser": "Disable browser launch",
@@ -778,6 +790,18 @@ def register(cmd):
         "--milestone-signal",
         metavar="NAME",
         help="Signal whose two-level switches mark milestones (NAME, state:NAME or action:NAME)",
+    )
+    d.add_argument(
+        "--lag-signal",
+        metavar="NAME",
+        help="Estimate lag on one state or action signal (NAME, state:NAME or action:NAME)",
+    )
+    d.add_argument(
+        "--max-shift",
+        type=int,
+        default=20,
+        metavar="N",
+        help="Largest shift in samples searched by --lag (default 20)",
     )
     d.add_argument("--html", type=Path, help="Save self-contained HTML")
     d.add_argument("--port", type=int, default=8765)
