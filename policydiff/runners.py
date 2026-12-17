@@ -44,9 +44,13 @@ def _call_reset(reset_fn: Callable[..., Any], seed: int | None = None) -> None:
         reset_fn()
         return
     params = list(sig.parameters.values())
-    if "seed" in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in params
-    ):
+    seed_param = sig.parameters.get("seed")
+    if seed_param is not None:
+        if seed_param.kind == inspect.Parameter.POSITIONAL_ONLY:
+            reset_fn(seed)
+        else:
+            reset_fn(seed=seed)
+    elif any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
         reset_fn(seed=seed)
     elif any(
         p.kind
@@ -244,6 +248,13 @@ class HopperActorRunner:
         return None
 
     def predict(self, obs: Any) -> Any:
+        if isinstance(obs, (list, tuple)):
+            try:
+                import numpy as np
+            except ImportError:
+                pass
+            else:
+                obs = np.asarray(obs, dtype=np.float32)
         return self._predict(obs)
 
     def __call__(self, obs: Any) -> Any:

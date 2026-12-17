@@ -3,7 +3,7 @@
 import importlib
 from pathlib import Path
 
-from .artifacts import onnx_interface
+from .artifacts import load_onnx, onnx_interface
 from .recorder import Run
 
 _ONNX_DTYPE_TO_NUMPY = {
@@ -80,8 +80,21 @@ def _static_dim(dim):
     return isinstance(dim, int) and dim > 0
 
 
+def _unknown_rank_inputs(path):
+    """Names of graph inputs whose type carries no shape at all (unknown rank).
+
+    :func:`policydiff.artifacts.onnx_interface` reports both an unknown rank and
+    a true rank-0 scalar as ``[]``; only the presence of the ``shape`` field on
+    the tensor type tells them apart.
+    """
+    model = load_onnx(path, tensors=False)
+    return {
+        v.name for v in model.graph.input if not v.type.tensor_type.HasField("shape")
+    }
+
+
 def _validate_dims(arr, expected_shape, name, original_shape):
-    if not expected_shape:
+    if expected_shape is None:
         return
     if arr.ndim != len(expected_shape):
         raise ValueError(
@@ -102,7 +115,9 @@ class OnnxRunner:
     :func:`policydiff.artifacts.onnx_interface`, casts observations to the
     model's expected NumPy dtype, and handles 1D ``(obs_dim,)`` <-> batched 2D
     ``(1, obs_dim)`` conversion automatically so instances can be passed
-    directly to :func:`policydiff.record_gym`.
+    directly to :func:`policydiff.record_gym`. Inputs declared without any
+    shape information (unknown rank) accept observations of any shape, while
+    rank-0 scalar inputs accept ``()`` or size-1 ``(1,)`` observations.
     """
 
     def __init__(self, path, *, input_name=None, output_name=None, extra_inputs=None):
@@ -113,7 +128,13 @@ class OnnxRunner:
         self.output_spec = _select_io(self.interface["outputs"], output_name, "output")
         self.input_name = self.input_spec["name"]
         self.output_name = self.output_spec["name"]
-        self.input_shape = list(self.input_spec["shape"])
+        unknown_rank = _unknown_rank_inputs(self.path)
+        # ``None`` means unknown rank (any shape accepted); ``[]`` is a true scalar.
+        self.input_shape = (
+            None
+            if self.input_name in unknown_rank
+            else list(self.input_spec["shape"])
+        )
         self.output_shape = list(self.output_spec["shape"])
         self.input_dtype = _numpy_dtype(np, self.input_spec["dtype"], self.input_name)
         self.output_dtype = _numpy_dtype(
@@ -123,6 +144,11 @@ class OnnxRunner:
         input_specs = {s["name"]: s for s in self.interface["inputs"].values()}
         self._extra_feed = {}
         self._expand_batch = set()
+        primary_batch_dim = (
+            self.input_shape[0]
+            if self.input_shape is not None and len(self.input_shape) >= 2
+            else None
+        )
         for name, value in (extra_inputs or {}).items():
             if name == self.input_name:
                 raise ValueError(
@@ -134,14 +160,24 @@ class OnnxRunner:
                     f"Unknown ONNX input {name!r} in extra_inputs; available inputs: {names}"
                 )
             spec = input_specs[name]
+            shape = None if name in unknown_rank else list(spec["shape"])
             dtype = _numpy_dtype(np, spec["dtype"], name)
             arr = np.asarray(value, dtype=dtype)
             orig = arr.shape
-            if len(spec["shape"]) == 2 and arr.ndim == 1:
-                arr = arr[np.newaxis, :]
-            _validate_dims(arr, spec["shape"], name, orig)
+            if shape is not None:
+                if len(shape) == 2 and arr.ndim == 1:
+                    arr = arr[np.newaxis, :]
+                elif not shape and arr.shape == (1,):
+                    arr = arr.reshape(())
+            _validate_dims(arr, shape, name, orig)
             self._extra_feed[name] = arr
-            if len(spec["shape"]) >= 2 and not _static_dim(spec["shape"][0]):
+            if (
+                isinstance(primary_batch_dim, str)
+                and primary_batch_dim
+                and shape is not None
+                and len(shape) >= 2
+                and shape[0] == primary_batch_dim
+            ):
                 self._expand_batch.add(name)
 
         missing_inputs = [
@@ -187,19 +223,47 @@ class OnnxRunner:
         (out,) = self.session.run([self.output_name], feed)
         return self._np.asarray(out)
 
+    def _run_rows(self, rows):
+        outs = []
+        for row in rows:
+            out = self._run_array(self._np.asarray(row))
+            if out.ndim >= 2 and out.shape[0] == 1:
+                out = out[0]
+            outs.append(out.reshape(1) if out.ndim == 0 else out)
+        return self._np.stack(outs, axis=0)
+
     def predict(self, obs):
         """Run deterministic CPU inference for a single observation or a batch.
 
-        A 1D observation ``(obs_dim,)`` always returns a 1D action array
-        ``(action_dim,)`` compatible with :func:`policydiff.record_gym`,
-        including when the ONNX graph expects a leading batch dimension
-        ``(1, obs_dim)``. A 2D batched observation ``(batch, obs_dim)`` returns
-        a 2D batched action array ``(batch, action_dim)``.
+        A 1D observation ``(obs_dim,)`` returns the model's per-step action,
+        compatible with :func:`policydiff.record_gym`: a 1D ``(action_dim,)``
+        array (scalar outputs become ``(1,)``), including when the ONNX graph
+        expects a leading batch dimension ``(1, obs_dim)``, or the full
+        multi-row action when ``extra_inputs`` make the output span several
+        rows. A 2D batched observation ``(batch, obs_dim)`` returns a batched
+        action array ``(batch, action_dim)``. Rank-0 scalar inputs accept
+        ``()`` or ``(1,)`` observations (as produced by Gymnasium
+        ``Box(shape=(1,))`` spaces) and ``(batch, 1)`` batches.
         """
         np = self._np
         arr = np.asarray(obs, dtype=self.input_dtype)
         original_shape = arr.shape
+
+        if self.input_shape is None:
+            return self._postprocess(arr, self._run_array(arr))
         expected_rank = len(self.input_shape)
+
+        if expected_rank == 0:
+            if arr.shape == (1,):
+                arr = arr.reshape(())
+            elif arr.ndim == 2 and arr.shape[1] == 1:
+                return self._run_rows(arr[:, 0])
+            if arr.ndim != 0:
+                raise ValueError(
+                    f"Expected input {self.input_name!r} with shape [] (scalar, "
+                    f"(1,), or (batch, 1)), got {original_shape}"
+                )
+            return self._postprocess(arr, self._run_array(arr))
 
         if expected_rank == 2 and arr.ndim == 1:
             batched = arr[np.newaxis, :]
@@ -215,21 +279,31 @@ class OnnxRunner:
                     f"Expected input {self.input_name!r} with shape {self.input_shape}, "
                     f"got {original_shape}"
                 )
-            rows = []
-            for row in arr:
-                out = self._run_array(row)
-                if out.ndim >= 2 and out.shape[0] == 1:
-                    out = out[0]
-                rows.append(out.reshape(1) if out.ndim == 0 else out)
-            return np.stack(rows, axis=0)
+            return self._run_rows(arr)
 
         _validate_dims(arr, self.input_shape, self.input_name, original_shape)
-        out = self._run_array(arr)
+        return self._postprocess(arr, self._run_array(arr))
+
+    def _postprocess(self, arr, out):
+        np = self._np
+        if out.ndim == 0:
+            return out.reshape(1)
         if arr.ndim == 1:
             if out.ndim >= 2 and out.shape[0] == 1:
                 out = out[0]
-            return out.reshape(1) if out.ndim == 0 else out
-        if arr.ndim == 2 and out.ndim == 1 and out.shape[0] == arr.shape[0]:
+            return out
+        if (
+            arr.ndim == 2
+            and out.ndim == 1
+            and (
+                out.shape[0] == arr.shape[0]
+                or not self.output_shape
+                or (
+                    len(self.output_shape) == 1
+                    and not _static_dim(self.output_shape[0])
+                )
+            )
+        ):
             return out[:, np.newaxis]
         return out
 
@@ -261,8 +335,9 @@ def onnx_same_input(
     ``path`` may be a path to an ``.onnx`` file or an existing
     :class:`OnnxRunner`. ``observations`` may be a 2D array ``(steps, obs_dim)``,
     an iterable of 1D observation vectors, or a :class:`policydiff.Run`.
-    Returns a 2D NumPy array of shape ``(steps, action_dim)`` computed step by
-    step for bit-exact parity with :meth:`OnnxRunner.predict`.
+    Returns a NumPy array of shape ``(steps, action_dim)`` (or
+    ``(steps, *action_shape)`` for multi-row actions) computed step by step for
+    bit-exact parity with :meth:`OnnxRunner.predict`.
     """
     np, _ = _require_onnxruntime()
     if isinstance(path, OnnxRunner):
@@ -311,7 +386,9 @@ def onnx_same_input(
                 f"Observation {i} must be 1D (obs_dim,), got shape {vec.shape}"
             )
         action = np.asarray(runner.predict(vec))
-        predictions.append(action.reshape(-1))
+        if action.ndim == 0:
+            action = action.reshape(1)
+        predictions.append(action)
     return np.stack(predictions, axis=0)
 
 

@@ -3302,3 +3302,278 @@ class RosMcapIntegrationTests(unittest.TestCase):
             # Backwards-compatible save() works on the resulting paired runs
             save(out_json, run_a, run_b, dt=dt_a, task='ROS Multi-Topic')
             self.assertTrue(out_json.is_file())
+
+class PolicyRunnerEdgeCaseTests(unittest.TestCase):
+    def test_callable_runner_positional_only_reset(self):
+        from policydiff import CallableRunner
+
+        calls = []
+
+        def reset(seed, /):
+            calls.append(seed)
+
+        runner = CallableRunner(lambda obs: [obs[0]], reset_fn=reset)
+        runner.reset(seed=7)
+        self.assertEqual(calls, [7])
+
+        calls.clear()
+
+        def reset_default(seed=None, /):
+            calls.append(seed)
+
+        CallableRunner(lambda obs: [obs[0]], reset_fn=reset_default).reset(seed=3)
+        self.assertEqual(calls, [3])
+
+    @unittest.skipUnless(importlib.util.find_spec('numpy'), 'numpy extra')
+    def test_hopper_actor_runner_accepts_list_observations(self):
+        import numpy as np
+        from policydiff import HopperActorRunner, same_input_actions
+
+        def predict(obs):
+            return [float(obs.astype(np.float32)[0] + 0.5)]
+
+        runner = HopperActorRunner('sac', predict_fn=predict)
+        actions = same_input_actions(runner, [[1.0, 2.0], [3.0, 4.0]])
+        self.assertEqual(actions, [[1.5], [3.5]])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec('onnx')
+    and importlib.util.find_spec('onnxruntime')
+    and importlib.util.find_spec('numpy'),
+    'onnx extra',
+)
+class OnnxRunnerEdgeCaseTests(unittest.TestCase):
+    def _make_model(self, root, name, nodes, inputs, outputs, initializers=()):
+        from onnx import TensorProto, helper, save_model
+
+        graph = helper.make_graph(
+            nodes,
+            name,
+            [
+                helper.make_tensor_value_info(n, TensorProto.FLOAT, shape)
+                for n, shape in inputs
+            ],
+            [
+                helper.make_tensor_value_info(n, TensorProto.FLOAT, shape)
+                for n, shape in outputs
+            ],
+            list(initializers),
+        )
+        path = Path(root) / f'{name}.onnx'
+        save_model(
+            helper.make_model(
+                graph,
+                ir_version=9,
+                opset_imports=[helper.make_opsetid('', 17)],
+            ),
+            str(path),
+        )
+        return path
+
+    def test_independent_dynamic_axis_extra_input_is_not_repeated(self):
+        import numpy as np
+        from onnx import helper, numpy_helper
+        from policydiff import OnnxRunner
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'context',
+                [
+                    helper.make_node(
+                        'ReduceSum', ['context', 'axes'], ['summary'], keepdims=0
+                    ),
+                    helper.make_node('Add', ['obs', 'summary'], ['actions']),
+                ],
+                inputs=[('obs', ['batch', 2]), ('context', ['tokens', 2])],
+                outputs=[('actions', ['batch', 2])],
+                initializers=[
+                    numpy_helper.from_array(np.array([0], dtype=np.int64), 'axes')
+                ],
+            )
+            runner = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'context': [[1.0, 2.0]]},
+            )
+            batched = runner([[0.0, 0.0], [0.0, 0.0]])
+            np.testing.assert_array_equal(batched, [[1.0, 2.0], [1.0, 2.0]])
+
+    def test_multi_row_extra_input_preserves_output_dims(self):
+        import numpy as np
+        from onnx import helper
+        from policydiff import OnnxRunner, onnx_same_input
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'multi_row',
+                [helper.make_node('Add', ['obs', 'context'], ['actions'])],
+                inputs=[('obs', ['batch', 2]), ('context', ['tokens', 2])],
+                outputs=[('actions', ['tokens', 2])],
+            )
+            runner = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'context': [[1.0, 0.0], [0.0, 1.0]]},
+            )
+            single = runner([1.0, 2.0])
+            self.assertEqual(single.shape, (2, 2))
+            np.testing.assert_array_equal(single, [[2.0, 2.0], [1.0, 3.0]])
+            batched = onnx_same_input(runner, [[1.0, 2.0], [3.0, 4.0]])
+            self.assertEqual(batched.shape, (2, 2, 2))
+            np.testing.assert_array_equal(batched[1], [[4.0, 4.0], [3.0, 5.0]])
+
+    def test_scalar_input_and_output_rank_handling(self):
+        import numpy as np
+        from onnx import helper, numpy_helper
+        from policydiff import OnnxRunner, onnx_same_input
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'scalar',
+                [helper.make_node('Add', ['obs', 'offset'], ['actions'])],
+                inputs=[('obs', [])],
+                outputs=[('actions', [])],
+                initializers=[
+                    numpy_helper.from_array(
+                        np.array(3.0, dtype=np.float32), 'offset'
+                    )
+                ],
+            )
+            runner = OnnxRunner(path)
+            out = runner(2.0)
+            self.assertEqual(out.shape, (1,))
+            np.testing.assert_array_equal(out, [5.0])
+            np.testing.assert_array_equal(runner(np.array(4.0)), [7.0])
+            # Gymnasium Box(shape=(1,)) observations squeeze to the scalar input.
+            out = runner([2.0])
+            self.assertEqual(out.shape, (1,))
+            np.testing.assert_array_equal(out, [5.0])
+            np.testing.assert_array_equal(
+                runner(np.array([[1.0], [2.0]])), [[4.0], [5.0]]
+            )
+            with self.assertRaises(ValueError):
+                runner([2.0, 3.0])
+            with self.assertRaises(ValueError):
+                runner([[1.0, 2.0]])
+
+            actions = onnx_same_input(path, [[1.0], [2.0]])
+            np.testing.assert_array_equal(actions, [[4.0], [5.0]])
+
+    def test_scalar_extra_input_accepts_size_one_vector(self):
+        import numpy as np
+        from onnx import helper
+        from policydiff import OnnxRunner
+
+        with TemporaryDirectory() as tmp:
+            path = self._make_model(
+                tmp,
+                'scalar_extra',
+                [helper.make_node('Add', ['obs', 'gain'], ['actions'])],
+                inputs=[('obs', ['batch', 2]), ('gain', [])],
+                outputs=[('actions', ['batch', 2])],
+            )
+            for gain in (1.0, [1.0]):
+                runner = OnnxRunner(
+                    path,
+                    input_name='obs',
+                    output_name='actions',
+                    extra_inputs={'gain': gain},
+                )
+                np.testing.assert_array_equal(runner([1.0, 2.0]), [2.0, 3.0])
+            with self.assertRaises(ValueError):
+                OnnxRunner(
+                    path,
+                    input_name='obs',
+                    output_name='actions',
+                    extra_inputs={'gain': [1.0, 2.0]},
+                )
+
+    def test_unknown_rank_input_and_extra_input_accept_any_shape(self):
+        import numpy as np
+        from onnx import helper
+        from policydiff import OnnxRunner, onnx_same_input
+
+        with TemporaryDirectory() as tmp:
+            # ``None`` shape -> tensor type without a ``shape`` field (unknown rank).
+            path = self._make_model(
+                tmp,
+                'unknown_rank',
+                [helper.make_node('Add', ['obs', 'bias'], ['actions'])],
+                inputs=[('obs', None), ('bias', None)],
+                outputs=[('actions', None)],
+            )
+            runner = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'bias': [1.0, 2.0, 3.0]},
+            )
+            self.assertIsNone(runner.input_shape)
+            np.testing.assert_array_equal(
+                runner([1.0, 1.0, 1.0]), [2.0, 3.0, 4.0]
+            )
+            np.testing.assert_array_equal(
+                runner([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]]),
+                [[1.0, 2.0, 3.0], [2.0, 3.0, 4.0]],
+            )
+            np.testing.assert_array_equal(
+                onnx_same_input(runner, [[0.0, 0.0, 0.0]]), [[1.0, 2.0, 3.0]]
+            )
+
+            scalar_bias = OnnxRunner(
+                path,
+                input_name='obs',
+                output_name='actions',
+                extra_inputs={'bias': 0.5},
+            )
+            np.testing.assert_array_equal(scalar_bias([1.0, 2.0]), [1.5, 2.5])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec('torch') and importlib.util.find_spec('numpy'),
+    'weights extra',
+)
+class TorchScriptRunnerEdgeCaseTests(unittest.TestCase):
+    def test_unbatched_1d_stateful_module_is_not_double_stepped(self):
+        import numpy as np
+        import torch
+        import torch.nn as nn
+        from policydiff.adapters import torchscript_runner
+
+        class Strict1DPolicy(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.hidden = torch.zeros(2)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                self.hidden = self.hidden + 1.0
+                if x.dim() != 1:
+                    raise RuntimeError('expected 1D observation')
+                return self.hidden
+
+            @torch.jit.export
+            def reset(self):
+                self.hidden.zero_()
+
+        reference = Strict1DPolicy().eval()
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'strict_1d.pt'
+            torch.jit.script(reference).save(str(path))
+            runner = torchscript_runner(path, allow_torchscript=True)
+            obs = np.array([1.0, 2.0], dtype=np.float32)
+
+            reference.reset()
+            first = reference(torch.as_tensor(obs)).detach().cpu().numpy()
+            second = reference(torch.as_tensor(obs)).detach().cpu().numpy()
+            np.testing.assert_array_equal(runner(obs), first)
+            np.testing.assert_array_equal(runner(obs), second)
+
+            runner.reset()
+            np.testing.assert_array_equal(runner(obs), first)
+
