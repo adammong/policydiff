@@ -71,6 +71,14 @@ class Packages(unittest.TestCase):
         self.assertEqual(model.nmesh, 1)
         self.assertEqual(model.joint(0).name, "elbow")
 
+    def test_malformed_urdf(self):
+        from policydiff import load_model
+
+        path = self.pkg / "urdf" / "broken.urdf"
+        path.write_text("<robot name='r'><link)")
+        with self.assertRaisesRegex(ValueError, "Malformed URDF"):
+            load_model(path)
+
     def test_explicit_and_env_packages(self):
         from policydiff import load_model
 
@@ -118,6 +126,20 @@ class Packages(unittest.TestCase):
         self.assertAlmostEqual(run.motion["poses"][0][2][2], 2)
         with self.assertRaises(ValueError):
             load_model(self.pkg / "meshes" / "link.obj", xacro_args={"a": 1})
+
+    def test_empty_xacro_arg(self):
+        from policydiff import load_model
+        from policydiff.cli import pairs
+
+        self.assertEqual(pairs(["prefix:="], ":=", "--xacro-arg"), {"prefix": ""})
+        path = self.pkg / "urdf" / "empty.urdf.xacro"
+        path.write_text("""<robot name="r" xmlns:xacro="http://www.ros.org/wiki/xacro">
+<xacro:arg name="prefix" default="x"/>
+<link name="base"/><link name="arm"/>
+<joint name="$(arg prefix)elbow" type="continuous"><parent link="base"/>
+<child link="arm"/><axis xyz="0 0 1"/></joint></robot>""")
+        model = load_model(path, xacro_args={"prefix": ""})
+        self.assertEqual(model.joint(0).name, "elbow")
 
 
 @unittest.skipUnless(all(HAS.values()), "requires the sim and urdf extras")
