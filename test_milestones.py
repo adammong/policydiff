@@ -1,10 +1,13 @@
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+import policydiff
 from policydiff import Run, episode, save_episodes
 from policydiff.milestones import analyze, detect, motion_onsets, resolve_signal
 
@@ -46,6 +49,27 @@ class DetectTest(unittest.TestCase):
     def test_flat_signal_has_no_events(self):
         self.assertEqual(detect([[1.0] * 20, [1.0] * 20], DT, "gripper"), [[], []])
 
+    def test_half_up_rounding_filters_two_frame_chatter_at_dt_012(self):
+        # 0.3 / 0.12 = 2.5 -> half-up rounds to 3 samples (0.36 s), matching JS Math.floor(x + 0.5).
+        chatter = [90.0] * 10 + [5.0, 5.0] + [90.0] * 10
+        (events,) = detect([chatter], 0.12, "gripper.pos")
+        self.assertEqual(events, [])
+
+        held = [90.0] * 10 + [5.0, 5.0, 5.0] + [90.0] * 10
+        (events,) = detect([held], 0.12, "gripper.pos")
+        self.assertEqual([(e["label"], e["row"]) for e in events], [("Close 1", 10), ("Open 1", 13)])
+
+    def test_empty_series_are_guarded(self):
+        self.assertEqual(detect([[], [0.0, 1.0]], 0.05), [[], []])
+        self.assertEqual(detect([[0.0, 1.0], []], 0.05), [[], []])
+        self.assertEqual(detect([[], []], 0.05), [[], []])
+        self.assertEqual(detect([], 0.05), [])
+        # When the non-empty series actually switches, the empty sibling still yields [].
+        self.assertEqual(
+            [len(evs) for evs in detect([[], [0.0] * 10 + [1.0] * 10], 0.05, "valve")],
+            [0, 1],
+        )
+
     def test_motion_onset_skips_idle_start(self):
         ep = episode(make_run("A", [90.0] * 80, idle=5), make_run("B", [90.0] * 80, idle=25), dt=DT)
         a, b = motion_onsets(ep)
@@ -85,22 +109,317 @@ class AnalyzeTest(unittest.TestCase):
             resolve_signal(ep, "elbow")
         self.assertIsNone(analyze({"runs": [], "seed": 0, "dt": DT}))
 
+    def test_resolve_signal_preserves_colons_in_signal_names(self):
+        a, b = Run("A", "Hardware"), Run("B", "Hardware")
+        for run in (a, b):
+            for i in range(10):
+                val = 90.0 if i < 5 else 5.0
+                run.log(
+                    {"arm:shoulder": i * 0.1, "hand:grip": val},
+                    {"hand:grip": val, "robot:left:finger": val},
+                )
+        ep = episode(a, b, dt=DT)
+        self.assertEqual(resolve_signal(ep, "action:hand:grip")[:2], ("action", "hand:grip"))
+        self.assertEqual(resolve_signal(ep, "state:hand:grip")[:2], ("state", "hand:grip"))
+        self.assertEqual(resolve_signal(ep, "hand:grip")[:2], ("state", "hand:grip"))
+        self.assertEqual(
+            resolve_signal(ep, "action:robot:left:finger")[:2],
+            ("action", "robot:left:finger"),
+        )
+        self.assertEqual(resolve_signal(ep, "robot:left:finger")[:2], ("action", "robot:left:finger"))
+        with self.assertRaisesRegex(ValueError, "Unknown milestone signal"):
+            resolve_signal(ep, "action:missing:grip")
+        with self.assertRaisesRegex(ValueError, "Unknown milestone signal"):
+            resolve_signal(ep, "state:robot:left:finger")
+
+    def test_pre_motion_milestone_uses_start_bound_without_negative_durations(self):
+        # Gripper command closes at row 23 in B while B's arm does not leave its starting pose
+        # until row 30+ (previously yielded a negative Motion start -> Close 1 duration).
+        def run_with_action_gripper(name, grip, arm_idle):
+            r = Run(name, "Hardware")
+            for i, g in enumerate(grip):
+                reach = 0.0 if i < arm_idle else min(1.0, (i - arm_idle) * 0.05)
+                r.log({"shoulder (rad)": reach}, {"shoulder cmd": reach, "gripper cmd": g})
+            return r
+
+        a = run_with_action_gripper("A", gripper([15, 45], 80), arm_idle=2)
+        b = run_with_action_gripper("B", gripper([23, 55], 90), arm_idle=30)
+        ep = episode(a, b, dt=DT, seed=1, task="PreMotion")
+        on_a, on_b = motion_onsets(ep)
+        self.assertGreater(on_b, 23, f"expected B's onset after Close 1, got {on_b}")
+        res = analyze(ep)
+        self.assertEqual(res["matched"], 2)
+        self.assertEqual(
+            [s["segment"] for s in res["segments"]],
+            ["Start → Close 1", "Close 1 → Open 1", "Open 1 → End"],
+        )
+        for seg in res["segments"]:
+            self.assertGreaterEqual(seg["a_seconds"], 0.0, seg)
+            self.assertGreaterEqual(seg["b_seconds"], 0.0, seg)
+        first = res["segments"][0]
+        self.assertAlmostEqual(first["a_seconds"], 15 * DT)
+        self.assertAlmostEqual(first["b_seconds"], 23 * DT)
+        self.assertAlmostEqual(first["delta_seconds"], (23 - 15) * DT)
+
+    def test_hopper_explicit_milestone_signal(self):
+        hopper_path = Path(policydiff.__file__).parent / "episodes.json"
+        hopper_eps = json.loads(hopper_path.read_text(encoding="utf8"))
+        ep0 = hopper_eps[0]
+        self.assertNotIn("signals", ep0)
+        self.assertIsNone(analyze(ep0))
+
+        res_state = analyze(ep0, "hip")
+        self.assertIsNotNone(res_state)
+        self.assertEqual((res_state["group"], res_state["signal"]), ("state", "hip"))
+        for seg in res_state["segments"]:
+            self.assertGreaterEqual(seg["a_seconds"], 0.0)
+            self.assertGreaterEqual(seg["b_seconds"], 0.0)
+
+        res_action = analyze(ep0, "action:hip")
+        self.assertIsNotNone(res_action)
+        self.assertEqual((res_action["group"], res_action["signal"]), ("action", "hip"))
+
+        ep_seed7 = next(ep for ep in hopper_eps if ep["seed"] == 7)
+        res_seed7 = analyze(ep_seed7, "hip")
+        self.assertGreaterEqual(res_seed7["matched"], 1)
+
+        with self.assertRaisesRegex(ValueError, "Unknown milestone signal"):
+            analyze(ep0, "not_a_hopper_signal")
+
+        env = dict(os.environ, PYTHONPATH=str(Path(policydiff.__file__).parent.parent))
+        text = subprocess.run(
+            [sys.executable, "-m", "policydiff", "diff", "--milestone-signal", "hip"],
+            capture_output=True, text=True, check=True, env=env,
+        ).stdout
+        self.assertNotIn("no gripper-like signal", text)
+        self.assertIn("milestones (state hip)", text)
+
+        raw_json = subprocess.run(
+            [sys.executable, "-m", "policydiff", "diff", "--milestone-signal", "hip", "--json"],
+            capture_output=True, text=True, check=True, env=env,
+        ).stdout
+        parsed = json.loads(raw_json)["episodes"]
+        self.assertTrue(all(e["milestones"] is not None for e in parsed))
+        self.assertTrue(all(e["milestones"]["signal"] == "hip" for e in parsed))
+
     def test_cli_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "pair.json"
             save_episodes(path, [self.ep()])
+            env = dict(os.environ, PYTHONPATH=str(Path(policydiff.__file__).parent.parent))
             out = subprocess.run(
                 [sys.executable, "-m", "policydiff", "diff", str(path), "--milestones", "--json"],
-                capture_output=True, text=True, check=True,
+                capture_output=True, text=True, check=True, env=env,
             ).stdout
             ep = json.loads(out)["episodes"][0]
             self.assertNotIn("actions", ep)
             self.assertEqual(ep["milestones"]["matched"], 2)
             text = subprocess.run(
                 [sys.executable, "-m", "policydiff", "diff", str(path), "--milestone-signal", "state:gripper.pos"],
-                capture_output=True, text=True, check=True,
+                capture_output=True, text=True, check=True, env=env,
             ).stdout
             self.assertIn("only in B: Close 2 at 9.5 s, Open 2 at 10.5 s", text)
+
+
+class JsParityTest(unittest.TestCase):
+    @staticmethod
+    def _extract_js(text, name):
+        marker = f"function {name}("
+        start = text.index(marker)
+        i = text.index("{", start)
+        depth = 0
+        for j in range(i, len(text)):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : j + 1]
+        raise AssertionError(f"unbalanced braces in {name}")
+
+    def _run_app_js(self, episodes_payload):
+        app = (Path(policydiff.__file__).parent / "app.js").read_text(encoding="utf8")
+        fns = "\n".join(
+            self._extract_js(app, name)
+            for name in (
+                "stateFeatures",
+                "onset",
+                "detectEvents",
+                "pairEvents",
+                "milestoneInfo",
+                "milestoneWarp",
+                "renderMilestones",
+            )
+        )
+        script = f"""
+const GRIP = /grip|claw|finger/i;
+const warps = new WeakMap();
+let ep, runs, states, commands, signals, names, msSignal, warp = null, last = 1;
+const canSync = () => true;
+const escaped = s => String(s);
+const tlIndex = (k, row) => {{
+  if (!warp) return row;
+  const i = warp[k].findIndex(r => r >= row);
+  return i < 0 ? warp[k].length - 1 : i;
+}};
+const makeEl = () => ({{
+  hidden: false,
+  textContent: '',
+  innerHTML: '',
+  value: '',
+  disabled: false,
+  style: {{}},
+  replaceChildren() {{}},
+  querySelector() {{ return makeEl(); }},
+}});
+const els = Object.create(null);
+const $ = id => (els[id] ||= makeEl());
+global.Option = function(text, value) {{ this.text = text; this.value = value; }};
+global.document = {{ createElement: () => makeEl() }};
+
+{fns}
+
+const cases = {json.dumps(episodes_payload)};
+const results = cases.map(c => {{
+  ep = c.ep;
+  runs = ep.runs;
+  names = runs.map(r => r.name);
+  states = ep.signals[0].map((_, i) => i + 1);
+  commands = ep.signals[1].map((_, i) => 1 + states.length + i);
+  signals = ['Reward', ...ep.signals.flat()].map(s => [s, '']);
+  msSignal = c.col;
+  warp = null;
+  const info = milestoneInfo();
+  const w = milestoneWarp();
+  warp = w;
+  last = w ? w[0].length - 1 : Math.max(...runs.map(r => r.frames.length)) - 1;
+  renderMilestones();
+  return {{
+    events: info.events,
+    pairs: info.pairs,
+    starts: info.starts,
+    warp: w ? {{
+      a: Array.from(w[0]),
+      b: Array.from(w[1]),
+      anchors: w.anchors,
+      common: w.common,
+    }} : null,
+    tableHtml: els.msTable.innerHTML,
+  }};
+}});
+console.log(JSON.stringify(results));
+"""
+        proc = subprocess.run(
+            [shutil.which("node"), "-"],
+            input=script,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return json.loads(proc.stdout)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for JS parity checks")
+    def test_python_and_js_parity_on_rounding_and_pre_motion_warp(self):
+        # Case 1: dt=0.12 with 2-frame chatter (0.24 s) -> 0 events in both Python and JS.
+        ep_chatter = episode(
+            make_run("A", [90.0] * 10 + [5.0, 5.0] + [90.0] * 10),
+            make_run("B", [90.0] * 22),
+            dt=0.12,
+        )
+        # Case 2: dt=0.12 with 3-frame hold (0.36 s) -> 2 events in both Python and JS.
+        ep_held = episode(
+            make_run("A", [90.0] * 10 + [5.0, 5.0, 5.0] + [90.0] * 10),
+            make_run("B", [90.0] * 12 + [5.0, 5.0, 5.0] + [90.0] * 10),
+            dt=0.12,
+        )
+        # Case 3: pooled length 11 (5 + 6 frames) where 0.05 * 10 = 0.5 and 0.95 * 10 = 9.5, dt=0.2 (0.3/0.2 = 1.5).
+        ep_half_quantile = episode(
+            make_run("A", [0.0, 100.0, 100.0, 100.0, 100.0]),
+            make_run("B", [100.0, 100.0, 0.0, 0.0, 100.0, 100.0]),
+            dt=0.2,
+        )
+        # Case 4: pre-motion milestone in run B (Close 1 at row 23, onset > 30).
+        def action_grip_run(name, grip, arm_idle, slope=0.06):
+            r = Run(name, "Hardware")
+            for i, g in enumerate(grip):
+                reach = 0.0 if i < arm_idle else min(1.0, (i - arm_idle) * slope)
+                r.log({"shoulder (rad)": reach}, {"shoulder cmd": reach, "gripper cmd": g})
+            return r
+
+        ep_pre_motion = episode(
+            action_grip_run("A", gripper([15, 45], 80), arm_idle=2),
+            action_grip_run("B", gripper([23, 55], 90), arm_idle=30),
+            dt=DT,
+        )
+        # Case 5: onset-coincident milestone where lead=0 and b.row === startRows[1].
+        ep_coincident = episode(
+            action_grip_run("A", gripper([15, 45], 80), arm_idle=80),  # constant state -> onset 0
+            action_grip_run("B", gripper([24, 55], 90), arm_idle=23, slope=1.0),  # step at 24 -> onset 24 == Close 1
+            dt=DT,
+        )
+        # Case 6: normal post-motion milestones.
+        ep_normal = episode(
+            make_run("A", gripper([30, 70], 100), idle=5),
+            make_run("B", gripper([50, 90], 120), idle=25),
+            dt=DT,
+        )
+
+        cases = [
+            ("chatter_012", ep_chatter),
+            ("held_012", ep_held),
+            ("half_quantile", ep_half_quantile),
+            ("pre_motion", ep_pre_motion),
+            ("coincident", ep_coincident),
+            ("normal", ep_normal),
+        ]
+        payload = [
+            {"ep": ep, "col": resolve_signal(ep)[2]}
+            for _, ep in cases
+        ]
+        js_results = self._run_app_js(payload)
+
+        for (label, ep), js in zip(cases, js_results):
+            py_res = analyze(ep)
+            py_onsets = motion_onsets(ep)
+            self.assertEqual(js["starts"], py_onsets, f"onset mismatch on {label}")
+
+            _, sig_name, col = resolve_signal(ep)
+            py_events = detect([[row[col] for row in r["frames"]] for r in ep["runs"]], ep["dt"], sig_name)
+            for k in (0, 1):
+                self.assertEqual(
+                    [(e["label"], e["row"], e["high"]) for e in js["events"][k]],
+                    [(e["label"], e["row"], e["high"]) for e in py_events[k]],
+                    f"event mismatch on {label} run {k}",
+                )
+            self.assertEqual(len(js["pairs"]), py_res["matched"], f"matched count mismatch on {label}")
+
+        # Verify pre-motion milestone warp does NOT drop Close 1 and aligns every anchor cleanly.
+        js_pre = js_results[3]
+        self.assertGreater(js_pre["starts"][1], 23)
+        self.assertIsNotNone(js_pre["warp"])
+        anchors = js_pre["warp"]["anchors"]
+        self.assertEqual([a["label"] for a in anchors], ["Start", "Close 1", "Open 1"])
+        self.assertEqual(anchors[0]["rows"], [0, 0])
+        self.assertEqual(anchors[1]["rows"], [15, 23])
+        self.assertEqual(anchors[2]["rows"], [45, 55])
+        wa, wb = js_pre["warp"]["a"], js_pre["warp"]["b"]
+        self.assertTrue(all(wa[i] <= wa[i + 1] for i in range(len(wa) - 1)))
+        self.assertTrue(all(wb[i] <= wb[i + 1] for i in range(len(wb) - 1)))
+        for anchor in anchors[1:]:
+            idx = anchor["i"]
+            self.assertEqual([wa[idx], wb[idx]], anchor["rows"])
+        self.assertIn("Start → Close 1", js_pre["tableHtml"])
+        first_row = js_pre["tableHtml"].split("Start → Close 1")[1].split("</tr>")[0]
+        self.assertNotIn("-", first_row)
+
+        # Verify onset-coincident milestone (b.row === startRows[1]) is also kept in milestoneWarp.
+        js_coin = js_results[4]
+        self.assertEqual(js_coin["starts"], [0, 24])
+        self.assertEqual([a["label"] for a in js_coin["warp"]["anchors"]], ["Start", "Close 1", "Open 1"])
+        self.assertEqual(js_coin["warp"]["anchors"][0]["rows"], [0, 24])
+        self.assertEqual(js_coin["warp"]["anchors"][1]["rows"], [15, 24])
+        idx_c1 = js_coin["warp"]["anchors"][1]["i"]
+        self.assertEqual([js_coin["warp"]["a"][idx_c1], js_coin["warp"]["b"][idx_c1]], [15, 24])
 
 
 if __name__ == "__main__":
