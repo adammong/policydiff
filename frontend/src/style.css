@@ -308,3 +308,6 @@ nav a:hover {
     max-width: 26%;
   }
 }
+section:has(.chart ~ .chart) .chart {
+  height: 84px;
+}
