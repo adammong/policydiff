@@ -308,6 +308,22 @@ nav a:hover {
     max-width: 26%;
   }
 }
+.divergence summary {
+  cursor: pointer;
+  padding: 5px 0;
+  color: #8cbfff;
+  font-size: 12px;
+}
+.divergence[open] {
+  flex: 1 1 300px;
+}
+.divergence input {
+  width: 70px;
+  border: 1px solid #45494e;
+  border-radius: 4px;
+  padding: 4px;
+  background: #17191c;
+}
 section:has(.chart ~ .chart) .chart {
   height: 84px;
 }

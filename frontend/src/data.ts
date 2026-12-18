@@ -90,3 +90,20 @@ export function series(ep: Episode, col: number) {
     end,
   };
 }
+
+// Samples represent one dt each, including the last shared sample.
+export function firstDivergence(
+  ep: Episode,
+  col: number,
+  threshold: number,
+  durationMs: number,
+) {
+  const [a, b] = ep.runs.map((run) => run.frames);
+  const required = Math.max(1, Math.ceil(durationMs / (ep.dt * 1000) - 1e-9));
+  let count = 0;
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    count = Math.abs(b[i][col] - a[i][col]) > threshold ? count + 1 : 0;
+    if (count === required) return i + 1 - count;
+  }
+  return null;
+}
