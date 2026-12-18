@@ -61,6 +61,8 @@ Generic episodes are identified by the presence of the `signals` key.
 | `dt` | `number` | Yes | Fixed sampling interval in seconds: `0.00001 <= dt <= 60` (finite). Frame `i` (0-indexed) occurs at `t = i * dt` seconds (pre-action). |
 | `signals` | `[string[], string[]]` | Yes | Two-element array `[state_signals, action_signals]`. Each group MUST be non-empty and contain unique, non-empty strings. Names may overlap *between* the state and action groups (e.g. a joint's position and position command sharing the joint name). |
 | `runs` | `Run[]` | Yes | Array of `1` (single-run) or `2` (paired `[A, B]`) Run objects. |
+| `same_input` | `(number[] \| null)[]` | Optional | Canonical episode-level counterfactual action predictions from policy B evaluated on run A's observations. Length MUST equal `len(runs[0].frames)`. Each element is either an array of `len(signals[1])` finite numbers matching `signals[1]` in order, or `null` if unavailable for that frame. Written by `evaluate_runners(..., same_input=True)`. |
+| `timestamps` | `number[]` | Optional | Per-frame strictly increasing finite timestamps in seconds matching frame count and `dt`. |
 | `model` | `Model` | Optional | Shared compiled 3D robot geometry for WebGL playback and joint heatmaps. When present, every run in `runs` MUST include `motion`. |
 
 ---
@@ -76,7 +78,8 @@ Each entry in `episode.runs` describes one policy rollout.
 | `outcome` | `string` | Yes | Episode outcome label (e.g. `"Recorded"`, `"Terminated"`, `"Time limit"`, `"Success at step 84"`). |
 | `score` | `number` | Yes | Finite scalar episode return. In `Run.data()`, this is the undiscounted sum of frame rewards (`sum(f[0] for f in frames)`). |
 | `frames` | `Frame[]` | Yes | At least `2` frame rows (`len(frames) >= 2`). Runs A and B may have different lengths; comparisons and heatmaps operate over the shared prefix `min(len(A), len(B))`. |
-| `alt_actions` | `(number[] \| null)[]` | Optional | Counterfactual / same-input action predictions from the paired policy evaluated on this run's observations. Length MUST equal `len(frames)`. Each element is either an array of `len(signals[1])` finite numbers matching `signals[1]` in order, or `null` if unavailable for that frame. |
+| `alt_actions` | `(number[] \| null)[]` | Optional | Per-run counterfactual / same-input action predictions from the paired policy evaluated on this run's observations. Length MUST equal `len(frames)`. Each element is either an array of `len(signals[1])` finite numbers matching `signals[1]` in order, or `null` if unavailable for that frame. When `episode.same_input` is omitted, readers use `runs[0].alt_actions` for **Same input** mode. |
+| `timestamps` | `number[]` | Optional | Per-frame strictly increasing finite timestamps in seconds matching `len(frames)` and `dt`. |
 | `motion` | `Motion` | Optional (required if `episode.model` is present) | Per-frame 3D body poses and generalized coordinates for `model` playback. |
 | `skeleton` | `Skeleton` | Optional | Lightweight 3D stick-figure rig (`parents` + body-origin `poses`) used by the viewer when `episode.model` is absent. |
 | `model` | `Model` | Optional | Same `Model` schema as `episode.model`. In Python, `attach_model()` assigns `run.model` on each `Run` instance, and `episode()` / `save_run()` hoist the shared model to `episode.model` on disk so mesh data is not duplicated across runs A and B. |
@@ -157,13 +160,23 @@ Produced by `policydiff.adapters.skeleton()`. Rendered by the viewer as an orbit
 - `parents`: array of `B >= 2` integers (`-1 <= parents[i] < i`), where `-1` denotes a root body attached to the world (`model.body_parentid[1:] - 1`).
 - `poses`: array of length `len(frames)`. `poses[t]` has length `B`; `poses[t][b]` is `[x, y, z]` (world-frame body origin in meters, finite numbers).
 
-### 6.4 `alt_actions` (Counterfactual / Same-Input Predictions)
+### 6.4 `same_input` and `alt_actions` (Counterfactual / Same-Input Predictions)
 
-Optional per-run array of length `len(frames)` storing the paired policy's action prediction evaluated on this run's observation at each frame:
+Generic recordings support counterfactual action predictions (policy B evaluated on run A's recorded observations) via two equivalent fields sharing the same `(number[] | null)[]` layout:
 
-- Each entry `alt_actions[t]` is either:
-  - an array of `len(signals[1])` finite numbers ordered identically to `signals[1]`, or
-  - `null` when a prediction is unavailable at frame `t`.
+- **Canonical episode-level `episode.same_input`**: written by `policydiff.evaluate_runners(..., same_input=True)`. Length MUST equal `len(runs[0].frames)`.
+- **Per-run `runs[i].alt_actions`**: optional per-run array of length `len(runs[i].frames)` storing the paired policy's action prediction evaluated on run `i`'s observation at each frame.
+
+For both fields, each entry at frame `t` is either:
+
+- an array of `len(signals[1])` finite numbers ordered identically to `signals[1]`, or
+- `null` when a prediction is unavailable at frame `t`.
+
+Resolution and pairing rules:
+
+- If both `episode.same_input` and `runs[0].alt_actions` are present, they MUST agree.
+- Readers (`policydiff diff --same-input`, `policydiff test`, and the browser viewer's **Same input** mode) use `episode.same_input` when present and fall back to `runs[0].alt_actions`, comparing only non-null frames (and requiring at least one non-null frame).
+- When `policydiff.artifacts.paired()` combines two independent single-run generic files, any `same_input` and per-run `alt_actions` fields are stripped because predictions from separate files cannot be verified as belonging to the paired policy.
 
 ---
 
@@ -184,8 +197,8 @@ Optional per-run array of length `len(frames)` storing the paired policy's actio
 
 The bundled Hopper demo ([`policydiff/episodes.json`](../policydiff/episodes.json)) and `policydiff evaluate` use a specialized Hopper-v4 format identified by the **absence** of the `signals` key on the episode object.
 
-- Episode object fields: `seed` (integer), `dt` (number, `0.008` in Hopper-v4), `runs` (array of 1 or 2 runs), optional `format` (`1`), optional `task` (omitted in bundled data; defaults to `"Hopper"` in display/diff output).
-- Run object fields: `name`, `source`, `outcome`, `score`, `frames`.
+- Episode object fields: `seed` (integer), `dt` (number, `0.008` in Hopper-v4), `runs` (array of 1 or 2 runs), optional `format` (`1`), optional `task` (omitted in bundled data; defaults to `"Hopper"` in display/diff output), optional `timestamps` (`number[]`).
+- Run object fields: `name`, `source`, `outcome`, `score`, `frames`, optional `timestamps` (`number[]`).
 - Each frame row has **exact length 35**:
 
 | Columns | Count | Type | Meaning |
@@ -250,7 +263,7 @@ New integrations should always emit the **generic format** rather than the legac
 
 ### Schema vs. runtime validation
 
-`docs/format.schema.json` validates all structural, type, range, and uniqueness constraints expressible in JSON Schema Draft 2020-12 (including `format === 1`, `dt` bounds, unique non-empty signal names, `>= 2` frames, generic frame row structure, 35-wide legacy Hopper rows, `model`/`motion`/`skeleton`/`alt_actions` shapes, and requiring `motion` when `model` is present).
+`docs/format.schema.json` validates all structural, type, range, and uniqueness constraints expressible in JSON Schema Draft 2020-12 (including `format === 1`, `dt` bounds, unique non-empty signal names, `>= 2` frames, generic frame row structure, 35-wide legacy Hopper rows, `model`/`motion`/`skeleton`/`same_input`/`alt_actions`/`timestamps` shapes, and requiring `motion` when `model` is present).
 
 `policydiff.artifacts.validate()` and `policydiff.geometry.check_geometry()` additionally enforce cross-field invariants that depend on runtime lengths or indices:
 
@@ -259,7 +272,8 @@ New integrations should always emit the **generic format** rather than the legac
 - Unique `(task, seed)` keys across episodes in a file (`traces()`).
 - Exact length and index consistency for `model`/`motion` (`len(parents) == bodies`, `0 <= parents[i] < i`, `1 <= body < bodies`, `len(motion.poses) == len(motion.qpos) == len(frames)`, `len(motion.poses[t]) == bodies`, `joint.column < len(qpos[t])`).
 - Exact length and tree ordering for `skeleton` (`-1 <= parents[i] < i`, `len(poses) == len(frames)`, `len(poses[t]) == len(parents)`).
-- Exact length and action width for `alt_actions` (`len(alt_actions) == len(frames)` and each non-null entry has length `len(signals[1])`).
+- Exact length, action width, finiteness, and mutual agreement for `same_input` and `alt_actions` (`len == len(frames)` and each non-null entry has length `len(signals[1])`).
+- Exact length, monotonicity, uniformity, and `dt` consistency for `timestamps`.
 
 ### Validating your recordings
 

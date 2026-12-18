@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import os
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Protocol, runtime_checkable
@@ -353,7 +354,8 @@ def evaluate_runners(
     """Roll out two PolicyRunners (or callables) on paired seeds and return episodes.
 
     When ``same_input=True``, each episode also records ``runner_b``'s counterfactual
-    action predictions on ``runner_a``'s observed trajectory under ``ep["same_input"]``.
+    action predictions on ``runner_a``'s observed trajectory under the canonical
+    episode-level ``ep["same_input"]`` field (matching ``docs/format.schema.json``).
     """
     ra = as_runner(runner_a)
     rb = as_runner(runner_b)
@@ -397,9 +399,12 @@ def evaluate_runners(
         if same_input:
             alt = same_input_actions(rb, obs_a, seed=seed)
             act_dim = len(run_a.schema[1])
-            if len(alt) != len(run_a.frames) or any(len(row) != act_dim for row in alt):
+            if len(alt) != len(run_a.frames) or any(
+                len(row) != act_dim or any(not math.isfinite(v) for v in row)
+                for row in alt
+            ):
                 raise ValueError(
-                    "Same-input predictions must match run A's frame count and action dimension"
+                    "Same-input predictions must be finite and match run A's frame count and action dimension"
                 )
             ep["same_input"] = alt
         episodes.append(ep)

@@ -150,32 +150,54 @@ def signal_stats(ep, observations, same_input, frequency=False):
     else:
         names = OBS if observations else ["hip", "knee", "ankle"]
         start = 1 if observations else 12
+    steps = None
     if same_input:
         if generic:
-            alt = ep.get("same_input")
+            if "same_input" in ep:
+                ep_alt = ep["same_input"]
+                if not isinstance(ep_alt, list):
+                    raise ValueError("No verified same-input predictions")
+            else:
+                ep_alt = None
+            run_alt = a.get("alt_actions")
+            if ep_alt is not None and run_alt is not None and ep_alt != run_alt:
+                raise ValueError("Episode same_input disagrees with runs[0].alt_actions")
+            alt = ep_alt if ep_alt is not None else run_alt
             if (
                 not isinstance(alt, list)
                 or len(alt) != len(a["frames"])
                 or any(
-                    not isinstance(row, list)
-                    or len(row) != len(names)
-                    or any(
-                        not isinstance(v, (int, float))
-                        or isinstance(v, bool)
-                        or not math.isfinite(v)
-                        for v in row
+                    row is not None
+                    and (
+                        not isinstance(row, list)
+                        or len(row) != len(names)
+                        or any(
+                            not isinstance(v, (int, float))
+                            or isinstance(v, bool)
+                            or not math.isfinite(v)
+                            for v in row
+                        )
                     )
                     for row in alt
                 )
             ):
                 raise ValueError("No verified same-input predictions")
-            rows = list(zip(a["frames"], alt))
+            valid_pairs = [
+                (step, frame_a, row)
+                for step, (frame_a, row) in enumerate(zip(a["frames"], alt))
+                if row is not None
+            ]
+            if not valid_pairs:
+                raise ValueError("No verified same-input predictions")
+            steps = [step for step, _, _ in valid_pairs]
+            rows = [(frame_a, row) for _, frame_a, row in valid_pairs]
         else:
             if any(None in f[15:18] for f in a["frames"]):
                 raise ValueError("No verified same-input predictions")
             rows = [(f, f) for f in a["frames"]]
     else:
         rows = list(zip(a["frames"], b["frames"]))
+    contiguous = steps is None or steps == list(range(steps[0], steps[0] + len(steps)))
     result = []
     for idx, (j, name) in enumerate(zip(range(start, start + len(names)), names)):
 
@@ -191,22 +213,23 @@ def signal_stats(ep, observations, same_input, frequency=False):
         else:
             y = [sample(r, j + 3 if same_input else j) for _, r in rows]
         d = _differences(x, y)
-        peak = d.index(max(d))
+        peak_pos = d.index(max(d))
+        peak_step = steps[peak_pos] if steps is not None else peak_pos
         stats = {
             "signal": name,
             "samples": len(d),
             "mae": _safe_mean(d),
             "rmse": _safe_rms(d),
-            "peak": d[peak],
-            "step": peak,
-            "seconds": peak * ep["dt"],
+            "peak": d[peak_pos],
+            "step": peak_step,
+            "seconds": peak_step * ep["dt"],
             "correlation": _correlation(x, y),
         }
         if frequency:
             import numpy as np
 
             def dominant(values):
-                if len(values) < 4 or min(values) == max(values):
+                if not contiguous or len(values) < 4 or min(values) == max(values):
                     return None
                 normalized = np.array(_normalized(values))
                 spectrum = np.abs(
