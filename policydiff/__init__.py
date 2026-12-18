@@ -2,6 +2,7 @@ from .artifacts import Issue, check, check_pair
 from .description import load_model
 from .geometry import attach_model
 from .onnx_runner import OnnxRunner, onnx_runner, onnx_same_input
+from .parity import check_runner_parity
 from .recorder import (
     BatchedRecorder,
     Run,
@@ -34,6 +35,7 @@ __all__ = [
     "BatchedRecorder",
     "check",
     "check_pair",
+    "check_runner_parity",
     "episode",
     "evaluate_runners",
     "get_version",
