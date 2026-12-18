@@ -19,6 +19,7 @@ import {
   channels,
   colors,
   format,
+  firstDivergence,
   series,
   signed,
   type Episode,
@@ -37,6 +38,148 @@ const label = (ep: Episode) =>
 function firstClose(ep: Episode) {
   return ep.gripperEvents?.find((event) => event.label === "Close 1");
 }
+
+type ChartProps = { frame: number; seek: (n: number) => void };
+type Field = ReturnType<typeof channels>[number];
+
+function Chart({
+  data,
+  frame,
+  seek,
+  label,
+}: ChartProps & { data: ReturnType<typeof series>; label: string }) {
+  const { end, lines, area } = data;
+  return (
+    <div className="relative chart">
+      <svg
+        className="size-full"
+        viewBox="0 0 1000 90"
+        preserveAspectRatio="none"
+        aria-label="Signal comparison"
+      >
+        <path d="M0 10H1000M0 45H1000M0 80H1000" stroke="#34383e" />
+        <polygon fill="#42362f" points={area} />
+        {lines.map((p, i) => (
+          <polyline
+            key={i}
+            points={p}
+            fill="none"
+            stroke={colors[i]}
+            strokeWidth="1.65"
+            vectorEffect="non-scaling-stroke"
+          />
+        ))}
+      </svg>
+      <div
+        className="absolute inset-y-0 w-px bg-gray-300"
+        style={{ left: (frame / end) * 100 + "%" }}
+      />
+      <input
+        type="range"
+        className="absolute inset-0 size-full opacity-0 cursor-ew-resize"
+        aria-label={label}
+        min="0"
+        max={end}
+        value={frame}
+        onChange={(e) => seek(+e.target.value)}
+      />
+    </div>
+  );
+}
+
+function ExtraChart({
+  ep,
+  field,
+  frame,
+  seek,
+  remove,
+}: ChartProps & { ep: Episode; field: Field; remove: () => void }) {
+  const { name, col, unit } = field;
+  const data = useMemo(() => series(ep, col), [ep, col]);
+  return (
+    <>
+      <div className="flex items-center gap-2 mt-2">
+        <b className="truncate mr-auto">{name}</b>
+        <code className="shrink-0">
+          Δ{" "}
+          {signed(
+            ep.runs[1].frames[frame][col] - ep.runs[0].frames[frame][col],
+          )}{" "}
+          {unit}
+        </code>
+        <button aria-label={"Remove " + name} onClick={remove}>
+          ×
+        </button>
+      </div>
+      <Chart
+        data={data}
+        frame={frame}
+        seek={seek}
+        label={name + " replay frame"}
+      />
+    </>
+  );
+}
+
+function Divergence({
+  ep,
+  field,
+  seek,
+}: {
+  ep: Episode;
+  field: Field;
+  seek: ChartProps["seek"];
+}) {
+  const [limit, setLimit] = useState("0.1");
+  const [duration, setDuration] = useState("100");
+  const valid =
+    limit !== "" && duration !== "" && +limit >= 0 && +duration >= 0;
+  const onset = useMemo(
+    () => (valid ? firstDivergence(ep, field.col, +limit, +duration) : null),
+    [ep, field, limit, duration, valid],
+  );
+  return (
+    <details className="divergence">
+      <summary>First divergence</summary>
+      <div className="flex flex-wrap gap-2 items-center mt-2">
+        <label>
+          {field.name} gap &gt;{" "}
+          <input
+            aria-label="Gap threshold"
+            type="number"
+            min="0"
+            step="any"
+            value={limit}
+            onChange={(e) => setLimit(e.target.value)}
+          />{" "}
+          {field.unit}
+        </label>
+        <label>
+          for ≥{" "}
+          <input
+            aria-label="Duration in milliseconds"
+            type="number"
+            min="0"
+            step="any"
+            value={duration}
+            onChange={(e) => setDuration(e.target.value)}
+          />{" "}
+          ms
+        </label>
+        {onset === null ? (
+          <small role="status">
+            {valid ? "No sustained gap" : "Enter nonnegative values"}
+          </small>
+        ) : (
+          <button className="box" onClick={() => seek(onset)}>
+            Jump to {format(onset * ep.dt)} s
+          </button>
+        )}
+      </div>
+    </details>
+  );
+}
+
 function App() {
   const [index, setIndex] = useState(0);
   const ep = episodes[index];
@@ -51,10 +194,9 @@ function App() {
   const [speed, setSpeed] = useState(1);
   const fields = useMemo(() => channels(ep), [ep]);
   const { col, name, unit } = fields[signal];
-  const { peak, end, gap, lines, area } = useMemo(
-    () => series(ep, col),
-    [ep, col],
-  );
+  const [extra, setExtra] = useState<number[]>([]);
+  const primary = useMemo(() => series(ep, col), [ep, col]);
+  const { peak, end, gap } = primary;
   const frame = position ?? peak;
   const frames = ep.runs.map((r) => r.frames[frame]);
   const values = frames.map((f) => f[col]);
@@ -63,7 +205,13 @@ function App() {
     play(false);
     setPosition(Math.min(end, Math.max(0, n)));
   }
+  function selectSignal(i: number) {
+    seek(frame);
+    setExtra(extra.map((j) => (j === i ? signal : j)));
+    setSignal(i);
+  }
   function choose(i: number) {
+    setExtra([]);
     setIndex(i);
     const close = firstClose(episodes[i]);
     setSignal((close?.column ?? 1) - 1);
@@ -184,7 +332,7 @@ function App() {
                 value=""
                 onChange={(e) => {
                   const event = ep.gripperEvents![Number(e.target.value)];
-                  setSignal(event.column - 1);
+                  selectSignal(event.column - 1);
                   seek(event.row);
                 }}
               >
@@ -335,9 +483,7 @@ function App() {
                     aria-label="Signal"
                     value={signal}
                     onChange={(e) => {
-                      play(false);
-                      setSignal(+e.target.value);
-                      setPosition(null);
+                      selectSignal(+e.target.value);
                     }}
                   >
                     {fields.map((f, i) => (
@@ -350,46 +496,51 @@ function App() {
                     Δ {signed(values[1] - values[0])} {unit}
                   </code>
                 </div>
-                <div className="relative chart">
-                  <svg
-                    className="size-full"
-                    viewBox="0 0 1000 90"
-                    preserveAspectRatio="none"
-                    aria-label="Signal comparison"
-                  >
-                    <path d="M0 10H1000M0 45H1000M0 80H1000" stroke="#34383e" />
-                    <polygon fill="#42362f" points={area} />
-                    {lines.map((p, i) => (
-                      <polyline
-                        key={i}
-                        points={p}
-                        fill="none"
-                        stroke={colors[i]}
-                        strokeWidth="1.65"
-                        vectorEffect="non-scaling-stroke"
-                      />
-                    ))}
-                  </svg>
-                  <div
-                    className="absolute inset-y-0 w-px bg-gray-300"
-                    style={{ left: (frame / end) * 100 + "%" }}
+                <Chart
+                  data={primary}
+                  frame={frame}
+                  seek={seek}
+                  label="Replay frame"
+                />
+                {extra.map((i) => (
+                  <ExtraChart
+                    key={i}
+                    ep={ep}
+                    field={fields[i]}
+                    frame={frame}
+                    seek={seek}
+                    remove={() => setExtra(extra.filter((j) => j !== i))}
                   />
-                  <input
-                    type="range"
-                    className="absolute inset-0 size-full opacity-0 cursor-ew-resize"
-                    aria-label="Replay frame"
-                    min="0"
-                    max={end}
-                    value={frame}
-                    onChange={(e) => seek(+e.target.value)}
-                  />
-                </div>
+                ))}
                 <div className="flex justify-between mt-1">
                   {[0, 1, 2, 3, 4].map((i) => (
                     <small className="font-mono" key={i}>
                       {format((i * end * ep.dt) / 4, 2)} s
                     </small>
                   ))}
+                </div>
+                <div className="flex flex-wrap items-start justify-between gap-2 mt-3">
+                  <select
+                    className="box rounded px-2 py-1"
+                    aria-label="Add signal"
+                    value=""
+                    disabled={extra.length === fields.length - 1}
+                    onChange={(e) => setExtra([...extra, +e.target.value])}
+                  >
+                    <option disabled value="">
+                      + Add signal
+                    </option>
+                    {fields.map(
+                      (f, i) =>
+                        i !== signal &&
+                        !extra.includes(i) && (
+                          <option key={i} value={i}>
+                            {f.name}
+                          </option>
+                        ),
+                    )}
+                  </select>
+                  <Divergence ep={ep} field={fields[signal]} seek={seek} />
                 </div>
               </section>
             </div>
@@ -413,9 +564,7 @@ function App() {
                         <td>
                           <button
                             onClick={() => {
-                              play(false);
-                              setSignal(i);
-                              setPosition(frame);
+                              selectSignal(i);
                             }}
                           >
                             {field.name}
