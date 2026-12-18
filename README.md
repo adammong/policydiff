@@ -33,6 +33,8 @@ policydiff compare baseline.json candidate.json
 policydiff compare pair.json --html review.html
 ```
 
+Use **Add signal** to stack independently scaled charts. Scrub any chart to move all cursors. Switching the primary signal keeps the current frame. Selecting a stacked signal swaps it with the primary one. Changing episodes clears the stack.
+
 On recordings with detected gripper events, the viewer starts at the first close in the baseline, or the candidate if only it closes. Choose **Gripper events** to jump to a threshold crossing. A close indicates a signal drop, not confirmed contact. Other recordings start at the peak gap in the first signal.
 
 The first run is the baseline. Episodes are ordered by candidate return minus baseline return, lowest first. Two input files must each contain single-run recordings with matching task and seed. The viewer replays saved data locally and does not execute policies. Generic recordings show camera frames or signal values. Recordings with robot models or skeletons open in the existing viewer, which also remains available via `policydiff serve`.
