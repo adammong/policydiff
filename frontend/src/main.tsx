@@ -19,6 +19,7 @@ import {
   channels,
   colors,
   format,
+  firstDivergence,
   series,
   signed,
   type Episode,
@@ -117,6 +118,65 @@ function ExtraChart({
         label={name + " replay frame"}
       />
     </>
+  );
+}
+
+function Divergence({
+  ep,
+  field,
+  seek,
+}: {
+  ep: Episode;
+  field: Field;
+  seek: ChartProps["seek"];
+}) {
+  const [limit, setLimit] = useState("0.1");
+  const [duration, setDuration] = useState("100");
+  const valid =
+    limit !== "" && duration !== "" && +limit >= 0 && +duration >= 0;
+  const onset = useMemo(
+    () => (valid ? firstDivergence(ep, field.col, +limit, +duration) : null),
+    [ep, field, limit, duration, valid],
+  );
+  return (
+    <details className="divergence">
+      <summary>First divergence</summary>
+      <div className="flex flex-wrap gap-2 items-center mt-2">
+        <label>
+          {field.name} gap &gt;{" "}
+          <input
+            aria-label="Gap threshold"
+            type="number"
+            min="0"
+            step="any"
+            value={limit}
+            onChange={(e) => setLimit(e.target.value)}
+          />{" "}
+          {field.unit}
+        </label>
+        <label>
+          for ≥{" "}
+          <input
+            aria-label="Duration in milliseconds"
+            type="number"
+            min="0"
+            step="any"
+            value={duration}
+            onChange={(e) => setDuration(e.target.value)}
+          />{" "}
+          ms
+        </label>
+        {onset === null ? (
+          <small role="status">
+            {valid ? "No sustained gap" : "Enter nonnegative values"}
+          </small>
+        ) : (
+          <button className="box" onClick={() => seek(onset)}>
+            Jump to {format(onset * ep.dt)} s
+          </button>
+        )}
+      </div>
+    </details>
   );
 }
 
@@ -480,6 +540,7 @@ function App() {
                         ),
                     )}
                   </select>
+                  <Divergence ep={ep} field={fields[signal]} seek={seek} />
                 </div>
               </section>
             </div>
