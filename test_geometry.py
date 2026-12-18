@@ -370,3 +370,63 @@ class Geometry(unittest.TestCase):
                 self.assertIn("Malformed URDF XML", stderr.getvalue())
                 self.assertNotIn("Traceback", stderr.getvalue())
                 serve.assert_not_called()
+
+    def test_sdf_capsule_attach_save_and_bind(self):
+        import math
+
+        from policydiff.geometry import bind_recordings, check_geometry, geometry_issues
+
+        fixture = Path(__file__).parent / "tests" / "fixtures" / "sdf_capsule.sdf"
+        poses = [[0.0, 0.0], [math.pi / 2, 0.0], [0.0, math.pi / 2]]
+        run_a, run_b = Run("A"), Run("B")
+        for run in (run_a, run_b):
+            for shoulder, elbow in poses:
+                run.log({"shoulder": shoulder, "elbow": elbow}, {"u": 0.0})
+
+        for run in (run_a, run_b):
+            attach_model(run, fixture, poses)
+
+        geoms = run_a.model["geoms"]
+        # One visual capsule on base (preferred over base collision), one tilted visual
+        # capsule on upper_arm, and one collision-only capsule on forearm.
+        self.assertEqual(len(geoms), 3)
+        self.assertEqual([g["kind"] for g in geoms], ["capsule", "capsule", "capsule"])
+
+        # Base visual capsule: radius=0.06, half-length=0.2, upright (+Z), blue diffuse.
+        base_g, upper_g, forearm_g = geoms
+        self.assertEqual([round(v, 6) for v in base_g["size"]], [0.06, 0.2, 0.0])
+        self.assertEqual([round(v, 6) for v in base_g["pos"]], [0.0, 0.0, 0.25])
+        self.assertEqual([round(v, 6) for v in base_g["quat"]], [1.0, 0.0, 0.0, 0.0])
+        self.assertEqual([round(v, 6) for v in base_g["color"]], [0.2, 0.5, 0.8, 1.0])
+
+        # Upper arm visual capsule: radius=0.04, half-length=0.15, rotated +90 deg around Y.
+        self.assertEqual([round(v, 6) for v in upper_g["size"]], [0.04, 0.15, 0.0])
+        self.assertEqual([round(v, 6) for v in upper_g["pos"]], [0.2, 0.0, 0.0])
+        s = round(math.sqrt(0.5), 6)
+        self.assertEqual([round(v, 6) for v in upper_g["quat"]], [s, 0.0, s, 0.0])
+        self.assertEqual([round(v, 6) for v in upper_g["color"]], [0.9, 0.3, 0.2, 1.0])
+
+        # Forearm collision-only capsule exported with radius=0.03, half-length=0.12.
+        self.assertEqual([round(v, 6) for v in forearm_g["size"]], [0.03, 0.12, 0.0])
+        self.assertEqual([round(v, 6) for v in forearm_g["pos"]], [0.0, 0.0, 0.15])
+        self.assertEqual([round(v, 6) for v in forearm_g["quat"]], [1.0, 0.0, 0.0, 0.0])
+
+        # Verify joint list, saved episode schema, and geometry validation.
+        self.assertEqual([j["name"] for j in run_a.model["joints"]], ["shoulder", "elbow"])
+        pair_path = self.root / "capsule_pair.json"
+        save(pair_path, run_a, run_b, dt=0.02)
+        ep = json.loads(pair_path.read_text())[0]
+        self.assertEqual(geometry_issues(ep), [])
+        check_geometry(ep)
+
+        # Also verify bind_recordings binds the SDF capsule model by joint name.
+        plain_a, plain_b = Run("A"), Run("B")
+        for run in (plain_a, plain_b):
+            for shoulder, elbow in poses:
+                run.log({"shoulder": shoulder, "elbow": elbow}, {"u": 0.0})
+        plain_path = self.root / "plain_capsule.json"
+        save(plain_path, plain_a, plain_b, dt=0.02)
+        bound = bind_recordings(json.loads(plain_path.read_text()), fixture)
+        self.assertEqual([g["kind"] for g in bound[0]["model"]["geoms"]], ["capsule", "capsule", "capsule"])
+        self.assertEqual(bound[0]["runs"][0]["motion"]["qpos"], poses)
+        check_geometry(bound[0])

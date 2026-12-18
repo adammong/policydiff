@@ -33,6 +33,10 @@ policydiff compare baseline.json candidate.json
 policydiff compare pair.json --html review.html
 ```
 
+Use **Add signal** to stack independently scaled charts. Scrub any chart to move all cursors. Switching the primary signal keeps the current frame. Selecting a stacked signal swaps it with the primary one. Changing episodes clears the stack.
+
+**First divergence** finds the earliest stretch where the primary signal’s absolute gap exceeds the threshold continuously for the chosen duration. The default is 0.1 in the signal’s units for 100 ms. Each shared sample counts for one recording interval. Set duration to zero to include isolated spikes. On Hopper seed 42, the default settings jump to 1.464 s, before the height gap peaks at 2.416 s.
+
 On recordings with detected gripper events, the viewer starts at the first close in the baseline, or the candidate if only it closes. Choose **Gripper events** to jump to a threshold crossing. A close indicates a signal drop, not confirmed contact. Other recordings start at the peak gap in the first signal.
 
 The first run is the baseline. Episodes are ordered by candidate return minus baseline return, lowest first. Two input files must each contain single-run recordings with matching task and seed. The viewer replays saved data locally and does not execute policies. Generic recordings show camera frames or signal values. Recordings with robot models or skeletons open in the existing viewer, which also remains available via `policydiff serve`.
@@ -112,7 +116,7 @@ policydiff serve pair.json --model my_robot/model.sdf --package my_robot=~/model
 ```
 
 - **xacro**. Files ending in `.xacro` are expanded first. Pass arguments with repeated `--xacro-arg name:=value`, or `xacro_args={"ur_type": "ur5e"}` in Python. `$(find pkg)` uses the same package lookup as mesh URIs.
-- **Gazebo SDF**. Standalone `.sdf` `<model>` files are converted to URDF (links, poses including `relative_to`, inertials, box/cylinder/sphere/mesh visuals, diffuse colors, and `revolute`, `continuous`, `prismatic`, `fixed`, `ball`, and `universal` joints) and then flow through the mesh pipeline. `<world>` files are rejected and `<plugin>` tags are ignored.
+- **Gazebo SDF**. Standalone `.sdf` `<model>` files are converted to URDF (links, poses including `relative_to`, inertials, box/cylinder/capsule/sphere/mesh visuals, diffuse colors, and `revolute`, `continuous`, `prismatic`, `fixed`, `ball`, and `universal` joints) and then flow through the mesh pipeline. `<world>` files are rejected and `<plugin>` tags are ignored.
 - **Mesh URIs**. `package://pkg/...` resolves from `--package pkg=DIR` (`packages={"pkg": DIR}` in Python), then a `package.xml` named `pkg` in a folder above the description or next to one of those folders, then `ROS_PACKAGE_PATH`, then `AMENT_PREFIX_PATH/share/pkg`. `model://name/...` resolves from `--package name=DIR`, then a local `model.config` in a folder above the description or next to one of those folders, then `GZ_SIM_RESOURCE_PATH`, `IGN_GAZEBO_RESOURCE_PATH`, and `GAZEBO_MODEL_PATH`. `file://` URIs and absolute paths load as given. Remote URLs are rejected.
 - **Collada and other formats**. MuJoCo reads STL, OBJ and MSH directly. Other meshes, including `.dae`, are converted to OBJ with trimesh while loading. Collada files are scaled by their `<unit meter>` and rotated from their `<up_axis>` (Y up by default) to Z up, matching RViz. A Collada visual with several materials becomes one part per color, so a UR arm keeps its blue caps. An explicit URDF `<material>` wins over embedded colors when the mesh has a single color. Textures are not carried over.
 - **Inertia**. Only kinematics are used. Links without `<inertial>` get a tiny placeholder mass so visual-only descriptions compile. Set `boundmass` or `boundinertia` in a `<mujoco><compiler>` block to override.

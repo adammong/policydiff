@@ -61,19 +61,19 @@ const modelView = (() => {
         const [a, b] =
           metric === 'replay'
             ? [frame(0, i)[j.column], frame(0, i)[j.column + 3]]
-            : runs.map(
-                (r) =>
-                  (model && metric === 'pose' ? r.motion.qpos[i] : r.frames[i])[
-                    j.column
-                  ],
-              );
+            : runs.map((r, t) => {
+                const row = pos(t, i);
+                return (
+                  model && metric === 'pose' ? r.motion.qpos[row] : r.frames[row]
+                )[j.column];
+              });
         arr.push(Math.abs(a - b));
       }
       const max = arr.reduce((a, b) => Math.max(a, b), 0);
       scale[j.unit] = Math.max(scale[j.unit] || 0, max);
       return { arr, max, peak: arr.indexOf(max) };
     });
-    if (model) {
+    if (model && (!keepView || !fit)) {
       const bounds = new T.Box3(),
         v = new T.Vector3();
       for (const r of runs)
@@ -152,12 +152,27 @@ const modelView = (() => {
       };
       el.onpointermove = (e) => {
         const i = toIndex(e);
-        el.title = sec(i) + ' s · ' + num(arr[i]) + ' ' + j.unit;
+        el.title =
+          (warp
+            ? 'A ' + sec(i) + ' s · B ' + (ep.dt * pos(1, i)).toFixed(3) + ' s'
+            : sec(i) + ' s') +
+          ' · ' +
+          num(arr[i]) +
+          ' ' +
+          j.unit;
         if (el.hasPointerCapture(e.pointerId)) navigate(i);
       };
       const button = row.lastElementChild;
-      button.textContent = 'Peak ' + sec(peak) + ' s';
-      button.title = j.name + ' · ' + num(max) + ' ' + j.unit;
+      button.textContent = 'Peak ' + (warp ? 'step ' + peak : sec(peak) + ' s');
+      button.title =
+        j.name +
+        ' · ' +
+        num(max) +
+        ' ' +
+        j.unit +
+        (warp
+          ? ' · A ' + sec(peak) + ' s · B ' + (ep.dt * pos(1, peak)).toFixed(3) + ' s'
+          : '');
       button.onclick = () => navigate(peak);
       $('heatList').append(row);
     }
@@ -171,7 +186,11 @@ const modelView = (() => {
     $('heatPanel').hidden = !heat || !joints.length;
     if (!heat || !joints.length) return;
     $('heatStatus').textContent =
-      idx > common ? 'Outside shared interval' : '0 – ' + sec(common) + ' s';
+      idx > common
+        ? 'Outside shared interval'
+        : warp
+          ? 'Step 0 – ' + common
+          : '0 – ' + sec(common) + ' s';
     for (let i = 0; i < series.length; i++) {
       const row = $('heatList').children[i],
         v = series[i].arr[idx];
@@ -426,7 +445,8 @@ const modelView = (() => {
       renderer.setPixelRatio(ratio);
       renderer.setSize(w, h, false);
     }
-    const at = (t) => frame(t, Math.min(idx, runs[t].frames.length - 1));
+    const rowIndex = (t) => Math.min(pos(t, idx), runs[t].frames.length - 1);
+    const at = (t) => runs[t].frames[rowIndex(t)];
     const mid = robots.reduce((v, r) => v + at(r.t)[0], 0) / robots.length;
     const center = model ? fit.center : new T.Vector3(mid, 0, 0.83);
     const radius = model
@@ -456,10 +476,10 @@ const modelView = (() => {
         differences.set(j.body, Math.max(differences.get(j.body) || 0, value));
       });
     for (const { t, parts, groups, path, tint, shadow } of robots) {
-      const pos = Math.min(idx, runs[t].frames.length - 1),
+      const step = rowIndex(t),
         row = at(t);
       if (model) {
-        const pose = runs[t].motion.poses[pos];
+        const pose = runs[t].motion.poses[step];
         groups.forEach((obj, i) => {
           obj.position.fromArray(pose[i]);
           obj.quaternion.copy(quat(pose[i], 3));
@@ -480,8 +500,8 @@ const modelView = (() => {
       shadow.scale.setScalar(model ? radius * 0.64 : 0.86);
       path.visible = trails;
       path.geometry.setDrawRange(
-        Math.max(0, pos - 130),
-        Math.min(131, pos + 1),
+        Math.max(0, step - 130),
+        Math.min(131, step + 1),
       );
       for (const { obj, body, base, alpha } of parts) {
         const mat = obj.material;
@@ -501,7 +521,7 @@ const modelView = (() => {
     el.nextElementSibling.textContent = overlay
       ? 'A solid · B translucent'
       : model
-        ? 'Step ' + Math.min(idx, runs[k].frames.length - 1)
+        ? 'Step ' + rowIndex(k)
         : 'x ' +
           at(k)[0].toFixed(2) +
           ' m   ·   ' +
@@ -513,7 +533,12 @@ const modelView = (() => {
       ? 'World coordinates'
       : !frame(k)
         ? 'Ended · last pose'
-        : runs[k].outcome + ' · ' + sec(runs[k].frames.length) + ' s';
+        : warp?.wait?.[k][idx]
+          ? 'Waiting at ' + warp.wait[k][idx]
+          : runs[k].outcome +
+            ' · ' +
+            (ep.dt * runs[k].frames.length).toFixed(3) +
+            ' s';
     return true;
   }
   $('heatMode').onchange = () => {

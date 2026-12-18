@@ -72,6 +72,14 @@ def _parse_seed(value, *, column, row):
     raise ValueError(f"Expected integer seed in column {column!r} at row {row}, got {value!r}")
 
 
+def _check_dt_range(ep_dt):
+    if not _is_finite_number(ep_dt) or not 0.00001 <= ep_dt <= 60:
+        raise ValueError(
+            f"Sampling interval dt={ep_dt} outside supported range [1e-5, 60] seconds"
+        )
+    return float(ep_dt)
+
+
 def _parse_episode_id(value, *, column, row):
     if value is None:
         raise ValueError(f"Missing episode value in column {column!r} at row {row}")
@@ -80,7 +88,25 @@ def _parse_episode_id(value, *, column, row):
         if not text:
             raise ValueError(f"Missing episode value in column {column!r} at row {row}")
         return text
-    return value
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Invalid episode value in column {column!r} at row {row}: {value!r}")
+        if value.is_integer():
+            return str(int(value))
+        return str(value)
+    if isinstance(value, bytes):
+        text = value.decode("utf-8", errors="replace").strip()
+        if not text:
+            raise ValueError(f"Missing episode value in column {column!r} at row {row}")
+        return text
+    text = str(value).strip()
+    if not text:
+        raise ValueError(f"Missing episode value in column {column!r} at row {row}")
+    return text
 
 
 def _split_patterns(spec, *, label):
@@ -234,15 +260,19 @@ def resample_samples(
 
     t0 = time_list[0]
     t_end = time_list[-1]
-    span = t_end - t0
-    steps = int(math.floor(span / dt + 1e-9))
+    rel_times = [t - t0 for t in time_list]
+    span = rel_times[-1]
+    t_scale = max(abs(t0), abs(t_end), span)
+    tol = 4.0 * math.ulp(t_scale) if t_scale > 0.0 else 0.0
+    eps = min(0.25 * dt, max(1e-12 * dt, tol))
+    step_eps = min(0.25, max(1e-9, tol / dt))
+    steps = int(math.floor(span / dt + step_eps))
     if steps < 1:
         raise ValueError(
             "Resampling produced fewer than two samples; reduce dt or provide a longer recording"
         )
 
     grid_times = [t0 + i * dt for i in range(steps + 1)]
-    eps = 1e-12 * dt
 
     out_states = []
     out_actions = []
@@ -252,9 +282,11 @@ def resample_samples(
     state_dim = len(state_rows[0])
     action_dim = len(action_rows[0])
 
-    for t_raw in grid_times:
-        t = t_end if t_raw > t_end else t_raw
-        while idx + 1 < n and time_list[idx + 1] <= t + eps:
+    for i in range(steps + 1):
+        t_rel = i * dt
+        if t_rel > span:
+            t_rel = span
+        while idx + 1 < n and rel_times[idx + 1] <= t_rel + eps:
             idx += 1
 
         if idx >= n - 1:
@@ -262,13 +294,15 @@ def resample_samples(
             a_vec = list(action_rows[-1])
             r_val = reward_list[-1] if reward_list is not None else None
         else:
-            t_lo = time_list[idx]
-            t_hi = time_list[idx + 1]
-            alpha = (t - t_lo) / (t_hi - t_lo)
-            if alpha <= 0.0:
+            t_lo = rel_times[idx]
+            t_hi = rel_times[idx + 1]
+            denom = t_hi - t_lo
+            if t_rel <= t_lo + eps or denom <= 0.0:
                 alpha = 0.0
-            elif alpha >= 1.0:
-                alpha = 1.0
+            else:
+                alpha = (t_rel - t_lo) / denom
+                if alpha >= 1.0:
+                    alpha = 1.0
 
             if method == "linear":
                 lo_s, hi_s = state_rows[idx], state_rows[idx + 1]
@@ -477,10 +511,10 @@ def _build_run(
 
     resampled = False
     if dt is not None:
+        out_dt = _check_dt_range(dt)
         _, states, actions, rewards = resample_samples(
-            times, states, actions, dt=dt, rewards=rewards
+            times, states, actions, dt=out_dt, rewards=rewards
         )
-        out_dt = float(dt)
         resampled = True
     else:
         try:
@@ -489,7 +523,7 @@ def _build_run(
             if not resample_irregular:
                 raise
             deltas = [times[i + 1] - times[i] for i in range(len(times) - 1)]
-            target_dt = float(median(deltas))
+            target_dt = _check_dt_range(float(median(deltas)))
             _, states, actions, rewards = resample_samples(
                 times, states, actions, dt=target_dt, rewards=rewards
             )
@@ -538,6 +572,8 @@ def tabular(
     returns ``list[(Run, dt)]`` with ``run.episode`` (and ``run.seed`` when
     ``seed`` is provided) attached to each ``Run``.
     """
+    if dt is not None:
+        dt = _check_dt_range(dt)
     path = Path(path)
     fmt = _detect_format(path, format)
     run_name = name if name is not None else (path.stem or "Run")
@@ -681,11 +717,6 @@ def _assign_episode_seeds(items, *, has_episode, has_seed):
     return list(range(len(items)))
 
 
-def _check_dt_range(ep_dt):
-    if not 0.00001 <= ep_dt <= 60:
-        raise ValueError(f"Sampling interval dt={ep_dt} outside supported range [1e-5, 60] seconds")
-
-
 def convert_tabular(
     inputs,
     output,
@@ -710,6 +741,8 @@ def convert_tabular(
         raise ValueError("Expected 1 input file (single-run trace) or 2 input files (paired trace)")
     if names is not None and len(names) != len(sources):
         raise ValueError(f"Expected {len(sources)} run name(s), got {len(names)}")
+    if dt is not None:
+        dt = _check_dt_range(dt)
 
     if names is None:
         run_names = [p.stem or f"Run {i + 1}" for i, p in enumerate(sources)]
