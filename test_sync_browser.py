@@ -189,8 +189,138 @@ def main():
             assert any(label.startswith("Step ") for label in tiny_info["labels"]), tiny_info
             assert not any(label.endswith("s") for label in tiny_info["labels"]), tiny_info
             tiny.close()
+
+            # 3D ep.model fixture: #sync stays visible and drives poses, heatmaps, peak jump, and Overlay
+            # across time, motion start, milestone, and phase modes.
+            def make_3d_run(name, idle, carry, motion_steps):
+                frames, poses, qpos = [], [], []
+                for i in range(idle + motion_steps):
+                    t = max(0, i - idle) * DT
+                    arm = 1.2 * (1 - math.cos(min(t, 6) * math.pi / 6)) / 2
+                    closed = idle + 30 <= i < idle + 30 + carry
+                    grip = 0.05 if closed else 0.9
+                    frames.append([0.0, arm, grip, arm, grip, None])
+                    qpos.append([arm, grip])
+                    poses.append(
+                        [
+                            [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                            [arm, 0.0, 0.5, 1.0, 0.0, 0.0, 0.0],
+                            [arm, grip, 1.0, 1.0, 0.0, 0.0, 0.0],
+                        ]
+                    )
+                return {
+                    "name": name,
+                    "source": "Sim",
+                    "outcome": "Time limit",
+                    "score": 0.0,
+                    "frames": frames,
+                    "motion": {"poses": poses, "qpos": qpos},
+                }
+
+            model_ep = {
+                "task": "3D Sync Pick",
+                "seed": 0,
+                "dt": DT,
+                "signals": [["arm_joint", "gripper_joint"], ["arm_joint", "gripper_joint"]],
+                "model": {
+                    "actionUnit": "rad",
+                    "bodies": 3,
+                    "parents": [0, 0, 1],
+                    "geoms": [
+                        {
+                            "body": 1,
+                            "kind": "box",
+                            "pos": [0, 0, 0],
+                            "quat": [1, 0, 0, 0],
+                            "size": [0.1, 0.1, 0.2],
+                            "color": [0.6, 0.6, 0.7, 1],
+                        },
+                        {
+                            "body": 2,
+                            "kind": "box",
+                            "pos": [0, 0, 0],
+                            "quat": [1, 0, 0, 0],
+                            "size": [0.05, 0.05, 0.1],
+                            "color": [0.3, 0.7, 0.9, 1],
+                        },
+                    ],
+                    "meshes": {},
+                    "joints": [
+                        {"name": "arm_joint", "body": 1, "unit": "rad", "column": 0},
+                        {"name": "gripper_joint", "body": 2, "unit": "rad", "column": 1},
+                    ],
+                },
+                "runs": [
+                    make_3d_run("A", 10, 40, 120),
+                    make_3d_run("B", 10 + DELAY, 60, 130),
+                ],
+            }
+            model_path = Path(tmp) / "sync_3d.html"
+            model_path.write_text(render(episodes=[model_ep]), encoding="utf8")
+            m3d = browser.new_page(viewport={"width": 1280, "height": 900})
+            m3d_errors = []
+            m3d.on("pageerror", lambda e: m3d_errors.append(str(e)))
+            m3d.goto(model_path.as_uri())
+            m3d.wait_for_selector("#c0")
+            assert m3d.is_visible("#sync"), "#sync must stay visible for 3D ep.model scenes"
+            assert m3d.locator(".heatRow").count() == 2
+
+            # Start sync aligns B's leading idle and collapses arm_joint heatmap difference to 0
+            m3d.select_option("#sync", "start")
+            m3d.evaluate(
+                "() => {const s=document.getElementById('seek');s.value=60;s.dispatchEvent(new Event('input'))}"
+            )
+            assert m3d.text_content("#frame") == f"Steps 60 · {60 + DELAY}"
+            assert m3d.locator(".heatRow output").first.inner_text() == "0.000 rad"
+            assert m3d.locator(".panel.b .hud").inner_text() == f"Step {60 + DELAY}"
+            # Joint-strip peak jump jumps to gripper mismatch at step 80
+            m3d.locator(".heatRow button").nth(1).click()
+            assert m3d.input_value("#seek") == "80"
+            assert m3d.locator(".heatRow output").nth(1).inner_text() == "0.850 rad"
+
+            # Milestone sync holds A at Open 1 while B finishes carry
+            m3d.select_option("#sync", "milestone")
+            m3d.click("#laneA .mk:has-text('Open 1')")
+            m3d.evaluate(
+                "() => {const s=document.getElementById('seek');s.value=+s.value+5;s.dispatchEvent(new Event('input'))}"
+            )
+            assert m3d.text_content(".panel.a .status") == "Waiting at Open 1"
+            assert m3d.locator(".panel.a .hud").inner_text() == "Step 80"
+            assert m3d.locator(".panel.b .hud").inner_text() == "Step 125"
+
+            # Overlay works across all four sync modes without errors
+            m3d.click("#overlay")
+            assert m3d.locator(".scene").count() == 1
+            for mode in ("time", "start", "milestone", "phase"):
+                m3d.select_option("#sync", mode)
+                assert m3d.input_value("#sync") == mode
+            assert not m3d_errors, m3d_errors
+            m3d.close()
+
+            # Bundled UR5e demo also keeps #sync enabled and aligns the 180 ms (9-step) delay
+            arm_path = Path(tmp) / "sync_arm.html"
+            arm_path.write_text(render(episodes="arm"), encoding="utf8")
+            arm = browser.new_page(viewport={"width": 1280, "height": 900})
+            arm_errors = []
+            arm.on("pageerror", lambda e: arm_errors.append(str(e)))
+            arm.goto(arm_path.as_uri())
+            arm.wait_for_selector("#c0")
+            assert arm.is_visible("#sync"), "#sync must stay visible for UR5e demo"
+            assert arm.locator(".heatRow output").nth(2).inner_text() == "0.324 rad"
+            arm.select_option("#sync", "start")
+            arm.evaluate(
+                "() => {const s=document.getElementById('seek');s.value=58;s.dispatchEvent(new Event('input'))}"
+            )
+            assert arm.text_content("#frame") == "Steps 58 · 67"
+            elbow_start = float(arm.locator(".heatRow output").nth(2).inner_text().split()[0])
+            assert elbow_start < 0.05, f"UR5e 180 ms delay should align, got {elbow_start}"
+            arm.select_option("#sync", "phase")
+            arm.click("#overlay")
+            assert arm.locator(".scene").count() == 1
+            assert not arm_errors, arm_errors
+            arm.close()
             browser.close()
-    print("PASS time, motion start, milestone and phase sync; no blank camera frames during playback")
+    print("PASS time, motion start, milestone and phase sync; 3D ep.model & UR5e sync; no blank camera frames during playback")
 
 
 if __name__ == "__main__":

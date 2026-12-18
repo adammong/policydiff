@@ -1037,6 +1037,662 @@ console.log('js assertions ok');
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("js assertions ok", proc.stdout)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js is required for JS unit checks")
+    def test_viewer_3d_sync_modes_javascript(self):
+        import os
+
+        root = Path(policydiff.__file__).parent
+        arm_path = str(root / "arm.json.gz")
+
+        harness = r"""
+const assert = require('assert');
+const fs = require('fs');
+const vm = require('vm');
+const zlib = require('zlib');
+
+const appSrc = fs.readFileSync(process.env.APP_JS, 'utf8');
+const viewerSrc = fs.readFileSync(process.env.VIEWER_JS, 'utf8');
+const armData = JSON.parse(zlib.gunzipSync(fs.readFileSync(process.env.ARM_GZ)).toString('utf8'));
+
+function makeClassList(el) {
+  const set = new Set();
+  const syncAttr = () => { el._className = [...set].join(' '); };
+  return {
+    add: (...c) => { c.forEach(x => x && set.add(x)); syncAttr(); },
+    remove: (...c) => { c.forEach(x => set.delete(x)); syncAttr(); },
+    toggle: (c, force) => {
+      const on = force === undefined ? !set.has(c) : !!force;
+      if (on) set.add(c); else set.delete(c);
+      syncAttr();
+      return on;
+    },
+    contains: c => set.has(c),
+    _setFromString: s => { set.clear(); String(s || '').split(/\s+/).filter(Boolean).forEach(x => set.add(x)); syncAttr(); },
+  };
+}
+
+class FakeEl {
+  constructor(tag, id = '') {
+    this.tagName = tag.toUpperCase();
+    this._id = id;
+    this.children = [];
+    this.parentElement = null;
+    this.hidden = false;
+    this.disabled = false;
+    this._value = '';
+    this.textContent = '';
+    this._innerHTML = '';
+    this.title = '';
+    this.max = '0';
+    this.checked = false;
+    this.dataset = {};
+    this.attributes = {};
+    this.width = 640;
+    this.height = 480;
+    this.clientWidth = 640;
+    this.clientHeight = 480;
+    this.open = false;
+    this.style = { setProperty(k, v) { this[k] = v; } };
+    this.classList = makeClassList(this);
+    this._className = '';
+    this.listeners = {};
+    this._ctx2d = {
+      setTransform() {}, clearRect() {}, fillRect() {}, beginPath() {},
+      moveTo() {}, lineTo() {}, stroke() {}, arc() {}, fill() {}, save() {},
+      restore() {}, translate() {}, scale() {}, rotate() {}, roundRect() {},
+      fillText() {}, setLineDash() {}, drawImage() {},
+      createLinearGradient() { return { addColorStop() {} }; },
+      createRadialGradient() { return { addColorStop() {} }; },
+    };
+  }
+  get value() { return this._value; }
+  set value(v) { this._value = String(v ?? ''); }
+  get id() { return this._id; }
+  set id(v) {
+    if (this._id && byId.get(this._id) === this) byId.delete(this._id);
+    this._id = v;
+    if (v) byId.set(v, this);
+  }
+  get className() { return this._className; }
+  set className(v) { this.classList._setFromString(v); }
+  get firstElementChild() { return this.children[0] || null; }
+  get lastElementChild() { return this.children[this.children.length - 1] || null; }
+  get nextElementSibling() {
+    if (!this.parentElement) return null;
+    const i = this.parentElement.children.indexOf(this);
+    return i >= 0 ? this.parentElement.children[i + 1] || null : null;
+  }
+  get previousElementSibling() {
+    if (!this.parentElement) return null;
+    const i = this.parentElement.children.indexOf(this);
+    return i > 0 ? this.parentElement.children[i - 1] : null;
+  }
+  get options() { return this.children; }
+  get rows() { return this.children; }
+  get cells() { return this.children; }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n.parentElement) {
+        const idx = n.parentElement.children.indexOf(n);
+        if (idx >= 0) n.parentElement.children.splice(idx, 1);
+      }
+      n.parentElement = this;
+      this.children.push(n);
+      if (n.id) byId.set(n.id, n);
+    }
+  }
+  replaceChildren(...nodes) {
+    for (const c of this.children) {
+      c.parentElement = null;
+      unregisterTree(c);
+    }
+    this.children = [];
+    this.append(...nodes);
+    if (this.tagName === 'SELECT') this._value = nodes.length ? String(nodes[0].value) : '';
+  }
+  replaceWith(other) {
+    const p = this.parentElement;
+    if (!p) return;
+    const i = p.children.indexOf(this);
+    if (i >= 0) p.children.splice(i, 1, other);
+    other.parentElement = p;
+    this.parentElement = null;
+  }
+  add(opt) {
+    this.append(opt);
+    if (this.children.length === 1) this.value = String(opt.value);
+  }
+  insertRow() { const tr = new FakeEl('tr'); this.append(tr); return tr; }
+  insertCell() { const td = new FakeEl('td'); this.append(td); return td; }
+  setAttribute(k, v) { this.attributes[k] = String(v); }
+  getAttribute(k) { return this.attributes[k] ?? null; }
+  insertAdjacentHTML() {}
+  addEventListener(ev, fn) { (this.listeners[ev] ??= []).push(fn); }
+  removeEventListener(ev, fn) {
+    if (!this.listeners[ev]) return;
+    this.listeners[ev] = this.listeners[ev].filter(f => f !== fn);
+  }
+  getBoundingClientRect() { return { width: this.clientWidth, height: this.clientHeight }; }
+  getContext(kind) { return kind === 'webgl2' ? { isWebGL2: true } : this._ctx2d; }
+  setPointerCapture() {}
+  hasPointerCapture() { return false; }
+  scrollIntoView() {}
+  animate() {}
+  click() { if (this.onclick) this.onclick({ target: this }); }
+  set innerHTML(html) {
+    this._innerHTML = String(html);
+    for (const c of this.children) unregisterTree(c);
+    this.children = [];
+    if (this.tagName === 'DIV' && this._innerHTML.includes('class="row cap"')) {
+      const cap = new FakeEl('div'); cap.className = 'row cap';
+      const letter = new FakeEl('span'); letter.className = 'letter';
+      const h2 = new FakeEl('h2');
+      const small = new FakeEl('small');
+      const status = new FakeEl('span'); status.className = 'push status';
+      const btn = new FakeEl('button'); btn.className = 'bare';
+      cap.append(letter, h2, small, status, btn);
+      const scene = new FakeEl('div'); scene.className = 'scene';
+      const canvas = new FakeEl('canvas');
+      const hud = new FakeEl('div'); hud.className = 'hud';
+      scene.append(canvas, hud);
+      this.append(cap, scene);
+    } else if (this.tagName === 'DIV' && this._innerHTML.includes('class="heatTrack"')) {
+      const span = new FakeEl('span');
+      const track = new FakeEl('div'); track.className = 'heatTrack';
+      const canvas = new FakeEl('canvas');
+      const cursor = new FakeEl('i');
+      track.append(canvas, cursor);
+      const output = new FakeEl('output');
+      const btn = new FakeEl('button');
+      this.append(span, track, output, btn);
+    } else if (this.tagName === 'DIV' && this._innerHTML.includes('id="emptyImport"')) {
+      this.append(new FakeEl('h2', 'emptyTitle'), new FakeEl('p', 'emptyDesc'), new FakeEl('button', 'emptyImport'));
+    } else if (this.tagName === 'TABLE' && this._innerHTML.includes('<tr>')) {
+      const tr = new FakeEl('tr');
+      for (let i = 0; i < 4; i++) tr.append(new FakeEl('th'));
+      this.append(tr);
+    }
+  }
+  get innerHTML() { return this._innerHTML; }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  querySelectorAll(sel) {
+    const out = [];
+    const match = (el) => {
+      if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
+      if (sel.startsWith('[value=')) {
+        const val = sel.slice(7, -1).replace(/^['"]|['"]$/g, '');
+        return String(el.value) === val;
+      }
+      return el.tagName.toLowerCase() === sel.toLowerCase();
+    };
+    const walk = (node) => {
+      for (const c of node.children) {
+        if (match(c)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+}
+
+const byId = new Map();
+function unregisterTree(el) {
+  if (el._id && byId.get(el._id) === el) byId.delete(el._id);
+  for (const c of el.children) unregisterTree(c);
+}
+function register(tag, id) {
+  const el = new FakeEl(tag, id);
+  byId.set(id, el);
+  return el;
+}
+
+const workspace = register('section', 'workspace');
+for (const [tag, id] of [
+  ['div', 'modelBar'], ['div', 'heatPanel'], ['div', 'views'], ['div', 'ms'],
+  ['div', 'lanes'], ['div', 'laneA'], ['div', 'laneB'], ['i', 'msCursor'],
+  ['table', 'msTable'], ['span', 'msSummary'], ['select', 'msig'],
+  ['button', 'overlay'], ['button', 'split'], ['button', 'trail'],
+  ['button', 'changeRobot'], ['select', 'signal'], ['select', 'seed'],
+  ['select', 'sync'], ['select', 'rate'], ['select', 'heatMode'],
+  ['button', 'heatToggle'], ['button', 'resetView'], ['div', 'heatList'],
+  ['small', 'heatLegend'], ['small', 'heatStatus'], ['small', 'camHint'],
+  ['button', 'exportBtn'], ['button', 'evals'], ['button', 'compare'],
+  ['button', 'importBtn'], ['input', 'file'], ['span', 'env'], ['span', 'type'],
+  ['span', 'source'], ['span', 'la'], ['span', 'lb'], ['div', 'time'],
+  ['span', 'frame'], ['input', 'seek'], ['i', 'marker'], ['canvas', 'plot'],
+  ['span', 'finding'], ['button', 'scope'], ['table', 'tbl'], ['div', 'note'],
+  ['button', 'state'], ['button', 'actions'], ['button', 'replay'],
+  ['button', 'play'], ['button', 'back'], ['button', 'next'], ['button', 'peak'],
+  ['button', 'details'], ['section', 'results'], ['p', 'summary'],
+  ['input', 'regress'], ['table', 'runs'], ['dialog', 'modal'],
+  ['h2', 'heading'], ['div', 'body'], ['div', 'dropOverlay'], ['h2', 'dropStatus'],
+]) {
+  const el = register(tag, id);
+  if (['modelBar', 'heatPanel', 'views', 'ms'].includes(id)) workspace.append(el);
+}
+for (const v of ['time', 'start', 'milestone', 'phase']) {
+  const o = new FakeEl('option'); o.value = v; o.textContent = v;
+  byId.get('sync').add(o);
+}
+byId.get('sync').value = 'time';
+byId.get('rate').value = '1×';
+
+const h1 = new FakeEl('h1');
+const body = new FakeEl('body');
+const document = {
+  title: '',
+  body,
+  getElementById: id => byId.get(id) || null,
+  querySelector: sel => sel === 'h1' ? h1 : null,
+  querySelectorAll: () => [],
+  createElement: tag => new FakeEl(tag),
+};
+
+// Lightweight Three.js mock recording rendered scenes, groups, materials, and draw ranges.
+const renderedScenes = new Map();
+class Vector3 {
+  constructor(x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z; }
+  set(x, y, z) { this.x = x; this.y = y; this.z = z; return this; }
+  fromArray(a) { this.x = a[0]; this.y = a[1]; this.z = a[2]; return this; }
+  applyQuaternion() { return this; }
+  add(v) { this.x += v.x; this.y += v.y; this.z += v.z; return this; }
+  multiplyScalar(s) { this.x *= s; this.y *= s; this.z *= s; return this; }
+  distanceTo(v) { return Math.hypot(this.x - v.x, this.y - v.y, this.z - v.z); }
+  normalize() { const l = Math.hypot(this.x, this.y, this.z) || 1; this.x /= l; this.y /= l; this.z /= l; return this; }
+}
+class Quaternion {
+  constructor(x = 0, y = 0, z = 0, w = 1) { this.x = x; this.y = y; this.z = z; this.w = w; }
+  normalize() { const l = Math.hypot(this.x, this.y, this.z, this.w) || 1; this.x /= l; this.y /= l; this.z /= l; this.w /= l; return this; }
+  copy(q) { this.x = q.x; this.y = q.y; this.z = q.z; this.w = q.w; return this; }
+  setFromUnitVectors() { return this; }
+}
+class Color {
+  constructor(hex = '#000000') {
+    this.r = 0; this.g = 0; this.b = 0;
+    if (typeof hex === 'string' && hex.startsWith('#') && hex.length === 7) {
+      this.r = parseInt(hex.slice(1, 3), 16) / 255;
+      this.g = parseInt(hex.slice(3, 5), 16) / 255;
+      this.b = parseInt(hex.slice(5, 7), 16) / 255;
+    }
+  }
+  setRGB(r, g, b) { this.r = r; this.g = g; this.b = b; return this; }
+  copy(c) { this.r = c.r; this.g = c.g; this.b = c.b; return this; }
+  lerp(c, t) { this.r += (c.r - this.r) * t; this.g += (c.g - this.g) * t; this.b += (c.b - this.b) * t; return this; }
+  getHexString() {
+    const h = v => Math.max(0, Math.min(255, Math.round(v * 255))).toString(16).padStart(2, '0');
+    return h(this.r) + h(this.g) + h(this.b);
+  }
+}
+class Box3 {
+  constructor() { this.min = new Vector3(Infinity, Infinity, Infinity); this.max = new Vector3(-Infinity, -Infinity, -Infinity); }
+  expandByPoint(v) {
+    this.min.x = Math.min(this.min.x, v.x); this.min.y = Math.min(this.min.y, v.y); this.min.z = Math.min(this.min.z, v.z);
+    this.max.x = Math.max(this.max.x, v.x); this.max.y = Math.max(this.max.y, v.y); this.max.z = Math.max(this.max.z, v.z);
+    return this;
+  }
+  getCenter(target) {
+    return target.set((this.min.x + this.max.x) / 2, (this.min.y + this.max.y) / 2, (this.min.z + this.max.z) / 2);
+  }
+}
+class Obj3D {
+  constructor() {
+    this.position = new Vector3();
+    this.quaternion = new Quaternion();
+    this.rotation = { x: 0, y: 0, z: 0 };
+    this.scale = { setScalar() {} };
+    this.children = [];
+    this.visible = true;
+    this.renderOrder = 0;
+  }
+  add(c) { this.children.push(c); }
+  traverse(fn) { fn(this); for (const c of this.children) if (c.traverse) c.traverse(fn); }
+}
+class BufferGeometry {
+  constructor() { this.drawRange = { start: 0, count: Infinity }; }
+  setAttribute() {}
+  setIndex() {}
+  computeVertexNormals() {}
+  setFromPoints(pts) { this.points = pts; return this; }
+  setDrawRange(start, count) { this.drawRange = { start, count }; }
+  scale() { return this; }
+  rotateX() { return this; }
+  dispose() {}
+}
+class Material {
+  constructor(opts = {}) { Object.assign(this, opts); this.color = new Color(); this.opacity = 1; this.depthWrite = true; }
+  dispose() {}
+}
+class Mesh extends Obj3D { constructor(geo, mat) { super(); this.geometry = geo; this.material = mat; } }
+class Line extends Obj3D { constructor(geo, mat) { super(); this.geometry = geo; this.material = mat; } }
+class Group extends Obj3D {}
+class Scene extends Obj3D {}
+class OrthographicCamera extends Obj3D {
+  constructor() { super(); this.up = new Vector3(); }
+  lookAt() {}
+  updateProjectionMatrix() {}
+}
+class GridHelper extends Obj3D { constructor() { super(); this.material = new Material(); } }
+class WebGLRenderer {
+  constructor({ canvas }) {
+    this.domElement = canvas;
+    this.renderLists = { dispose() {} };
+  }
+  setPixelRatio() {}
+  setSize() {}
+  render(scene) { renderedScenes.set(this.domElement.id, scene); }
+}
+const THREE = {
+  Vector3, Quaternion, Color, Box3, Group, Scene, OrthographicCamera, GridHelper,
+  WebGLRenderer, Mesh, Line, BufferGeometry,
+  Float32BufferAttribute: class {},
+  BoxGeometry: BufferGeometry, SphereGeometry: BufferGeometry,
+  CylinderGeometry: BufferGeometry, CapsuleGeometry: BufferGeometry,
+  PlaneGeometry: BufferGeometry,
+  MeshStandardMaterial: Material, MeshBasicMaterial: Material, LineBasicMaterial: Material,
+  HemisphereLight: Obj3D, DirectionalLight: Obj3D,
+  CanvasTexture: class { dispose() {} },
+  Raycaster: class { setFromCamera() {} intersectObjects() { return []; } },
+  DoubleSide: 2, SRGBColorSpace: 'srgb',
+};
+
+// Build a synthetic 3D ep.model episode with 40-frame onset delay and gripper milestones.
+const DELAY = 40;
+const DT = 0.1;
+function makeRun(name, idle, carry, totalMotion, actBumpAt = -1) {
+  const frames = [], poses = [], qpos = [];
+  for (let i = 0; i < idle + totalMotion; i++) {
+    const t = Math.max(0, i - idle) * DT;
+    const arm = 1.2 * (1 - Math.cos(Math.min(t, 6) * Math.PI / 6)) / 2;
+    const closed = i >= idle + 30 && i < idle + 30 + carry;
+    const grip = closed ? 0.05 : 0.9;
+    const armCmd = arm + (i === actBumpAt ? 0.75 : 0);
+    frames.push([0, arm, grip, armCmd, grip, null]);
+    qpos.push([arm, grip]);
+    poses.push([
+      [0, 0, 0, 1, 0, 0, 0],
+      [arm, 0, 0.5, 1, 0, 0, 0],
+      [arm, grip, 1.0, 1, 0, 0, 0],
+    ]);
+  }
+  return { name, source: 'Sim', outcome: 'Time limit', score: 0, frames, motion: { poses, qpos } };
+}
+const customEp = {
+  task: 'Custom 3D Pick',
+  seed: 0,
+  dt: DT,
+  signals: [['arm_joint', 'gripper_joint'], ['arm_joint', 'gripper_joint']],
+  model: {
+    actionUnit: 'rad',
+    bodies: 3,
+    parents: [0, 0, 1],
+    geoms: [
+      { body: 1, kind: 'box', pos: [0, 0, 0], quat: [1, 0, 0, 0], size: [0.1, 0.1, 0.2], color: [0.6, 0.6, 0.7, 1] },
+      { body: 2, kind: 'box', pos: [0, 0, 0], quat: [1, 0, 0, 0], size: [0.05, 0.05, 0.1], color: [0.3, 0.7, 0.9, 1] },
+    ],
+    meshes: {},
+    joints: [
+      { name: 'arm_joint', body: 1, unit: 'rad', column: 0 },
+      { name: 'gripper_joint', body: 2, unit: 'rad', column: 1 },
+    ],
+  },
+  runs: [
+    makeRun('A', 10, 40, 120),
+    makeRun('B', 10 + DELAY, 60, 130, 10 + DELAY + 25),
+  ],
+};
+
+const sandbox = {
+  console, Math, Number, String, Array, Object, Set, Map, WeakMap,
+  Int32Array, Float32Array, Float64Array, Uint8Array, Promise, Error,
+  URLSearchParams, JSON, parseFloat, isFinite,
+  document,
+  devicePixelRatio: 1,
+  location: { search: '', origin: 'http://127.0.0.1' },
+  Option: function(text, value) { const o = new FakeEl('option'); o.textContent = text; o.value = String(value); return o; },
+  addEventListener() {},
+  requestAnimationFrame() {},
+  performance: { now: () => 0 },
+  alert(msg) { throw new Error('unexpected alert: ' + msg); },
+  demo: null,
+  armDemo: armData,
+  initial: [customEp],
+  sources: {},
+};
+sandbox.window = sandbox;
+sandbox.THREE = THREE;
+
+const bundled = appSrc.replace('// MODEL_VIEW', viewerSrc);
+const ctx = vm.createContext(sandbox);
+vm.runInContext(bundled, ctx);
+
+// Helper to inspect rendered robots in a scene: each robot contributes 3 groups (bodies 0,1,2) and 1 Line trail.
+function sceneRobots(canvasId, bodyCount) {
+  const sc = renderedScenes.get(canvasId);
+  assert.ok(sc, 'expected rendered scene for ' + canvasId);
+  const groups = sc.children.filter(c => c instanceof Group);
+  const lines = sc.children.filter(c => c instanceof Line);
+  const count = lines.length;
+  assert.strictEqual(groups.length, count * bodyCount);
+  const out = [];
+  for (let r = 0; r < count; r++) {
+    const rGroups = groups.slice(r * bodyCount, (r + 1) * bodyCount);
+    const meshes = rGroups.flatMap(g => g.children.filter(c => c instanceof Mesh));
+    out.push({ groups: rGroups, line: lines[r], meshes });
+  }
+  return out;
+}
+
+const evalIn = code => vm.runInContext(code, ctx);
+const seekTo = i => {
+  byId.get('seek').value = String(i);
+  byId.get('seek').oninput({ target: byId.get('seek') });
+};
+const setSyncMode = m => {
+  byId.get('sync').value = m;
+  byId.get('sync').onchange({ target: byId.get('sync') });
+};
+const heatOutputs = () => byId.get('heatList').children.map(r => r.querySelector('output').textContent);
+const heatButtons = () => byId.get('heatList').children.map(r => r.lastElementChild);
+const panelHud = k => byId.get('c' + k).nextElementSibling.textContent;
+const panelStatus = k => byId.get('c' + k).parentElement.previousElementSibling.querySelector('.status').textContent;
+
+(async () => {
+  // Let boot() microtasks settle
+  await new Promise(r => setImmediate(r));
+
+  // 1. #sync and #ms remain enabled on 3D ep.model scenes
+  assert.strictEqual(byId.get('sync').hidden, false, '#sync must be visible for 3D ep.model');
+  assert.strictEqual(byId.get('ms').hidden, false, '#ms must be visible for 3D ep.model');
+  assert.strictEqual(byId.get('sync').querySelector('[value=milestone]').disabled, false);
+  assert.ok(byId.get('msSummary').textContent.startsWith('2 matched'), byId.get('msSummary').textContent);
+
+  // 2. Time sync baseline
+  seekTo(60);
+  let rA = sceneRobots('c0', 3)[0], rB = sceneRobots('c1', 3)[0];
+  assert.strictEqual(rA.groups[1].position.x, customEp.runs[0].motion.poses[60][1][0]);
+  assert.strictEqual(rB.groups[1].position.x, customEp.runs[1].motion.poses[60][1][0]);
+  assert.strictEqual(panelHud(0), 'Step 60');
+  assert.strictEqual(panelHud(1), 'Step 60');
+  assert.strictEqual(byId.get('heatStatus').textContent, '0 – 12.900 s');
+  const timeArmDelta = parseFloat(heatOutputs()[0]);
+  assert.ok(timeArmDelta > 0.2, 'expected large unsynced arm delta, got ' + timeArmDelta);
+
+  // 3. Motion start sync: aligns B's 40-frame idle
+  setSyncMode('start');
+  assert.strictEqual(byId.get('sync').value, 'start');
+  assert.ok(byId.get('note').textContent.includes('Motion start sync'));
+  assert.strictEqual(byId.get('heatStatus').textContent, 'Step 0 – 129');
+  seekTo(60);
+  rA = sceneRobots('c0', 3)[0]; rB = sceneRobots('c1', 3)[0];
+  assert.strictEqual(rA.groups[1].position.x, customEp.runs[0].motion.poses[60][1][0]);
+  assert.strictEqual(rB.groups[1].position.x, customEp.runs[1].motion.poses[60 + DELAY][1][0]);
+  assert.strictEqual(rB.line.geometry.drawRange.start, 0);
+  assert.strictEqual(rB.line.geometry.drawRange.count, 60 + DELAY + 1);
+  assert.strictEqual(panelHud(0), 'Step 60');
+  assert.strictEqual(panelHud(1), 'Step ' + (60 + DELAY));
+  assert.strictEqual(heatOutputs()[0], '0.000 rad');
+
+  // Joint-strip peak jump in start sync (gripper differs when A opens at 80 while B is still closed at 120)
+  heatButtons()[1].click();
+  assert.strictEqual(evalIn('idx'), 80);
+  assert.strictEqual(byId.get('signal').value, '2');
+  assert.strictEqual(heatOutputs()[1], '0.850 rad');
+
+  // Action heatmap in start sync uses synced frames (bump at B frame 75 == aligned timeline step 35)
+  byId.get('heatMode').value = 'control';
+  byId.get('heatMode').onchange();
+  heatButtons()[0].click();
+  assert.strictEqual(evalIn('idx'), 35);
+  assert.strictEqual(evalIn('mode'), 'actions');
+  assert.strictEqual(heatOutputs()[0], '0.750 rad');
+  byId.get('heatMode').value = 'pose';
+  byId.get('heatMode').onchange();
+
+  // Scrubbing past shared interval in start sync: A ended at 129, B continues to 179
+  seekTo(135);
+  rA = sceneRobots('c0', 3)[0]; rB = sceneRobots('c1', 3)[0];
+  assert.strictEqual(rA.groups[1].position.x, customEp.runs[0].motion.poses[129][1][0]);
+  assert.strictEqual(rB.groups[1].position.x, customEp.runs[1].motion.poses[135 + DELAY][1][0]);
+  assert.ok(rA.meshes[0].material.opacity < 0.3, 'ended run A should be translucent');
+  assert.strictEqual(rB.meshes[0].material.opacity, 1);
+  assert.strictEqual(panelStatus(0), 'Ended · last pose');
+  assert.strictEqual(panelHud(0), 'Step 129');
+  assert.strictEqual(panelHud(1), 'Step ' + (135 + DELAY));
+  assert.ok(panelStatus(1).includes('18.000 s'), panelStatus(1));
+  assert.strictEqual(byId.get('heatStatus').textContent, 'Outside shared interval');
+  assert.deepStrictEqual(heatOutputs(), ['—', '—']);
+
+  // 4. Milestone sync: A waits at Open 1 (row 80) while B moves from 120 to 140
+  setSyncMode('milestone');
+  assert.strictEqual(byId.get('sync').value, 'milestone');
+  assert.ok(byId.get('note').textContent.includes('Milestone sync on gripper_joint'));
+  const openStep = evalIn('tlIndex(0, 80)') + 5;
+  seekTo(openStep);
+  rA = sceneRobots('c0', 3)[0]; rB = sceneRobots('c1', 3)[0];
+  assert.strictEqual(evalIn('pos(0)'), 80);
+  assert.strictEqual(evalIn('pos(1)'), 125);
+  assert.strictEqual(rA.groups[2].position.y, customEp.runs[0].motion.poses[80][2][1]);
+  assert.strictEqual(rB.groups[2].position.y, customEp.runs[1].motion.poses[125][2][1]);
+  assert.strictEqual(panelStatus(0), 'Waiting at Open 1');
+  assert.strictEqual(panelHud(0), 'Step 80');
+  assert.strictEqual(panelHud(1), 'Step 125');
+  assert.strictEqual(heatOutputs()[1], '0.850 rad');
+
+  // 5. Phase (DTW) sync: poses & heatmaps follow DTW warp
+  setSyncMode('phase');
+  assert.strictEqual(byId.get('sync').value, 'phase');
+  assert.ok(byId.get('note').textContent.includes('Phase sync'));
+  const midPhase = Math.floor(evalIn('common') / 2);
+  seekTo(midPhase);
+  const pA = evalIn('pos(0)'), pB = evalIn('pos(1)');
+  assert.notStrictEqual(pA, pB, 'DTW should align offset runs to different frame indices');
+  rA = sceneRobots('c0', 3)[0]; rB = sceneRobots('c1', 3)[0];
+  assert.strictEqual(rA.groups[1].position.x, customEp.runs[0].motion.poses[pA][1][0]);
+  assert.strictEqual(rB.groups[1].position.x, customEp.runs[1].motion.poses[pB][1][0]);
+  const expectedPhaseDiff = Math.abs(customEp.runs[0].motion.qpos[pA][0] - customEp.runs[1].motion.qpos[pB][0]);
+  assert.strictEqual(heatOutputs()[0], expectedPhaseDiff.toFixed(3) + ' rad');
+
+  // 6. Overlay mode across all four sync modes
+  byId.get('overlay').click();
+  assert.strictEqual(evalIn('overlay'), true);
+  assert.strictEqual(panelHud(0), 'A solid · B translucent');
+  assert.strictEqual(panelStatus(0), 'World coordinates');
+  for (const m of ['time', 'start', 'milestone', 'phase']) {
+    setSyncMode(m);
+    const targetIdx = Math.min(60, evalIn('common'));
+    seekTo(targetIdx);
+    const [oA, oB] = sceneRobots('c0', 3);
+    const idxA = Math.min(evalIn('pos(0)'), customEp.runs[0].frames.length - 1);
+    const idxB = Math.min(evalIn('pos(1)'), customEp.runs[1].frames.length - 1);
+    assert.strictEqual(oA.groups[1].position.x, customEp.runs[0].motion.poses[idxA][1][0], 'overlay A ' + m);
+    assert.strictEqual(oB.groups[1].position.x, customEp.runs[1].motion.poses[idxB][1][0], 'overlay B ' + m);
+    assert.strictEqual(oA.groups[2].position.y, customEp.runs[0].motion.poses[idxA][2][1], 'overlay A grip ' + m);
+    assert.strictEqual(oB.groups[2].position.y, customEp.runs[1].motion.poses[idxB][2][1], 'overlay B grip ' + m);
+    assert.strictEqual(oA.meshes[0].material.opacity, 1);
+    assert.ok(Math.abs(oB.meshes[0].material.opacity - 0.48) < 1e-6);
+  }
+  byId.get('split').click();
+
+  // 7. Bundled UR5e demo (arm.json.gz)
+  byId.get('changeRobot').click();
+  assert.strictEqual(byId.get('sync').hidden, false, '#sync must be visible for UR5e demo');
+  setSyncMode('time');
+  seekTo(58);
+  assert.strictEqual(heatOutputs()[2], '0.324 rad');
+  heatButtons()[2].click();
+  assert.strictEqual(evalIn('idx'), 164);
+
+  setSyncMode('start');
+  seekTo(58);
+  assert.strictEqual(evalIn('pos(0)'), 58);
+  assert.strictEqual(evalIn('pos(1)'), 67);
+  const armStartElbow = parseFloat(heatOutputs()[2]);
+  assert.ok(armStartElbow < 0.05, 'UR5e 180 ms delay should align in start sync, got ' + armStartElbow);
+  const urB = sceneRobots('c1', armData[0].model.bodies)[0];
+  assert.strictEqual(urB.groups[4].position.x, armData[0].runs[1].motion.poses[67][4][0]);
+
+  setSyncMode('phase');
+  const urMid = Math.floor(evalIn('common') / 2);
+  seekTo(urMid);
+  const urPA = evalIn('pos(0)'), urPB = evalIn('pos(1)');
+  assert.strictEqual(sceneRobots('c0', armData[0].model.bodies)[0].groups[4].position.x, armData[0].runs[0].motion.poses[urPA][4][0]);
+  assert.strictEqual(sceneRobots('c1', armData[0].model.bodies)[0].groups[4].position.x, armData[0].runs[1].motion.poses[urPB][4][0]);
+
+  // Choosing a milestone signal on UR5e enables Sync: milestones and works with Overlay
+  byId.get('msig').value = '3';
+  byId.get('msig').onchange({ target: byId.get('msig') });
+  assert.strictEqual(byId.get('sync').querySelector('[value=milestone]').disabled, false);
+  setSyncMode('milestone');
+  assert.strictEqual(byId.get('sync').value, 'milestone');
+  byId.get('overlay').click();
+  const [urOA, urOB] = sceneRobots('c0', armData[0].model.bodies);
+  const urMA = Math.min(evalIn('pos(0)'), armData[0].runs[0].frames.length - 1);
+  const urMB = Math.min(evalIn('pos(1)'), armData[0].runs[1].frames.length - 1);
+  assert.strictEqual(urOA.groups[4].position.x, armData[0].runs[0].motion.poses[urMA][4][0]);
+  assert.strictEqual(urOB.groups[4].position.x, armData[0].runs[1].motion.poses[urMB][4][0]);
+  byId.get('split').click();
+
+  // 8. canSync() remains false for skeleton and non-generic (Hopper) recordings
+  const skelEp = {
+    task: 'Skel', seed: 0, dt: 0.1, signals: [['s'], ['a']],
+    runs: [0, 1].map(k => ({
+      name: k ? 'B' : 'A', source: 'Sim', outcome: 'Done', score: 0,
+      frames: [[0, 0, 0, null], [0, 1, 0, null]],
+      skeleton: { parents: [-1], poses: [[[0, 0, 0]], [[1, 0, 0]]] },
+    })),
+  };
+  evalIn('episodes = ' + JSON.stringify([skelEp]) + '; populate();');
+  assert.strictEqual(byId.get('sync').hidden, true, '#sync must stay hidden for skeleton runs');
+
+  // 9. Verify split-script order (viewer3d.js evaluated before app.js, as in render_site)
+  const splitCtx = vm.createContext({ ...sandbox, initial: [customEp] });
+  splitCtx.window = splitCtx;
+  vm.runInContext(viewerSrc, splitCtx);
+  vm.runInContext(appSrc, splitCtx);
+  await new Promise(r => setImmediate(r));
+  assert.strictEqual(byId.get('sync').hidden, false);
+  vm.runInContext("setSync('start'); seek(60);", splitCtx);
+  assert.strictEqual(vm.runInContext('pos(0)', splitCtx), 60);
+  assert.strictEqual(vm.runInContext('pos(1)', splitCtx), 60 + DELAY);
+
+  console.log('3d sync assertions ok');
+})().catch(err => { console.error(err); process.exit(1); });
+"""
+        env = dict(os.environ)
+        env["APP_JS"] = str(root / "app.js")
+        env["VIEWER_JS"] = str(root / "viewer3d.js")
+        env["ARM_GZ"] = arm_path
+        proc = subprocess.run(
+            [shutil.which("node"), "-"],
+            input=harness,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertIn("3d sync assertions ok", proc.stdout)
+
     def test_render_site(self):
         root = Path(policydiff.__file__).parent
         base = self.path.parent

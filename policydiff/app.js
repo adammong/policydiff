@@ -88,7 +88,7 @@ const warps=new WeakMap()
 const pos=(k,i=idx)=>warp?warp[k][Math.max(0,Math.min(i,warp[k].length-1))]:i
 const frame=(k,i=idx)=>runs[k].frames[pos(k,i)], sec=i=>(ep.dt*pos(0,i)).toFixed(3), num=x=>x==null?'—':x.toFixed(3)
 const sec2=r=>(ep.dt*r).toFixed(2)
-const canSync=()=>generic&&!ep.model&&!runs.some(r=>r.skeleton||r.motion)
+const canSync=()=>generic&&!runs.some(r=>r.skeleton||(!ep.model&&r.motion))
 function dtw(A,B){
  // A, B: arrays of feature vectors. Returns [rowsA, rowsB] along the optimal monotonic path.
  let s=1;while(Math.ceil(A.length/s)*Math.ceil(B.length/s)>4e6)s++
@@ -282,7 +282,8 @@ function setSync(value){
  if(value==='milestone'&&!milestoneInfo()?.pairs.length)value='time'
  $('sync').value=value
  sync=value;stop();timeline();full=false
- idx=warp?Math.max(0,warp[0].findIndex(r=>r>=rowA)):Math.min(rowA,last)
+ idx=warp?tlIndex(0,rowA):Math.min(rowA,last)
+ modelView.prepare(true)
  renderMilestones();setMode(mode)
 }
 // Decoded JPEGs are cached so a frame can be painted synchronously; repainting a canvas while an
@@ -309,7 +310,7 @@ function init(index){
  resolveMilestoneSignal()
  if(sync==='milestone'&&!milestoneInfo()?.pairs.length)sync='time'
  $('sync').value=sync;timeline()
- idx=isDemo()?Math.min(270,common):isArm()?58:0
+ idx=isDemo()?Math.min(270,common):isArm()?Math.min(58,common):0
  modelView.prepare()
  if($('peakEpisode')&&episodes===initialData){$('peakEpisode').value=index;showPeaks(index)}
  $('seed').value=index
