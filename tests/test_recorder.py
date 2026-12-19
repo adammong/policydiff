@@ -1,11 +1,14 @@
 """Tests for the framework-independent episode recorder."""
 import base64
+import contextlib
 import gzip
 import importlib.util
+import io
 import json
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -1014,6 +1017,302 @@ class FormatSchemaTests(unittest.TestCase):
             gzip.decompress((ROOT / "policydiff" / "arm.json.gz").read_bytes()).decode("utf8")
         )
         self.validator.validate(arm)
+
+    def test_valid_streaming_fixtures_match_schema(self):
+        valid_files = sorted((FIXTURES / "valid").glob("*.pdrec.jsonl"))
+        self.assertTrue(valid_files, "Expected valid streaming format fixtures")
+        for path in valid_files:
+            with self.subTest(fixture=path.name):
+                data = recorder.read_jsonl(path)
+                self.validator.validate(data)
+
+
+class StreamingJsonlTests(unittest.TestCase):
+    def _run_cli(self, *args):
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            patch("sys.argv", ["policydiff", *map(str, args)]),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            try:
+                status = policydiff.cli.main()
+            except SystemExit as exc:
+                status = exc.code
+        return status, stdout.getvalue(), stderr.getvalue()
+
+    def test_public_streaming_exports(self):
+        for symbol in ("StreamingRun", "read_jsonl", "convert_jsonl"):
+            self.assertIs(getattr(policydiff, symbol), getattr(recorder, symbol))
+
+    def test_streaming_write_incremental_read_and_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for ext in (".pdrec.jsonl", ".pdrec.jsonl.gz", ".jsonl", ".jsonl.gz"):
+                path = root / f"log{ext}"
+                with self.subTest(ext=ext):
+                    with recorder.StreamingRun(
+                        path,
+                        "HardwarePolicy",
+                        dt=0.02,
+                        seed=7,
+                        task="Reach",
+                        source="Hardware",
+                        outcome="Recorded",
+                        has_rewards=False,
+                        metadata={"robot": "so101"},
+                    ) as stream:
+                        self.assertFalse(stream.closed)
+                        stream.log({"q": 0.0}, {"u": 0.1}, reward=0.5, jpeg=b"abc", timestamp=0.0)
+                        stream.log({"q": 0.2}, {"u": 0.3}, reward=1.25, timestamp=0.02)
+                        # Readable incrementally BEFORE close() / summary line is written.
+                        live = artifacts.read_json(path)
+                        self.assertEqual(len(live), 1)
+                        validate(live)
+                        ep = live[0]
+                        self.assertEqual(ep["format"], 1)
+                        self.assertEqual(ep["task"], "Reach")
+                        self.assertEqual(ep["seed"], 7)
+                        self.assertEqual(ep["dt"], 0.02)
+                        self.assertEqual(ep["runs"][0]["score"], 1.75)
+                        self.assertEqual(ep["runs"][0]["outcome"], "Recorded")
+                        self.assertEqual(ep["runs"][0]["timestamps"], [0.0, 0.02])
+                        self.assertEqual(
+                            ep["runs"][0]["frames"][0][-1],
+                            base64.b64encode(b"abc").decode("ascii"),
+                        )
+                        stream.log({"q": 0.4}, {"u": 0.5}, reward=0.25, timestamp=0.04)
+                        stream.outcome = "Time limit"
+
+                    self.assertTrue(stream.closed)
+                    self.assertEqual(stream.frame_count, 3)
+                    final = artifacts.read_json(path)
+                    validate(final)
+                    self.assertEqual(len(final[0]["runs"][0]["frames"]), 3)
+                    self.assertEqual(final[0]["runs"][0]["score"], 2.0)
+                    self.assertEqual(final[0]["runs"][0]["outcome"], "Time limit")
+                    # Extra header metadata does not leak onto normalized episode dicts.
+                    self.assertNotIn("has_rewards", final[0])
+                    self.assertNotIn("robot", final[0])
+
+    def test_run_open_stream_and_prefilled_frames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path_a = root / "a.pdrec.jsonl"
+            run_a = recorder.Run("A", source="Sim")
+            with run_a.open_stream(path_a, dt=0.05, seed=3, task="Lift") as stream:
+                stream.log({"z": 0.0}, {"fz": 1.0}, reward=0.0)
+                stream.log({"z": 0.1}, {"fz": 2.0}, reward=1.0)
+            loaded_a = recorder.read_jsonl(path_a)
+            self.assertEqual(loaded_a[0]["runs"][0]["name"], "A")
+            self.assertEqual(loaded_a[0]["runs"][0]["source"], "Sim")
+            self.assertEqual(loaded_a[0]["runs"][0]["score"], 1.0)
+
+            path_b = root / "b.pdrec.jsonl"
+            run_b = recorder.Run("B", source="Real")
+            run_b.log({"z": 0.0}, {"fz": 1.1}, reward=0.2)
+            with run_b.open_stream(path_b, dt=0.05, seed=3, task="Lift") as stream:
+                stream.log({"z": 0.12}, {"fz": 2.1}, reward=0.8)
+            loaded_b = recorder.read_jsonl(path_b)
+            self.assertEqual(len(loaded_b[0]["runs"][0]["frames"]), 2)
+            self.assertAlmostEqual(loaded_b[0]["runs"][0]["score"], 1.0)
+
+    def test_streaming_validation_and_exception_exit_omits_summary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(ValueError, "streaming JSONL path"):
+                recorder.StreamingRun(root / "bad.json", "A", dt=0.02)
+            with self.assertRaises(ValueError):
+                recorder.StreamingRun(root / "bad.pdrec.jsonl", "A", dt=0)
+            with self.assertRaisesRegex(ValueError, "reserved header keys"):
+                recorder.StreamingRun(
+                    root / "bad.pdrec.jsonl", "A", dt=0.02, metadata={"dt": 0.1}
+                )
+            self.assertFalse((root / "bad.pdrec.jsonl").exists())
+
+            crash_path = root / "crash.pdrec.jsonl"
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with recorder.StreamingRun(
+                    crash_path, "Crash", dt=0.02, seed=0, task="T"
+                ) as stream:
+                    stream.log({"x": 0.0}, {"u": 1.0}, reward=0.5)
+                    with self.assertRaisesRegex(ValueError, "finite number"):
+                        stream.log({"x": float("nan")}, {"u": 1.0})
+                    with self.assertRaisesRegex(ValueError, "Signal order changed"):
+                        stream.log({"y": 0.0}, {"u": 1.0})
+                    with self.assertRaisesRegex(ValueError, "Expected JPEG bytes"):
+                        stream.log({"x": 0.1}, {"u": 1.1}, jpeg="not-bytes")
+                    stream.log({"x": 0.2}, {"u": 1.2}, reward=1.5)
+                    raise RuntimeError("boom")
+            lines = crash_path.read_text(encoding="utf8").splitlines()
+            self.assertEqual(len(lines), 3)  # header + 2 frames, no summary
+            loaded = recorder.read_jsonl(crash_path)
+            self.assertEqual(loaded[0]["runs"][0]["score"], 2.0)
+
+    def test_truncation_recovery_and_corrupt_line_rejection(self):
+        header = json.dumps(
+            {
+                "type": "header",
+                "format": 1,
+                "task": "Reach",
+                "seed": 1,
+                "dt": 0.02,
+                "signals": [["x"], ["u"]],
+                "run": {"name": "A", "source": "Hardware", "outcome": "Recorded"},
+            }
+        )
+        f0 = json.dumps({"type": "frame", "frame": [0.5, 0.0, 1.0, None]})
+        f1 = json.dumps({"type": "frame", "frame": [1.5, 0.1, 0.9, None]})
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Valid recovery with truncated final frame line (and computed score).
+            trunc = root / "trunc.pdrec.jsonl"
+            trunc.write_text(f"{header}\n{f0}\n{f1}\n{{\"type\":\"frame\",\"fra", encoding="utf8")
+            loaded = recorder.read_jsonl(trunc)
+            validate(loaded)
+            self.assertEqual(len(loaded[0]["runs"][0]["frames"]), 2)
+            self.assertEqual(loaded[0]["runs"][0]["score"], 2.0)
+
+            # Valid recovery with truncated final UTF-8 byte sequence.
+            trunc_utf8 = root / "trunc_utf8.pdrec.jsonl"
+            trunc_utf8.write_bytes(f"{header}\n{f0}\n{f1}\n".encode("utf8") + b'{"type":"fr\xc3')
+            self.assertEqual(len(recorder.read_jsonl(trunc_utf8)[0]["runs"][0]["frames"]), 2)
+
+            # Valid recovery with truncated summary line.
+            trunc_sum = root / "trunc_summary.pdrec.jsonl"
+            trunc_sum.write_text(f"{header}\n{f0}\n{f1}\n{{\"type\":\"summary\",\"out", encoding="utf8")
+            self.assertEqual(recorder.read_jsonl(trunc_sum)[0]["runs"][0]["score"], 2.0)
+
+            # Fewer than 2 valid frames before truncation fails.
+            too_short = root / "short.pdrec.jsonl"
+            too_short.write_text(f"{header}\n{f0}\n{{\"type\":\"frame\",\"fra", encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "fewer than 2 valid frames"):
+                recorder.read_jsonl(too_short)
+
+            # Truncated gzip recovery (missing trailer / mid-block tail cut).
+            buf = io.BytesIO()
+            with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
+                for i in range(4):
+                    line = json.dumps({"type": "frame", "frame": [float(i), 0.1 * i, 1.0, None]})
+                    payload = f"{header}\n{line}\n" if i == 0 else f"{line}\n"
+                    gz.write(payload.encode("utf8"))
+                    gz.flush(zlib.Z_SYNC_FLUSH)
+            gz_full = buf.getvalue()
+            gz_trunc = root / "trunc.pdrec.jsonl.gz"
+            gz_trunc.write_bytes(gz_full[:-12])
+            recovered = recorder.read_jsonl(gz_trunc)
+            validate(recovered)
+            self.assertGreaterEqual(len(recovered[0]["runs"][0]["frames"]), 2)
+
+            # Corrupt gzip header fails loudly.
+            gz_bad = root / "bad.pdrec.jsonl.gz"
+            gz_bad.write_bytes(b"not a gzip stream at all")
+            with self.assertRaisesRegex(ValueError, "corrupt gzip"):
+                recorder.read_jsonl(gz_bad)
+
+            # Corrupt middle line rejected.
+            bad_mid = root / "bad_mid.pdrec.jsonl"
+            bad_mid.write_text(f"{header}\n{f0}\nnot-json\n{f1}\n", encoding="utf8")
+            with self.assertRaisesRegex(ValueError, "invalid JSON"):
+                recorder.read_jsonl(bad_mid)
+
+            # Non-finite constant on final line is never dropped as truncation.
+            nan_last = root / "nan_last.pdrec.jsonl"
+            nan_last.write_text(
+                f"{header}\n{f0}\n{f1}\n"
+                '{"type":"frame","frame":[Infinity,0.2,0.8,null]}\n',
+                encoding="utf8",
+            )
+            with self.assertRaisesRegex(ValueError, "Non-finite"):
+                recorder.read_jsonl(nan_last)
+
+            # Summary overrides score and outcome.
+            override = root / "override.pdrec.jsonl"
+            summary = json.dumps({"type": "summary", "outcome": "Success", "score": 99.5, "frames": 2})
+            override.write_text(f"{header}\n{f0}\n{f1}\n{summary}\n", encoding="utf8")
+            ov_ep = recorder.read_jsonl(override)[0]
+            self.assertEqual(ov_ep["runs"][0]["outcome"], "Success")
+            self.assertEqual(ov_ep["runs"][0]["score"], 99.5)
+
+    def test_streaming_conformance_fixtures(self):
+        valid_files = sorted((FIXTURES / "valid").glob("*.pdrec.jsonl"))
+        self.assertTrue(valid_files)
+        for path in valid_files:
+            with self.subTest(fixture=path.name):
+                eps = recorder.read_jsonl(path)
+                validate(eps)
+                self.assertEqual(eps[0]["runs"][0]["outcome"], "Time limit")
+                self.assertEqual(eps[0]["runs"][0]["score"], 1.5)
+
+        invalid_files = sorted((FIXTURES / "invalid").glob("*.pdrec.jsonl"))
+        self.assertTrue(invalid_files)
+        for path in invalid_files:
+            with self.subTest(fixture=path.name):
+                with self.assertRaises(ValueError):
+                    recorder.read_jsonl(path)
+
+    def test_artifacts_discover_cli_convert_and_diff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dir_a = root / "run_a"
+            dir_a.mkdir()
+            path_a = dir_a / "episode.pdrec.jsonl"
+            path_b = root / "episode_b.pdrec.jsonl.gz"
+
+            with recorder.StreamingRun(
+                path_a, "Baseline", dt=0.02, seed=42, task="Arm", source="Sim"
+            ) as s:
+                s.log({"j0": 0.0}, {"u0": 0.1}, reward=1.0)
+                s.log({"j0": 0.1}, {"u0": 0.2}, reward=1.5)
+            with recorder.StreamingRun(
+                path_b, "Candidate", dt=0.02, seed=42, task="Arm", source="Hardware"
+            ) as s:
+                s.log({"j0": 0.0}, {"u0": 0.15}, reward=1.0)
+                s.log({"j0": 0.12}, {"u0": 0.25}, reward=2.0)
+
+            self.assertEqual(artifacts.discover(dir_a, {"trace"}), {"trace": path_a})
+            self.assertEqual(artifacts.discover(path_b, {"trace"}), {"trace": path_b})
+            single = artifacts.traces(path_a, 1)
+            self.assertIn(("Arm", 42), single)
+            pair = artifacts.paired([path_a, path_b])
+            self.assertEqual(len(pair[0]["runs"]), 2)
+
+            # CLI convert single -> .json.gz
+            out_single = root / "single.json.gz"
+            code, out, err = self._run_cli("convert", path_a, out_single)
+            self.assertEqual(code, 0, err)
+            self.assertIn("1 episode(s)", out)
+            single_loaded = artifacts.read_json(out_single)
+            validate(single_loaded)
+            self.assertEqual(len(single_loaded[0]["runs"]), 1)
+
+            # CLI convert paired -> .json.gz
+            out_pair = root / "pair.json.gz"
+            code, out, err = self._run_cli("convert", path_a, path_b, out_pair)
+            self.assertEqual(code, 0, err)
+            self.assertIn("paired episode(s)", out)
+            pair_loaded = read(out_pair)
+            self.assertEqual(len(pair_loaded[0]["runs"]), 2)
+
+            # CLI diff reads raw .pdrec.jsonl[.gz] and converted .json.gz identically
+            code_raw, out_raw, err_raw = self._run_cli("diff", path_a, path_b, "--json")
+            self.assertEqual(code_raw, 0, err_raw)
+            code_conv, out_conv, err_conv = self._run_cli("diff", out_pair, "--json")
+            self.assertEqual(code_conv, 0, err_conv)
+            self.assertEqual(json.loads(out_raw), json.loads(out_conv))
+
+            # CLI check and doctor work on streaming/converted recordings
+            code_chk, _, err_chk = self._run_cli("check", out_pair)
+            self.assertEqual(code_chk, 0, err_chk)
+            code_doc, _, err_doc = self._run_cli("doctor", path_a, path_b)
+            self.assertEqual(code_doc, 0, err_doc)
+
+            # Invalid convert output extension fails cleanly
+            code_bad, _, err_bad = self._run_cli("convert", path_a, root / "out.txt")
+            self.assertNotEqual(code_bad, 0)
+            self.assertIn(".json or .json.gz", err_bad)
 
 
 class RunnerTests(unittest.TestCase):

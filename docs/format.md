@@ -33,6 +33,10 @@ Large recordings (especially those with embedded 3D meshes or JPEG frames) may b
 
 Decompressing a `.json.gz` file with `gunzip` or Python's `gzip.decompress()` yields a standard PolicyDiff `.json` file that passes `validate()` and `docs/format.schema.json`. All CLI trace inputs (`serve`, `diff`, `doctor`, `check`, `test`, `export`, `export-site`) read `.json.gz` transparently, and `save()`, `save_episodes()`, `save_run()`, and `policydiff tabular` gzip output automatically when the path ends in `.json.gz`.
 
+### Streaming line-delimited format (`.pdrec.jsonl`, `.pdrec.jsonl.gz`)
+
+For long hardware logs, C++ SDKs, and ROS 2 recorders where holding an entire episode in memory or losing the file on a crash is unacceptable, PolicyDiff defines a single-run line-delimited JSONL variant. See [Section 11](#11-streaming-line-delimited-format-pdrecjsonl--pdrecjsonlgz) for the byte-for-byte specification, truncation recovery rules, and conversion workflow.
+
 ---
 
 ## 2. Format Version (`format`)
@@ -313,3 +317,116 @@ print("Valid!")
 ```
 
 Third-party SDKs and converters can reuse the fixtures in `tests/fixtures/format/valid/` (all must pass) and `tests/fixtures/format/invalid/` (all must fail) as a conformance test suite.
+
+---
+
+## 11. Streaming Line-Delimited Format (`.pdrec.jsonl` / `.pdrec.jsonl.gz`)
+
+The streaming format stores **one single-run generic episode** as UTF-8, LF-terminated (`\n`) JSON Lines so writers can flush each frame incrementally to disk without buffering the entire rollout in memory.
+
+- **Canonical extensions**: `.pdrec.jsonl` (plain UTF-8) and `.pdrec.jsonl.gz` (gzip-compressed). Readers also accept `.jsonl` and `.jsonl.gz`.
+- **Strict JSON**: Every line MUST be a single valid JSON object containing **finite RFC 8259 numbers only** (`NaN`, `Infinity`, and `-Infinity` are forbidden on both write and read; Python writes with `json.dumps(..., allow_nan=False, separators=(",", ":"))`).
+- **Incremental flushing**: Writers emit line 1 (header) as soon as the signal schema is known, flush after each frame line, and write the optional summary line on clean shutdown. For `.pdrec.jsonl.gz`, flush with zlib `Z_SYNC_FLUSH` (followed by flushing the underlying file descriptor) so readers can read complete frames even before the gzip trailer is written.
+- **Blank lines**: Whitespace-only lines are ignored by readers.
+
+### 11.1 Record layout
+
+Each non-empty line is a JSON object discriminated by `"type"`:
+
+#### Line 1 — `header` (required)
+
+```json
+{"type":"header","format":1,"task":"Arm reach","seed":0,"dt":0.02,"signals":[["Joint 1 (rad)","Joint 2 (rad)"],["Motor 1 (Nm)","Motor 2 (Nm)"]],"run":{"name":"Hardware","source":"Hardware","outcome":"Recorded"}}
+```
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `type` | `"header"` | Yes | Record discriminator. Must appear only on the first non-empty line. |
+| `format` | `integer` (`1`) | Optional | Format version. Defaults to `1` when omitted; strict integer `1` required if present. |
+| `task` | `string` | Yes | Task or environment name. |
+| `seed` | `integer` | Yes | Integer seed (booleans rejected). |
+| `dt` | `number` | Yes | Fixed sampling interval in seconds: `0.00001 <= dt <= 60` (finite). |
+| `signals` | `[string[], string[]]` | Yes | Two non-empty groups `[state_signals, action_signals]` of unique, non-empty strings. |
+| `run` | `object` | Yes | Run metadata: required strings `name` and `source`, optional string `outcome` (defaults to `"Recorded"`). |
+| `has_rewards` | `boolean` | Optional | Optional hint indicating whether frames carry measured rewards (`false` for logs with placeholder `0.0` rewards). Accepted and validated as a boolean; omitted from canonical JSON conversion so `docs/format.schema.json` remains strict. |
+| *extra keys* | JSON value | Optional | Additional finite-JSON metadata keys (e.g. robot model or commit SHA) are permitted in the header and ignored when normalizing to the canonical `genericEpisode` schema. |
+
+#### Lines `2 .. N+1` — `frame` (at least 2 required)
+
+```json
+{"type":"frame","frame":[0.5,0.0,0.1,0.2,-0.1,null]}
+```
+
+With optional finite timestamp:
+
+```json
+{"type":"frame","frame":[0.5,0.0,0.1,0.2,-0.1,null],"timestamp":0.0}
+```
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `type` | `"frame"` | Yes | Record discriminator. |
+| `frame` | `Frame` | Yes | Generic frame row `[reward, *state, *action, image_b64_or_null]` with exact length `len(signals[0]) + len(signals[1]) + 2`. Numeric slots must be finite numbers (booleans/null rejected); last slot must be an ASCII base64 JPEG string (no `data:` prefix) or `null`. |
+| `timestamp` | `number` | Optional | Finite frame timestamp in seconds (booleans rejected). Must be present on either all frame lines or none; collected into `run.timestamps` on load. |
+
+#### Final line — `summary` (optional)
+
+```json
+{"type":"summary","outcome":"Time limit","score":1.5,"frames":2}
+```
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `type` | `"summary"` | Yes | Record discriminator. Must be the last non-empty line in the file; no records may follow it. |
+| `outcome` | `string` | Optional | Overrides `header.run.outcome`. |
+| `score` | `number` | Optional | Finite scalar return overriding `sum(f[0] for f in frames)`. |
+| `frames` | `integer` | Optional | Total frame count; must exactly equal the number of `frame` lines read. |
+
+When the `summary` line is absent (for example, while a writer is still running or after a crash), readers compute `score` as `sum(f[0] for f in frames)` and use `header.run.outcome` (defaulting to `"Recorded"`).
+
+### 11.2 Truncation recovery & corruption rules
+
+- **Truncated final line**: If the very last non-empty line is truncated UTF-8 or malformed JSON (for example, a process killed mid-write) and at least `2` valid frames were parsed before it, readers drop that partial line and recover the recording cleanly.
+- **Truncated gzip stream**: For `.pdrec.jsonl.gz` / `.jsonl.gz`, readers decompress line-by-line and keep all complete lines yielded before a trailing `EOFError` / `zlib.error` / `OSError`. If the gzip header itself is corrupt (no lines yielded) or fewer than `2` valid frames were parsed, loading fails with `ValueError`.
+- **Corrupt non-final lines**: Malformed JSON anywhere before the final non-empty line is always rejected with `ValueError`.
+- **Non-finite constants**: `NaN`, `Infinity`, and `-Infinity` are always rejected with `ValueError` on every line, including the final line.
+- **Semantic errors**: Missing or duplicate headers, unknown `type` values, unsupported `format` versions, wrong frame widths, mismatched `summary.frames`, inconsistent per-frame `timestamp` presence, records after `summary`, and files with fewer than `2` valid frames are always rejected.
+
+### 11.3 Python API and CLI conversion
+
+```python
+from policydiff import Run, StreamingRun, convert_jsonl, read_jsonl
+
+# Option 1: StreamingRun context manager
+with StreamingRun(
+    "hardware.pdrec.jsonl",
+    name="Policy A",
+    source="Hardware",
+    dt=0.02,
+    seed=0,
+    task="Pick",
+) as stream:
+    stream.log({"Joint 1 (rad)": 0.0}, {"Motor 1 (Nm)": 0.1}, reward=0.0, timestamp=0.0)
+    stream.log({"Joint 1 (rad)": 0.1}, {"Motor 1 (Nm)": 0.2}, reward=0.5, timestamp=0.02)
+
+# Option 2: open_stream() from an existing Run
+run = Run("Policy B", source="Hardware")
+with run.open_stream("hardware_b.pdrec.jsonl.gz", dt=0.02, seed=0, task="Pick") as stream:
+    stream.log({"Joint 1 (rad)": 0.0}, {"Motor 1 (Nm)": 0.12}, reward=0.0)
+    stream.log({"Joint 1 (rad)": 0.09}, {"Motor 1 (Nm)": 0.19}, reward=0.4)
+
+# Read directly (returns standard [episode] list)
+episodes = read_jsonl("hardware.pdrec.jsonl")
+```
+
+All CLI commands (`diff`, `doctor`, `test`, `compare`, `check`, `serve`, `export`, `export-site`) read `.pdrec.jsonl[.gz]` and `.jsonl[.gz]` transparently. Convert to standard `.json` or `.json.gz` with:
+
+```bash
+# Single-run streaming log -> compressed JSON
+policydiff convert hardware.pdrec.jsonl hardware.json.gz
+
+# Pair two single-run streaming logs -> paired compressed JSON
+policydiff convert baseline.pdrec.jsonl candidate.pdrec.jsonl.gz pair.json.gz
+```
+
+Conformance fixtures live in `tests/fixtures/format/valid/streaming_minimal.pdrec.jsonl` and `tests/fixtures/format/invalid/streaming_*.pdrec.jsonl`.

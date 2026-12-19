@@ -14,7 +14,7 @@ from math import isfinite
 from pathlib import Path
 
 from .jax_checkpoints import is_orbax, is_pickle
-from .recorder import FORMAT_VERSION
+from .recorder import FORMAT_VERSION, is_jsonl_path, read_jsonl
 
 WEIGHTS = {".pt", ".pth", ".safetensors", ".npz", ".zip", ".onnx", ".msgpack"}
 DEMO = Path(__file__).with_name("episodes.json")
@@ -207,6 +207,8 @@ def check_timestamps(timestamps, *, dt=None, expected_len=None, location="timest
 
 
 def read_json(path):
+    if is_jsonl_path(path):
+        return read_jsonl(path)
     raw = Path(path).read_bytes()
     if raw.startswith(b"\x1f\x8b"):
         try:
@@ -311,7 +313,13 @@ def discover(source, wanted):
                 "episodes.json",
                 "trace.json",
                 "results.json",
-            ):
+                "episodes.jsonl",
+                "trace.jsonl",
+                "results.jsonl",
+                "episodes.pdrec.jsonl",
+                "trace.pdrec.jsonl",
+                "results.pdrec.jsonl",
+            ) or item.name.lower().removesuffix(".gz").endswith(".pdrec.jsonl"):
                 kind = "trace"
             else:
                 continue
@@ -332,6 +340,8 @@ def discover(source, wanted):
         kind = "weights"
     elif ext in (".yaml", ".yml"):
         kind = "config"
+    elif is_jsonl_path(path):
+        kind = "trace"
     elif _is_json_name(path):
         obj = read_json(path)
         kind = (
