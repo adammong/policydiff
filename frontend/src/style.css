@@ -326,7 +326,8 @@ nav a:hover {
     max-width: 26%;
   }
 }
-.divergence summary {
+.divergence summary,
+.bookmarks summary {
   cursor: pointer;
   padding: 5px 0;
   color: #8cbfff;
@@ -335,12 +336,86 @@ nav a:hover {
 .divergence[open] {
   flex: 1 1 300px;
 }
-.divergence input {
-  width: 70px;
+.bookmarks[open] {
+  flex: 1 1 100%;
+  border-top: 1px solid var(--edge);
+  padding-top: 6px;
+}
+.divergence input,
+.bookmarks input {
   border: 1px solid #45494e;
   border-radius: 4px;
-  padding: 4px;
+  padding: 4px 6px;
   background: #17191c;
+  color: inherit;
+  font-size: 12px;
+}
+.divergence input {
+  width: 70px;
+}
+.bookmark-form input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+.bookmark-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.bookmark-item {
+  border: 1px solid var(--edge);
+  border-radius: 5px;
+  background: #17191c;
+  padding: 2px;
+}
+.bookmark-jump {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: flex-start;
+  text-align: left;
+  gap: 2px;
+  padding: 5px 7px;
+  width: 100%;
+}
+.bookmark-jump b {
+  font-size: 12px;
+  color: #e1e3e7;
+}
+.bookmark-jump code {
+  color: #8cbfff;
+}
+.bookmark-note {
+  color: var(--muted);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.bookmark-stale {
+  color: #ffaa79;
+  font-size: 11px;
+}
+.notice {
+  background: #2b241f;
+  border-bottom: 1px solid #594435;
+  color: #f3c6a5;
+  font-size: 12px;
+  padding: 8px 16px;
+}
+.notice svg {
+  color: #ffaa79;
+}
+.notice span {
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+.notice button {
+  padding: 2px 6px;
+  color: inherit;
+  flex-shrink: 0;
 }
 section:has(.chart ~ .chart) .chart {
   height: 84px;
