@@ -10,8 +10,19 @@ for(const [i,label] of ['X','Z','Pitch','Hip','Knee','Ankle'].entries())
  hopper[36+i]=[label+' velocity (observation)',i<2?'m/s':'rad/s']
 const assetUrls=typeof sources!=='undefined'&&sources?sources:{}
 let demoData=demo,armData=armDemo,initialData=initial,switching=false
-const hasHopper=()=>!!(demoData||assetUrls.demo),hasArm=()=>!!(armData||assetUrls.arm)
-const isDemo=()=>!!(demoData&&episodes===demoData),isArm=()=>!!(armData&&episodes===armData)
+// Bundled demos. Hopper and UR5e may be inlined; the others only load from split-site assets.
+const DEMOS={
+ demo:{label:'Hopper · SAC vs TD3',start:270,source:'Stable-Baselines3  ·  Hopper-v4'},
+ arm:{label:'UR5e arm · command delay',start:58,source:'MuJoCo · Target tracking · 180 ms command delay',about:'<p>UR5e in MuJoCo. Both position controllers follow the same sinusoidal targets. The second receives targets 180 ms later. Each reward is negative joint tracking error relative to the current target. These are scripted controllers.</p>'},
+ humanoid:{label:'G1 humanoid · squat',start:95,source:'MuJoCo · Whole-body squat · hip pitch ×0.3',about:'<p>Unitree G1 humanoid in MuJoCo, standing on the floor with all 29 joints under position control. Both controllers command the same squat with the arms reaching forward. The second scales its hip-pitch commands to 30%, so the centre of mass drifts behind the feet and the robot falls backwards about two seconds in. Each reward is an alive bonus minus joint tracking error against the nominal squat. These are scripted controllers, not learned policies.</p>'},
+ bimanual:{label:'ALOHA · bimanual handover',start:205,source:'MuJoCo · Bar handover · early release',about:'<p>ALOHA bimanual arms in MuJoCo. The left arm picks a bar off the table from above and lifts it to the middle, the right arm grasps the free end from the side, and the left gripper lets go. The second policy opens the left gripper 0.7 s early, before the right gripper has closed, so the bar drops mid-handover. Each reward is the negative distance from the bar to where the nominal run places it. Joint targets come from scripted IK waypoints, and the arms use gravity compensation in place of servo holding torque.</p>'},
+}
+const demoCache={humanoid:null,bimanual:null}
+const cachedDemo=k=>k==='demo'?demoData:k==='arm'?armData:demoCache[k]
+const hasDemo=k=>!!(cachedDemo(k)||assetUrls[k])
+const currentDemo=()=>Object.keys(DEMOS).find(k=>cachedDemo(k)&&episodes===cachedDemo(k))||null
+const hasHopper=()=>hasDemo('demo')
+const isDemo=()=>currentDemo()==='demo',isArm=()=>currentDemo()==='arm'
 async function decodeJson(buf){
  const bytes=new Uint8Array(buf)
  if(bytes.length>=2&&bytes[0]===0x1f&&bytes[1]===0x8b){
@@ -28,7 +39,16 @@ async function fetchJson(url){
 async function loadSource(kind){
  if(kind==='demo'){if(!demoData&&assetUrls.demo)demoData=await fetchJson(assetUrls.demo);return demoData}
  if(kind==='arm'){if(!armData&&assetUrls.arm)armData=await fetchJson(assetUrls.arm);return armData}
+ if(kind in demoCache){if(!demoCache[kind]&&assetUrls[kind])demoCache[kind]=await fetchJson(assetUrls[kind]);return demoCache[kind]}
  return null
+}
+function fillDemoPicker(){
+ const pick=$('changeRobot'),current=currentDemo(),kinds=Object.keys(DEMOS).filter(hasDemo)
+ pick.replaceChildren()
+ if(!current){const o=new Option('Your recording','');o.disabled=true;pick.add(o)}
+ for(const k of kinds)pick.add(new Option(DEMOS[k].label,k))
+ pick.value=current||''
+ pick.hidden=kinds.length<(current?2:1)
 }
 function showPeaks(index){
  for(const el of document.querySelectorAll('#diffReport section'))el.hidden=el.id!=='peak-'+index
@@ -70,8 +90,7 @@ function configure(){
  altActions=generic?genericSameInput(ep):null
  document.querySelector('h1').textContent=generic?ep.task:'Hopper'
  $('overlay').disabled=generic&&!ep.model;$('trail').disabled=generic&&!ep.model
- $('changeRobot').textContent=isArm()?'Hopper demo':'UR5e demo'
- $('changeRobot').hidden=isArm()?!hasHopper():!hasArm()
+ fillDemoPicker()
  $('trail').title=ep.model?'Toggle last body paths':'Toggle torso paths'
  document.title='PolicyDiff · '+document.querySelector('h1').textContent
  if(generic){overlay=false;mode='state'}
@@ -341,14 +360,14 @@ function init(index){
  resolveMilestoneSignal()
  if(sync==='milestone'&&!milestoneInfo()?.pairs.length)sync='time'
  $('sync').value=sync;timeline()
- idx=isDemo()?Math.min(270,common):isArm()?Math.min(58,common):0
+ idx=currentDemo()?Math.min(DEMOS[currentDemo()].start,common):0
  modelView.prepare()
  if($('peakEpisode')&&episodes===initialData){$('peakEpisode').value=index;showPeaks(index)}
  $('seed').value=index
  $('la').textContent=names[0];$('lb').textContent=names[1]
  $('type').textContent=[...new Set(runs.map(r=>r.source))].join(' / ')
- $('env').hidden=!isDemo()&&!isArm()
- $('source').textContent=(isDemo()?'Stable-Baselines3  ·  Hopper-v4':isArm()?'MuJoCo · Target tracking · 180 ms command delay':'Imported traces')+'  ·  '+(1/ep.dt).toFixed(1)+' Hz  ·  '+runs.map(r=>r.frames.length).join(' / ')+' steps'
+ $('env').hidden=!currentDemo()
+ $('source').textContent=(currentDemo()?DEMOS[currentDemo()].source:'Imported traces')+'  ·  '+(1/ep.dt).toFixed(1)+' Hz  ·  '+runs.map(r=>r.frames.length).join(' / ')+' steps'
  $('replay').disabled=generic?!altActions:runs[0].frames.some(f=>f.slice(15,18).includes(null))
  if($('replay').disabled&&mode==='replay') mode='state'
  layout();renderMilestones();setMode(mode)
@@ -645,7 +664,7 @@ $('evals').onclick=()=>page(true);$('compare').onclick=()=>page(false)
 const MAX_WARN_BYTES=200*1024*1024
 const PRIVACY_NOTE='Files are processed in your browser and never uploaded.'
 function modal(title,html){stop();$('heading').textContent=title;$('body').innerHTML=html;if(!$('modal').open)$('modal').showModal()}
-$('details').onclick=()=>modal('Episode data',!ep?'<p>No recording loaded. Use Import to open a PolicyDiff JSON file.</p>':isDemo()?'<p>Public <a href="https://huggingface.co/sb3/sac-Hopper-v3">SAC</a> and <a href="https://huggingface.co/sb3/td3-Hopper-v3">TD3</a> Hopper-v3 actors evaluated deterministically in Gymnasium Hopper-v4 with MuJoCo 3.3.7. Both runs start from the same seed. The 3D viewer uses the recorded capsule endpoints.</p><p>The gold marker is the largest absolute difference for the selected signal across comparable steps. Same input uses the SAC observation history. A prediction alone cannot establish a different outcome.</p>':isArm()?'<p>UR5e in MuJoCo. Both position controllers follow the same sinusoidal targets. The second receives targets 180 ms later. Each reward is negative joint tracking error relative to the current target. These are scripted controllers.</p><small>'+escaped(ep.model.attribution)+'</small>':'<p>Imported recordings. Results and coordinate conventions are supplied by the file.</p>')
+$('details').onclick=()=>modal('Episode data',!ep?'<p>No recording loaded. Use Import to open a PolicyDiff JSON file.</p>':isDemo()?'<p>Public <a href="https://huggingface.co/sb3/sac-Hopper-v3">SAC</a> and <a href="https://huggingface.co/sb3/td3-Hopper-v3">TD3</a> Hopper-v3 actors evaluated deterministically in Gymnasium Hopper-v4 with MuJoCo 3.3.7. Both runs start from the same seed. The 3D viewer uses the recorded capsule endpoints.</p><p>The gold marker is the largest absolute difference for the selected signal across comparable steps. Same input uses the SAC observation history. A prediction alone cannot establish a different outcome.</p>':currentDemo()?DEMOS[currentDemo()].about+'<small>'+escaped(ep.model.attribution)+'</small>':'<p>Imported recordings. Results and coordinate conventions are supplied by the file.</p>')
 $('exportBtn').onclick=()=>{
  if(!ep)return
  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify($('workspace').hidden?episodes:[ep])],{type:'application/json'}));a.download='policy-traces.json';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)
@@ -813,21 +832,18 @@ document.body.addEventListener('drop',e=>{
 })
 addEventListener('dragend',()=>{dragDepth=0;setDropOverlay(false)})
 addEventListener('blur',()=>{dragDepth=0;setDropOverlay(false)})
-$('changeRobot').onclick=()=>{
- if(switching)return
- const target=isArm()?'demo':'arm'
- const cached=target==='demo'?demoData:armData
+$('changeRobot').onchange=()=>{
+ const pick=$('changeRobot'),target=pick.value
+ if(switching||!target||!hasDemo(target)){fillDemoPicker();return}
+ const cached=cachedDemo(target)
  if(cached){episodes=cached;populate();page(false);return}
- if(target==='demo'?!hasHopper():!hasArm())return
- switching=true
- const btn=$('changeRobot'),prev=btn.textContent
- btn.disabled=true;btn.textContent='Loading…'
- loadSource(target).then(d=>{if(!d)return;episodes=d;populate();page(false)},err=>{modal('Failed to load demo','<p class="warn">'+escaped(String(err))+'</p>');btn.textContent=prev}).finally(()=>{switching=false;btn.disabled=false})
+ switching=true;pick.disabled=true
+ loadSource(target).then(d=>{if(!d)return;episodes=d;populate();page(false)},err=>{modal('Failed to load demo','<p class="warn">'+escaped(String(err))+'</p>');fillDemoPicker()}).finally(()=>{switching=false;pick.disabled=false})
 }
 $('regress').onchange=()=>page(true);onresize=draw
 async function boot(){
  if(initialData){episodes=initialData}
- else if(assetUrls.initial==='arm'){setEmpty(true,'Loading UR5e demo…');episodes=initialData=await loadSource('arm')}
+ else if(assetUrls.initial in DEMOS){setEmpty(true,'Loading demo…');episodes=initialData=await loadSource(assetUrls.initial)}
  else if(assetUrls.initial){setEmpty(true,'Loading recording…');episodes=initialData=await fetchJson(assetUrls.initial)}
  else if(demoData){episodes=demoData}
  else if(assetUrls.demo){setEmpty(true,'Loading demo…');episodes=await loadSource('demo')}

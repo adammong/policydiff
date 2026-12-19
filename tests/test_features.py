@@ -1774,7 +1774,7 @@ for (const [tag, id] of [
   ['div', 'lanes'], ['div', 'laneA'], ['div', 'laneB'], ['i', 'msCursor'],
   ['table', 'msTable'], ['span', 'msSummary'], ['select', 'msig'],
   ['button', 'overlay'], ['button', 'split'], ['button', 'trail'],
-  ['button', 'changeRobot'], ['select', 'signal'], ['select', 'seed'],
+  ['select', 'changeRobot'], ['select', 'signal'], ['select', 'seed'],
   ['select', 'sync'], ['select', 'rate'], ['select', 'heatMode'],
   ['button', 'heatToggle'], ['button', 'resetView'], ['div', 'heatList'],
   ['small', 'heatLegend'], ['small', 'heatStatus'], ['small', 'camHint'],
@@ -2135,8 +2135,13 @@ const panelStatus = k => byId.get('c' + k).parentElement.previousElementSibling.
   }
   byId.get('split').click();
 
-  // 7. Bundled UR5e demo (arm.json.gz)
-  byId.get('changeRobot').click();
+  // 7. Bundled UR5e demo (arm.json.gz), picked from the demo menu
+  const picker = byId.get('changeRobot');
+  assert.deepStrictEqual(picker.children.map(o => o.value), ['', 'arm'], 'imported recording plus inline UR5e demo');
+  assert.strictEqual(picker.value, '');
+  picker.value = 'arm';
+  picker.onchange();
+  assert.strictEqual(picker.value, 'arm');
   assert.strictEqual(byId.get('sync').hidden, false, '#sync must be visible for UR5e demo');
   setSyncMode('time');
   seekTo(58);

@@ -209,6 +209,16 @@ def render_comparison(inputs, *, classic=False):
     )
 
 
+# Demos a split-asset site lazily loads. Hopper and UR5e are also inlined by render();
+# the larger humanoid and bimanual demos ship only with export-site.
+SITE_DEMOS = {
+    "demo": "episodes.json",
+    "arm": "arm.json.gz",
+    "humanoid": "humanoid.json.gz",
+    "bimanual": "bimanual.json.gz",
+}
+
+
 def render_site(out_dir, *, path=None, episodes=None, demos=True):
     if not demos and episodes == "arm":
         raise ValueError("Cannot select --arm when demos are disabled")
@@ -221,10 +231,9 @@ def render_site(out_dir, *, path=None, episodes=None, demos=True):
         (out / name).write_bytes((ROOT / name).read_bytes())
     sources = {}
     if demos:
-        for name in ("episodes.json", "arm.json.gz"):
+        for kind, name in SITE_DEMOS.items():
             (out / name).write_bytes((ROOT / name).read_bytes())
-        sources["demo"] = "episodes.json"
-        sources["arm"] = "arm.json.gz"
+            sources[kind] = name
     if episodes == "arm":
         sources["initial"] = "arm"
     elif initial_data is not None:

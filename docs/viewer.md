@@ -21,7 +21,7 @@ policydiff export-site site_dir pair.json
 policydiff check pair.json --tolerance 5
 ```
 
-Exports embed both the demos and the requested data by default; pass `--no-demos` to omit the bundled demos, or use `export-site` to write split static assets with lazy-loaded `arm.json.gz`. Keep exports private when recordings are sensitive. The check command prints paired B minus A returns and duration differences. It exits 1 if any B return drops more than the tolerance in absolute reward units, 0 on pass and 2 for an input error. The demo has one lower return at seed 7. This is a screening threshold, not a significance test. Logs without rewards default to zero and cannot establish a reward regression.
+Exports embed both the demos and the requested data by default; pass `--no-demos` to omit the bundled demos, or use `export-site` to write split static assets. A site lazily loads `arm.json.gz` and the humanoid and bimanual demos (`humanoid.json.gz`, `bimanual.json.gz`), which only ship with `export-site`. Keep exports private when recordings are sensitive. The check command prints paired B minus A returns and duration differences. It exits 1 if any B return drops more than the tolerance in absolute reward units, 0 on pass and 2 for an input error. The demo has one lower return at seed 7. This is a screening threshold, not a significance test. Logs without rewards default to zero and cannot establish a reward regression.
 
 ## Notebooks (JupyterLab, Classic Notebook, VS Code, Colab)
 
@@ -82,7 +82,12 @@ Run `policydiff serve` to follow these steps.
 
 [![UR5e arm replay with per-joint differences and aligned heatmap strips](https://raw.githubusercontent.com/adammong/policydiff/main/demos/arm-preview.jpg)](https://raw.githubusercontent.com/adammong/policydiff/main/demos/arm-demo.mp4)
 
-[Watch the arm walkthrough](https://raw.githubusercontent.com/adammong/policydiff/main/demos/arm-demo.mp4) or run `policydiff serve --arm`. Switch between Hopper and UR5e in the viewer. Both demos run offline in the base install. The UR5e example compares a nominal controller with a scripted 180 ms delay in MuJoCo. Hopper uses the trained SAC and TD3 checkpoints.
+[Watch the arm walkthrough](https://raw.githubusercontent.com/adammong/policydiff/main/demos/arm-demo.mp4) or run `policydiff serve --arm`. Pick a demo from the menu above the 3D views. Hopper and UR5e run offline in the base install. The UR5e example compares a nominal controller with a scripted 180 ms delay in MuJoCo. Hopper uses the trained SAC and TD3 checkpoints. Sites written by `export-site`, including the [hosted demo](https://adammong.github.io/policydiff/), add two more:
+
+- **G1 humanoid · squat**: a Unitree G1 squats with its arms forward. The candidate scales its hip-pitch commands to 30% and falls backwards about two seconds in. The hip-pitch heat strips light up well before the fall.
+- **ALOHA · bimanual handover**: the left arm lifts a bar and hands it to the right arm. The candidate opens the left gripper 0.7 s early and the bar drops. The milestone track picks out the early gripper release.
+
+All three MuJoCo demos use scripted controllers, not learned policies. Regenerate them with `examples/example_arm.py`, `examples/example_humanoid.py` and `examples/example_bimanual.py` (see [model sources](SOURCES.md)).
 
 1. Drag either view to orbit both cameras, scroll to zoom, and double-click to reset. **Overlay** shows A solid and B translucent in world coordinates. Disable **Joint heatmap** for original material colors in split view.
 2. Click a link to inspect its joint in the chart when its name matches a signal. Drag across a heat strip to scrub or use the peak button to seek the earliest maximum. For example, the arm's elbow peaks at 3.280 seconds.

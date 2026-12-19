@@ -356,16 +356,16 @@ if __name__ == "__main__":
             assert any(u.endswith("/viewer3d.js") for u in requests), requests
             assert any(u.endswith("/app.js") for u in requests), requests
             assert not any(u.endswith("/arm.json.gz") for u in requests), requests
-            p4.click("#changeRobot")
+            p4.select_option("#changeRobot", "arm")
             p4.wait_for_function("document.querySelectorAll('.heatRow').length === 6")
             assert sum(u.endswith("/arm.json.gz") for u in requests) == 1, requests
             assert p4.locator(".heatRow output").nth(2).inner_text() == "0.324 rad"
             assert p4.evaluate("ep.model.geoms.length") == 20
             assert p4.locator("#c0").evaluate("c=>!!c.getContext('webgl2')")
             # Switching back and forth reuses cached demos without refetching
-            p4.click("#changeRobot")
+            p4.select_option("#changeRobot", "demo")
             p4.wait_for_function("document.querySelectorAll('.heatRow').length === 3")
-            p4.click("#changeRobot")
+            p4.select_option("#changeRobot", "arm")
             p4.wait_for_function("document.querySelectorAll('.heatRow').length === 6")
             assert sum(u.endswith("/arm.json.gz") for u in requests) == 1, requests
             p4.close()
