@@ -33,6 +33,10 @@ Large recordings (especially those with embedded 3D meshes or JPEG frames) may b
 
 Decompressing a `.json.gz` file with `gunzip` or Python's `gzip.decompress()` yields a standard PolicyDiff `.json` file that passes `validate()` and `docs/format.schema.json`. All CLI trace inputs (`serve`, `diff`, `doctor`, `check`, `test`, `export`, `export-site`) read `.json.gz` transparently, and `save()`, `save_episodes()`, `save_run()`, and `policydiff tabular` gzip output automatically when the path ends in `.json.gz`.
 
+### Streaming line-delimited format (`.pdrec.jsonl`, `.pdrec.jsonl.gz`)
+
+For long hardware logs, C++ SDKs, and ROS 2 recorders where holding an entire episode in memory or losing the file on a crash is unacceptable, PolicyDiff defines a single-run line-delimited JSONL variant. See [Section 11](#11-streaming-line-delimited-format-pdrecjsonl--pdrecjsonlgz) for the byte-for-byte specification, truncation recovery rules, and conversion workflow.
+
 ---
 
 ## 2. Format Version (`format`)
@@ -63,6 +67,7 @@ Generic episodes are identified by the presence of the `signals` key.
 | `runs` | `Run[]` | Yes | Array of `1` (single-run) or `2` (paired `[A, B]`) Run objects. |
 | `same_input` | `(number[] \| null)[]` | Optional | Canonical episode-level counterfactual action predictions from policy B evaluated on run A's observations. Length MUST equal `len(runs[0].frames)`. Each element is either an array of `len(signals[1])` finite numbers matching `signals[1]` in order, or `null` if unavailable for that frame. Written by `evaluate_runners(..., same_input=True)`. |
 | `timestamps` | `number[]` | Optional | Per-frame strictly increasing finite timestamps in seconds matching frame count and `dt`. |
+| `clock_alignment` | `ClockAlignment` | Optional | Explicit alignment metadata recording `mode` (`"relative"` or `"shared"`), original start times (`origin_a`, `origin_b`), `offset_seconds` (`origin_b - origin_a`), and optional overlap bounds (`overlap_start`, `overlap_end` when aligned onto a shared absolute time window). |
 | `model` | `Model` | Optional | Shared compiled 3D robot geometry for WebGL playback and joint heatmaps. When present, every run in `runs` MUST include `motion`. |
 
 ---
@@ -77,9 +82,12 @@ Each entry in `episode.runs` describes one policy rollout.
 | `source` | `string` | Yes | Rollout origin (e.g. `"Simulation"`, `"Hardware"`, `"MuJoCo Playground"`). |
 | `outcome` | `string` | Yes | Episode outcome label (e.g. `"Recorded"`, `"Terminated"`, `"Time limit"`, `"Success at step 84"`). |
 | `score` | `number` | Yes | Finite scalar episode return. In `Run.data()`, this is the undiscounted sum of frame rewards (`sum(f[0] for f in frames)`). |
+| `has_rewards` | `boolean` | Optional | Whether frame rewards were measured. Omitted or `true` means rewards are available; `false` marks placeholder rewards as unscored (emitted by `Run.data()` when `has_rewards=False`, e.g. CSV/Parquet imports without `--reward`). |
 | `frames` | `Frame[]` | Yes | At least `2` frame rows (`len(frames) >= 2`). Runs A and B may have different lengths; comparisons and heatmaps operate over the shared prefix `min(len(A), len(B))`. |
 | `alt_actions` | `(number[] \| null)[]` | Optional | Per-run counterfactual / same-input action predictions from the paired policy evaluated on this run's observations. Length MUST equal `len(frames)`. Each element is either an array of `len(signals[1])` finite numbers matching `signals[1]` in order, or `null` if unavailable for that frame. When `episode.same_input` is omitted, readers use `runs[0].alt_actions` for **Same input** mode. |
 | `timestamps` | `number[]` | Optional | Per-frame strictly increasing finite timestamps in seconds matching `len(frames)` and `dt`. |
+| `time_origin` | `number` | Optional | Original first timestamp of the run in seconds (finite number). Preserved even on uniform grids so differing start times remain visible after relative-to-start pairing. |
+| `resampling` | `Resampling` | Optional | Structured metadata recorded when the run was resampled onto a uniform time grid (`method`, `action_method`, `target_dt`, `source_samples`, `output_samples`, `source_irregular`). |
 | `motion` | `Motion` | Optional (required if `episode.model` is present) | Per-frame 3D body poses and generalized coordinates for `model` playback. |
 | `skeleton` | `Skeleton` | Optional | Lightweight 3D stick-figure rig (`parents` + body-origin `poses`) used by the viewer when `episode.model` is absent. |
 | `model` | `Model` | Optional | Same `Model` schema as `episode.model`. In Python, `attach_model()` assigns `run.model` on each `Run` instance, and `episode()` / `save_run()` hoist the shared model to `episode.model` on disk so mesh data is not duplicated across runs A and B. |
@@ -99,7 +107,7 @@ Each element of `run.frames` in a generic episode is a flat positional JSON arra
 Where `S = len(signals[0])` and `A = len(signals[1])`:
 
 - **Row width**: `S + A + 2` (minimum `4`, since `S >= 1` and `A >= 1`).
-- **Index `0`**: `reward` — finite JSON number (`0.0` if rewards are not recorded).
+- **Index `0`**: `reward` — finite JSON number (`0.0` placeholder with `has_rewards: false` when rewards are not recorded).
 - **Indices `1 .. S`**: state / observation signals corresponding positionally to `signals[0][0 .. S-1]` (finite JSON numbers).
 - **Indices `1 + S .. S + A`**: action / command signals corresponding positionally to `signals[1][0 .. A-1]` (finite JSON numbers).
 - **Index `1 + S + A` (last element, `-1`)**: optional per-frame camera image as an ASCII base64-encoded JPEG string (**without** a `data:image/jpeg;base64,` prefix — the viewer prepends that prefix automatically), or `null` when no image is attached.
@@ -178,6 +186,34 @@ Resolution and pairing rules:
 - Readers (`policydiff diff --same-input`, `policydiff test`, and the browser viewer's **Same input** mode) use `episode.same_input` when present and fall back to `runs[0].alt_actions`, comparing only non-null frames (and requiring at least one non-null frame).
 - When `policydiff.artifacts.paired()` combines two independent single-run generic files, any `same_input` and per-run `alt_actions` fields are stripped because predictions from separate files cannot be verified as belonging to the paired policy.
 
+### 6.5 `clock_alignment` and `time_origin` (Time Origin Tracking)
+
+When runs are imported from timestamped logs (such as `policydiff tabular`), each run stores its original first timestamp in seconds as `run.time_origin` (omitted when `None` for backward compatibility).
+
+When two runs are paired, `episode.clock_alignment` records how their clocks were aligned:
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `mode` | `"relative" \| "shared"` | Yes | `"relative"` pairs runs starting from each run's first sample; `"shared"` resamples both runs onto their overlapping absolute time window. |
+| `origin_a` | `number` | Yes | Original start timestamp of run A, in seconds (finite). |
+| `origin_b` | `number` | Yes | Original start timestamp of run B, in seconds (finite). |
+| `offset_seconds` | `number` | Yes | `origin_b - origin_a` in seconds (finite). |
+| `overlap_start` | `number` | Optional (pair with `overlap_end`) | Start of the overlapping absolute time window `[max(t0_a, t0_b), min(t1_a, t1_b)]` in seconds. |
+| `overlap_end` | `number` | Optional (pair with `overlap_start`) | End of the overlapping absolute time window in seconds (`>= overlap_start`). |
+
+### 6.6 `resampling` (Per-Run Resampling Metadata)
+
+Written automatically by `policydiff.resample()`, `policydiff.align_pair()`, `policydiff tabular` (`--dt` / `--resample-irregular`), `lerobot()`, `ros2_mcap()`, and `merge_topic_streams()` whenever a run is resampled onto a uniform grid:
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `method` | `"linear" \| "zoh"` | Yes | Interpolation method used for continuous state and reward signals. |
+| `action_method` | `"linear" \| "zoh"` | Yes | Interpolation method used for action commands (default `"zoh"`). |
+| `target_dt` | `number` | Yes | Uniform sampling interval in seconds (`0.00001 <= target_dt <= 60`). |
+| `source_samples` | `integer` (`>= 2`) | Yes | Number of input samples before resampling. |
+| `output_samples` | `integer` (`>= 2`) | Yes | Number of output frames after resampling (must match `len(run.frames)`). |
+| `source_irregular` | `boolean` | Yes | `true` when the input timestamps failed the regularity check before resampling. |
+
 ---
 
 ## 7. Units, Coordinate, and Naming Conventions
@@ -197,8 +233,8 @@ Resolution and pairing rules:
 
 The bundled Hopper demo ([`policydiff/episodes.json`](../policydiff/episodes.json)) and `policydiff evaluate` use a specialized Hopper-v4 format identified by the **absence** of the `signals` key on the episode object.
 
-- Episode object fields: `seed` (integer), `dt` (number, `0.008` in Hopper-v4), `runs` (array of 1 or 2 runs), optional `format` (`1`), optional `task` (omitted in bundled data; defaults to `"Hopper"` in display/diff output), optional `timestamps` (`number[]`).
-- Run object fields: `name`, `source`, `outcome`, `score`, `frames`, optional `timestamps` (`number[]`).
+- Episode object fields: `seed` (integer), `dt` (number, `0.008` in Hopper-v4), `runs` (array of 1 or 2 runs), optional `format` (`1`), optional `task` (omitted in bundled data; defaults to `"Hopper"` in display/diff output), optional `timestamps` (`number[]`), optional `clock_alignment` (`ClockAlignment`).
+- Run object fields: `name`, `source`, `outcome`, `score`, `frames`, optional `has_rewards` (`boolean`), optional `timestamps` (`number[]`), optional `time_origin` (`number`), optional `resampling` (`Resampling`).
 - Each frame row has **exact length 35**:
 
 | Columns | Count | Type | Meaning |
@@ -274,6 +310,7 @@ New integrations should always emit the **generic format** rather than the legac
 - Exact length and tree ordering for `skeleton` (`-1 <= parents[i] < i`, `len(poses) == len(frames)`, `len(poses[t]) == len(parents)`).
 - Exact length, action width, finiteness, and mutual agreement for `same_input` and `alt_actions` (`len == len(frames)` and each non-null entry has length `len(signals[1])`).
 - Exact length, monotonicity, uniformity, and `dt` consistency for `timestamps`.
+- Finite numeric validation for `time_origin` and `clock_alignment` (rejecting booleans, non-finite values, invalid `mode`, partial overlap bounds, or `overlap_end < overlap_start`).
 
 ### Validating your recordings
 
@@ -294,3 +331,116 @@ print("Valid!")
 ```
 
 Third-party SDKs and converters can reuse the fixtures in `tests/fixtures/format/valid/` (all must pass) and `tests/fixtures/format/invalid/` (all must fail) as a conformance test suite.
+
+---
+
+## 11. Streaming Line-Delimited Format (`.pdrec.jsonl` / `.pdrec.jsonl.gz`)
+
+The streaming format stores **one single-run generic episode** as UTF-8, LF-terminated (`\n`) JSON Lines so writers can flush each frame incrementally to disk without buffering the entire rollout in memory.
+
+- **Canonical extensions**: `.pdrec.jsonl` (plain UTF-8) and `.pdrec.jsonl.gz` (gzip-compressed). Readers also accept `.jsonl` and `.jsonl.gz`.
+- **Strict JSON**: Every line MUST be a single valid JSON object containing **finite RFC 8259 numbers only** (`NaN`, `Infinity`, and `-Infinity` are forbidden on both write and read; Python writes with `json.dumps(..., allow_nan=False, separators=(",", ":"))`).
+- **Incremental flushing**: Writers emit line 1 (header) as soon as the signal schema is known, flush after each frame line, and write the optional summary line on clean shutdown. For `.pdrec.jsonl.gz`, flush with zlib `Z_SYNC_FLUSH` (followed by flushing the underlying file descriptor) so readers can read complete frames even before the gzip trailer is written.
+- **Blank lines**: Whitespace-only lines are ignored by readers.
+
+### 11.1 Record layout
+
+Each non-empty line is a JSON object discriminated by `"type"`:
+
+#### Line 1 — `header` (required)
+
+```json
+{"type":"header","format":1,"task":"Arm reach","seed":0,"dt":0.02,"signals":[["Joint 1 (rad)","Joint 2 (rad)"],["Motor 1 (Nm)","Motor 2 (Nm)"]],"run":{"name":"Hardware","source":"Hardware","outcome":"Recorded"}}
+```
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `type` | `"header"` | Yes | Record discriminator. Must appear only on the first non-empty line. |
+| `format` | `integer` (`1`) | Optional | Format version. Defaults to `1` when omitted; strict integer `1` required if present. |
+| `task` | `string` | Yes | Task or environment name. |
+| `seed` | `integer` | Yes | Integer seed (booleans rejected). |
+| `dt` | `number` | Yes | Fixed sampling interval in seconds: `0.00001 <= dt <= 60` (finite). |
+| `signals` | `[string[], string[]]` | Yes | Two non-empty groups `[state_signals, action_signals]` of unique, non-empty strings. |
+| `run` | `object` | Yes | Run metadata: required strings `name` and `source`, optional string `outcome` (defaults to `"Recorded"`). |
+| `has_rewards` | `boolean` | Optional | Optional hint indicating whether frames carry measured rewards (`false` for logs with placeholder `0.0` rewards). Validated as a boolean. `false` is carried into the loaded run as `has_rewards: false`, so `check`, `diff` and `test` report the episode as unscored instead of comparing placeholder zeros. |
+| *extra keys* | JSON value | Optional | Additional finite-JSON metadata keys (e.g. robot model or commit SHA) are permitted in the header and ignored when normalizing to the canonical `genericEpisode` schema. |
+
+#### Lines `2 .. N+1` — `frame` (at least 2 required)
+
+```json
+{"type":"frame","frame":[0.5,0.0,0.1,0.2,-0.1,null]}
+```
+
+With optional finite timestamp:
+
+```json
+{"type":"frame","frame":[0.5,0.0,0.1,0.2,-0.1,null],"timestamp":0.0}
+```
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `type` | `"frame"` | Yes | Record discriminator. |
+| `frame` | `Frame` | Yes | Generic frame row `[reward, *state, *action, image_b64_or_null]` with exact length `len(signals[0]) + len(signals[1]) + 2`. Numeric slots must be finite numbers (booleans/null rejected); last slot must be an ASCII base64 JPEG string (no `data:` prefix) or `null`. |
+| `timestamp` | `number` | Optional | Finite frame timestamp in seconds (booleans rejected). Must be present on either all frame lines or none; collected into `run.timestamps` on load. |
+
+#### Final line — `summary` (optional)
+
+```json
+{"type":"summary","outcome":"Time limit","score":1.5,"frames":2}
+```
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `type` | `"summary"` | Yes | Record discriminator. Must be the last non-empty line in the file; no records may follow it. |
+| `outcome` | `string` | Optional | Overrides `header.run.outcome`. |
+| `score` | `number` | Optional | Finite scalar return overriding `sum(f[0] for f in frames)`. |
+| `frames` | `integer` | Optional | Total frame count; must exactly equal the number of `frame` lines read. |
+
+When the `summary` line is absent (for example, while a writer is still running or after a crash), readers compute `score` as `sum(f[0] for f in frames)` and use `header.run.outcome` (defaulting to `"Recorded"`).
+
+### 11.2 Truncation recovery & corruption rules
+
+- **Truncated final line**: If the very last non-empty line is truncated UTF-8 or malformed JSON (for example, a process killed mid-write) and at least `2` valid frames were parsed before it, readers drop that partial line and recover the recording cleanly.
+- **Truncated gzip stream**: For `.pdrec.jsonl.gz` / `.jsonl.gz`, readers decompress line-by-line and keep all complete lines yielded before a trailing `EOFError` / `zlib.error` / `OSError`. If the gzip header itself is corrupt (no lines yielded) or fewer than `2` valid frames were parsed, loading fails with `ValueError`.
+- **Corrupt non-final lines**: Malformed JSON anywhere before the final non-empty line is always rejected with `ValueError`.
+- **Non-finite constants**: `NaN`, `Infinity`, and `-Infinity` are always rejected with `ValueError` on every line, including the final line.
+- **Semantic errors**: Missing or duplicate headers, unknown `type` values, unsupported `format` versions, wrong frame widths, mismatched `summary.frames`, inconsistent per-frame `timestamp` presence, records after `summary`, and files with fewer than `2` valid frames are always rejected.
+
+### 11.3 Python API and CLI conversion
+
+```python
+from policydiff import Run, StreamingRun, convert_jsonl, read_jsonl
+
+# Option 1: StreamingRun context manager
+with StreamingRun(
+    "hardware.pdrec.jsonl",
+    name="Policy A",
+    source="Hardware",
+    dt=0.02,
+    seed=0,
+    task="Pick",
+) as stream:
+    stream.log({"Joint 1 (rad)": 0.0}, {"Motor 1 (Nm)": 0.1}, reward=0.0, timestamp=0.0)
+    stream.log({"Joint 1 (rad)": 0.1}, {"Motor 1 (Nm)": 0.2}, reward=0.5, timestamp=0.02)
+
+# Option 2: open_stream() from an existing Run
+run = Run("Policy B", source="Hardware")
+with run.open_stream("hardware_b.pdrec.jsonl.gz", dt=0.02, seed=0, task="Pick") as stream:
+    stream.log({"Joint 1 (rad)": 0.0}, {"Motor 1 (Nm)": 0.12}, reward=0.0)
+    stream.log({"Joint 1 (rad)": 0.09}, {"Motor 1 (Nm)": 0.19}, reward=0.4)
+
+# Read directly (returns standard [episode] list)
+episodes = read_jsonl("hardware.pdrec.jsonl")
+```
+
+All CLI commands (`diff`, `doctor`, `test`, `compare`, `check`, `serve`, `export`, `export-site`) read `.pdrec.jsonl[.gz]` and `.jsonl[.gz]` transparently. Convert to standard `.json` or `.json.gz` with:
+
+```bash
+# Single-run streaming log -> compressed JSON
+policydiff convert hardware.pdrec.jsonl hardware.json.gz
+
+# Pair two single-run streaming logs -> paired compressed JSON
+policydiff convert baseline.pdrec.jsonl candidate.pdrec.jsonl.gz pair.json.gz
+```
+
+Conformance fixtures live in `tests/fixtures/format/valid/streaming_minimal.pdrec.jsonl` and `tests/fixtures/format/invalid/streaming_*.pdrec.jsonl`.

@@ -87,6 +87,45 @@ jobs:
           python tests/browser/test_browser.py
           python tests/browser/test_mesh_browser.py
 
+  notebook:
+    name: Quickstart notebook
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install base package and notebook runner
+        run: python -m pip install . nbformat nbclient nbconvert ipykernel
+      - name: Execute quickstart notebook (skipping gpu and colab-only cells)
+        run: |
+          python - <<'EOF'
+          import nbformat
+          from nbclient import NotebookClient
+
+          nb = nbformat.read("examples/quickstart.ipynb", as_version=4)
+          skip_tags = {"gpu", "colab-only"}
+          nb.cells = [
+              cell
+              for cell in nb.cells
+              if not (skip_tags & set(cell.get("metadata", {}).get("tags", [])))
+          ]
+          code_cells = [c for c in nb.cells if c.cell_type == "code"]
+          assert code_cells, "No executable code cells left after tag filtering"
+
+          client = NotebookClient(nb, timeout=180, kernel_name="python3")
+          client.execute()
+
+          for idx, cell in enumerate(code_cells):
+              assert cell.execution_count is not None, f"Code cell {idx} did not execute"
+              for output in cell.get("outputs", []):
+                  assert output.get("output_type") != "error", (
+                      f"Code cell {idx} failed: {output.get('ename')}: {output.get('evalue')}"
+                  )
+          print(f"Executed {len(code_cells)} code cells without errors (skipped: {sorted(skip_tags)})")
+          EOF
+
   build:
     name: Build and smoke-test wheel
     runs-on: ubuntu-latest
@@ -120,3 +159,182 @@ jobs:
         with:
           name: dist
           path: dist/
+
+  cpp-sdk:
+    name: C++17 SDK (CMake, validation, convert)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package with schema extra
+        run: python -m pip install '.[schema]'
+      - name: Build zero-dependency C++ SDK with CMake
+        run: |
+          cmake -S sdk/cpp -B /tmp/cpp-build-nozlib -DCMAKE_BUILD_TYPE=Release -DPOLICYDIFF_ENABLE_ZLIB=OFF
+          cmake --build /tmp/cpp-build-nozlib --config Release
+          /tmp/cpp-build-nozlib/policydiff_example /tmp/baseline.pdrec.jsonl baseline
+          /tmp/cpp-build-nozlib/policydiff_example /tmp/candidate.pdrec.jsonl candidate
+      - name: Build C++ SDK with zlib gzip support
+        run: |
+          if ! dpkg -s zlib1g-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y zlib1g-dev
+          fi
+          cmake -S sdk/cpp -B /tmp/cpp-build-zlib -DCMAKE_BUILD_TYPE=Release -DPOLICYDIFF_ENABLE_ZLIB=ON
+          cmake --build /tmp/cpp-build-zlib --config Release
+          /tmp/cpp-build-zlib/policydiff_example /tmp/candidate.pdrec.jsonl.gz candidate --with-jpeg
+      - name: Validate outputs against format fixtures, schema, and CLI
+        run: |
+          python -c '
+          import json
+          from pathlib import Path
+          import jsonschema
+          from policydiff import artifacts, recorder
+
+          schema = json.loads(Path("docs/format.schema.json").read_text(encoding="utf8"))
+          validator = jsonschema.Draft202012Validator(schema)
+
+          fixture = recorder.read_jsonl("tests/fixtures/format/valid/streaming_minimal.pdrec.jsonl")
+          artifacts.validate(fixture)
+          validator.validate(fixture)
+
+          for path in ("/tmp/baseline.pdrec.jsonl", "/tmp/candidate.pdrec.jsonl", "/tmp/candidate.pdrec.jsonl.gz"):
+              data = recorder.read_jsonl(path)
+              artifacts.validate(data)
+              validator.validate(data)
+          print("All C++ SDK outputs and conformance fixtures validated!")
+          '
+          policydiff convert /tmp/baseline.pdrec.jsonl /tmp/baseline.json.gz
+          policydiff convert /tmp/baseline.pdrec.jsonl /tmp/candidate.pdrec.jsonl.gz /tmp/pair.json.gz
+          policydiff diff /tmp/pair.json.gz --stat
+          policydiff compare /tmp/pair.json.gz --html /tmp/compare.html
+          test -s /tmp/compare.html
+      - name: Run C++ SDK unit tests
+        run: python -m unittest tests/test_cpp_sdk.py -v
+
+  ros2-recorder:
+    name: ROS 2 recorder (ros:jazzy)
+    runs-on: ubuntu-latest
+    container: ros:jazzy
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build policydiff_ros with colcon
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v colcon >/dev/null 2>&1; then
+            apt-get update
+            apt-get install -y --no-install-recommends python3-colcon-common-extensions
+          fi
+          mkdir -p /tmp/ros2_ws/src
+          ln -s "$GITHUB_WORKSPACE/sdk/ros2/policydiff_ros" /tmp/ros2_ws/src/policydiff_ros
+          # ROS setup scripts read unset variables, so relax -u while sourcing.
+          set +u
+          source /opt/ros/jazzy/setup.bash
+          set -u
+          cd /tmp/ros2_ws
+          colcon build --packages-select policydiff_ros
+      - name: Run ROS 2 launch and recording smoke test
+        shell: bash
+        run: |
+          set -euo pipefail
+          # ROS setup scripts read unset variables, so relax -u while sourcing.
+          set +u
+          source /opt/ros/jazzy/setup.bash
+          source /tmp/ros2_ws/install/setup.bash
+          set -u
+          python3 - <<'PY' &
+          import math, time
+          import rclpy
+          from rclpy.node import Node
+          from sensor_msgs.msg import JointState
+          from std_msgs.msg import Float64MultiArray
+
+          class Pub(Node):
+              def __init__(self):
+                  super().__init__("ci_dummy_pub")
+                  self.js_pub = self.create_publisher(JointState, "/joint_states", 10)
+                  self.cmd_pub = self.create_publisher(Float64MultiArray, "/cmd", 10)
+                  self.i = 0
+                  self.timer = self.create_timer(0.02, self.publish)
+
+              def publish(self):
+                  t = self.i * 0.02
+                  js = JointState()
+                  js.name = ["j1", "j2"]
+                  js.position = [math.sin(t), math.cos(t)]
+                  cmd = Float64MultiArray()
+                  cmd.data = [0.5 * math.sin(t), -0.25 * math.cos(t)]
+                  self.js_pub.publish(js)
+                  self.cmd_pub.publish(cmd)
+                  self.i += 1
+
+          rclpy.init()
+          node = Pub()
+          try:
+              rclpy.spin(node)
+          except KeyboardInterrupt:
+              pass
+          finally:
+              node.destroy_node()
+              if rclpy.ok():
+                  rclpy.shutdown()
+          PY
+          PUB_PID=$!
+          trap 'kill "$PUB_PID" 2>/dev/null || true' EXIT
+          sleep 1
+          timeout 30 ros2 run policydiff_ros record \
+            --state /joint_states:position \
+            --action /cmd:data \
+            --rate 50 \
+            --max-frames 10 \
+            --task "CI" \
+            --name "Jazzy" \
+            -o /tmp/ci_run.pdrec.jsonl
+          timeout 30 ros2 run policydiff_ros record \
+            --state /joint_states:position \
+            --action /cmd:data \
+            --rate 50 \
+            --no-autostart \
+            --task "CI-Service" \
+            --name "Jazzy-Srv" \
+            -o /tmp/ci_srv.pdrec.jsonl &
+          REC_PID=$!
+          for i in $(seq 1 30); do
+            ros2 service list 2>/dev/null | grep -q "/policydiff_recorder/start" && break
+            sleep 0.2
+          done
+          ros2 service call /policydiff_recorder/start std_srvs/srv/Trigger "{}"
+          sleep 0.5
+          ros2 service call /policydiff_recorder/stop std_srvs/srv/Trigger "{}"
+          kill -INT "$REC_PID" 2>/dev/null || true
+          wait "$REC_PID" || true
+          PYTHONPATH="$GITHUB_WORKSPACE" python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from policydiff.artifacts import validate
+          from policydiff.recorder import convert_jsonl, read_jsonl
+
+          for path, expected_frames in (
+              ("/tmp/ci_run.pdrec.jsonl", 10),
+              ("/tmp/ci_srv.pdrec.jsonl", None),
+          ):
+              lines = [json.loads(line) for line in Path(path).read_text(encoding="utf8").splitlines() if line.strip()]
+              assert lines[0]["type"] == "header", lines[0]
+              assert lines[-1]["type"] == "summary", lines[-1]
+              episodes = read_jsonl(path)
+              validate(episodes)
+              frames = episodes[0]["runs"][0]["frames"]
+              if expected_frames is not None:
+                  assert len(frames) == expected_frames, len(frames)
+              else:
+                  assert len(frames) >= 2, len(frames)
+              assert episodes[0]["signals"] == [["j1", "j2"], ["cmd[0]", "cmd[1]"]], episodes[0]["signals"]
+              out = path.replace(".pdrec.jsonl", ".json.gz")
+              convert_jsonl(path, out)
+              assert Path(out).stat().st_size > 0
+              print(f"Validated {path}: {len(frames)} frames -> {out}")
+          PY

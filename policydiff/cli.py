@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .artifacts import check, read_json
+from .artifacts import check, episode_has_rewards, read_json
 from .geometry import bind_recordings
 
 ROOT = Path(__file__).parent
@@ -91,14 +91,24 @@ def report(path=None, tolerance=0):
     result = []
     for ep in read(path):
         a, b = ep["runs"]
-        delta = score_delta(a["score"], b["score"])
+        scored = episode_has_rewards(ep)
+        if scored:
+            delta = score_delta(a["score"], b["score"])
+            regression = delta < -tolerance
+            status = "regression" if regression else "pass"
+        else:
+            delta = None
+            regression = False
+            status = "unscored"
         result.append(
             {
                 "seed": ep["seed"],
                 "baseline": a["name"],
                 "candidate": b["name"],
+                "scored": scored,
                 "delta": delta,
-                "regression": delta < -tolerance,
+                "regression": regression,
+                "status": status,
                 "duration_delta": round(
                     (len(b["frames"]) - len(a["frames"])) * ep["dt"], 8
                 ),
@@ -175,14 +185,12 @@ def render_comparison(inputs, *, classic=False):
         if signal:
             _, name, column = signal
             runs = episode["runs"]
-            common = min(len(run["frames"]) for run in runs)
             values = [[row[column] for row in run["frames"]] for run in runs]
             events = detect(values, episode["dt"], name)
             episode["gripperEvents"] = [
                 {"row": event["row"], "run": i, "label": event["label"], "column": column}
                 for i, switches in enumerate(events)
                 for event in switches
-                if event["row"] < common
             ]
     payload = json.dumps(episodes, allow_nan=False, separators=(",", ":")).replace(
         "<", r"\u003c"
@@ -371,9 +379,10 @@ def main():
         "--version", action="version", version=f"%(prog)s {get_version()}"
     )
     cmd = parser.add_subparsers(dest="command")
-    from . import diff, parity
+    from . import diff, importer, parity
 
     diff.register(cmd)
+    importer.register(cmd)
     parity.register(cmd)
     compare = cmd.add_parser("compare", help="Explore paired recordings in the React viewer")
     compare.add_argument("inputs", nargs="*", type=Path)
@@ -402,7 +411,7 @@ def main():
         target.add_argument(
             "--model",
             type=Path,
-            help="Local MJCF/URDF/xacro/SDF with joint names matching state columns",
+            help="Local MJCF/URDF/xacro/SDF/USD with joint names matching state columns",
         )
         target.add_argument(
             "--action-unit", help="Unit of corresponding named joint commands"
@@ -421,7 +430,7 @@ def main():
             metavar="NAME:=VALUE",
             help="Argument for a .xacro model",
         )
-    check = cmd.add_parser("check", help="Exit 1 for paired reward regressions")
+    check = cmd.add_parser("check", help="Exit 1 for paired reward regressions, 2 for unscored episodes")
     check.add_argument("file", nargs="?")
     check.add_argument("--tolerance", type=float, default=0)
     sim = cmd.add_parser("evaluate", help="Run the two pinned Hopper actors")
@@ -463,6 +472,16 @@ def main():
     pg.add_argument("--names", nargs=2, default=None, metavar=("A", "B"))
     pg.add_argument("--observations", action="store_true", help="Also record observations")
     pg.add_argument("--no-model", action="store_true", help="Skip 3D geometry")
+    conv = cmd.add_parser(
+        "convert",
+        help="Convert streaming .pdrec.jsonl[.gz] recording(s) to .json or .json.gz",
+    )
+    conv.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        help="Input recording and output JSON(.gz), or two inputs and output JSON(.gz)",
+    )
     tab = cmd.add_parser(
         "tabular", help="Convert CSV or Parquet logs to PolicyDiff JSON"
     )
@@ -501,7 +520,48 @@ def main():
     tab.add_argument(
         "--resample-irregular",
         action="store_true",
-        help="Resample irregular timestamps onto a uniform interval",
+        help="Resample irregular timestamps onto a uniform interval (shared A+B median grid when pairing two inputs)",
+    )
+    tab.add_argument(
+        "--time-unit",
+        choices=["s", "ms", "us", "ns"],
+        default="s",
+        help="Timestamp column unit (default: s)",
+    )
+    tab.add_argument(
+        "--fps",
+        type=float,
+        help="Nominal sampling rate in Hz; snaps near-matching dt to 1/fps",
+    )
+    tab.add_argument(
+        "--dt-tol",
+        type=float,
+        help="Relative tolerance for dt matching and 1/fps snapping (default: 1e-5, abs_tol=min(1e-9, dt_tol))",
+    )
+    tab.add_argument(
+        "--nan-policy",
+        choices=["error", "drop", "ffill"],
+        default=None,
+        help="How to handle non-finite values in numeric columns (default: error)",
+    )
+    tab.add_argument(
+        "--drop-nan",
+        action="store_true",
+        help="Shorthand for --nan-policy drop",
+    )
+    tab.add_argument(
+        "--ffill-nan",
+        action="store_true",
+        help="Shorthand for --nan-policy ffill (forward-fill within each episode)",
+    )
+    tab.add_argument(
+        "--clock",
+        choices=["relative", "shared"],
+        default="relative",
+        help=(
+            "Clock alignment when pairing two inputs: 'relative' pairs from each run's "
+            "first sample (default), 'shared' aligns onto the overlapping absolute time window"
+        ),
     )
     tab.add_argument(
         "--format",
@@ -566,12 +626,37 @@ def main():
             return 0
         if args.command in ("diff", "doctor", "test"):
             return diff.run(args)
+        if args.command == "import":
+            return importer.run(args)
         if args.command == "replay":
             return replay_command(args)
         if args.command == "parity":
             return parity.run(args)
+        if args.command == "convert":
+            from .recorder import convert_jsonl
+
+            if len(args.paths) not in (2, 3):
+                parser.error(
+                    "Provide <input> <output> or <input_a> <input_b> <output>"
+                )
+            sources, out_path = args.paths[:-1], args.paths[-1]
+            episodes = convert_jsonl(sources, out_path)
+            if len(sources) == 2:
+                print(
+                    f"Wrote {out_path} ({len(episodes)} paired episode(s)). "
+                    f"Open it with: policydiff compare {out_path}"
+                )
+            else:
+                total_frames = sum(
+                    len(r["frames"]) for ep in episodes for r in ep["runs"]
+                )
+                print(
+                    f"Wrote {out_path} ({len(episodes)} episode(s), {total_frames} frame(s))."
+                )
+            return 0
         if args.command == "tabular":
-            from .tabular import convert_tabular
+            import warnings as _warnings
+            from .tabular import convert_tabular, format_clock_alignment
 
             if args.output is not None:
                 sources, out_path = args.paths, args.output
@@ -583,28 +668,62 @@ def main():
                         "Provide <input> <output> or <input_a> <input_b> <output> (or pass -o/--output)"
                     )
                 sources, out_path = args.paths[:-1], args.paths[-1]
-            episodes = convert_tabular(
-                sources,
-                out_path,
-                time=args.time,
-                state=args.state,
-                action=args.action,
-                reward=args.reward,
-                episode=args.episode,
-                seed=args.seed,
-                dt=args.dt,
-                resample_irregular=args.resample_irregular,
-                format=args.format,
-                delimiter=args.delimiter,
-                task=args.task,
-                names=args.names,
-                source=args.source,
-            )
+            ingestion_warnings = []
+            with _warnings.catch_warnings():
+                _warnings.simplefilter("ignore")
+                episodes = convert_tabular(
+                    sources,
+                    out_path,
+                    time=args.time,
+                    state=args.state,
+                    action=args.action,
+                    reward=args.reward,
+                    episode=args.episode,
+                    seed=args.seed,
+                    dt=args.dt,
+                    resample_irregular=args.resample_irregular,
+                    format=args.format,
+                    delimiter=args.delimiter,
+                    task=args.task,
+                    names=args.names,
+                    source=args.source,
+                    time_unit=args.time_unit,
+                    fps=args.fps,
+                    dt_tol=args.dt_tol,
+                    nan_policy=args.nan_policy,
+                    drop_nan=args.drop_nan,
+                    ffill_nan=args.ffill_nan,
+                    warnings_out=ingestion_warnings,
+                    clock=args.clock,
+                )
+            for item in ingestion_warnings:
+                print(f"warning [{item['code']}]: {item['message']}", file=sys.stderr)
             if len(sources) == 2:
                 print(
                     f"Wrote {out_path} ({len(episodes)} paired episode(s)). "
                     f"Open it with: policydiff serve {out_path}"
                 )
+                for ep in episodes:
+                    ca = ep.get("clock_alignment")
+                    if ca is not None:
+                        summary = format_clock_alignment(ca)
+                        print(f"  seed {ep['seed']}: {summary}")
+                        if ca["mode"] == "relative" and ca["offset_seconds"] != 0:
+                            print(
+                                f"WARNING: seed {ep['seed']} paired with --clock relative despite "
+                                f"differing start times ({ca['origin_a']:.7g} s vs {ca['origin_b']:.7g} s, "
+                                f"offset {ca['offset_seconds']:+.7g} s). "
+                                "Pass --clock shared to align on overlapping wall time.",
+                                file=sys.stderr,
+                            )
+                    else:
+                        t0_a = ep["runs"][0].get("time_origin")
+                        t0_b = ep["runs"][1].get("time_origin")
+                        if t0_a is not None and t0_b is not None:
+                            print(
+                                f"  seed {ep['seed']}: clock {args.clock}: "
+                                f"start {t0_a:.7g} s vs {t0_b:.7g} s (offset 0 s)"
+                            )
             else:
                 print(f"Wrote {out_path} ({len(episodes)} episode(s)).")
             return 0
@@ -638,6 +757,15 @@ def main():
         if args.command == "check":
             rows = report(args.file, args.tolerance)
             print(json.dumps(rows, indent=2, allow_nan=False))
+            unscored = [r for r in rows if not r["scored"]]
+            if unscored:
+                seeds = ", ".join(str(r["seed"]) for r in unscored)
+                print(
+                    f"Unscored episode(s) missing rewards (seed(s): {seeds}); "
+                    "cannot run reward regression check. Re-import with --reward or use `policydiff diff`.",
+                    file=sys.stderr,
+                )
+                return 1 if any(r["regression"] for r in rows) else 2
             return int(any(r["regression"] for r in rows))
         if args.command == "vla":
             from .vla import compare

@@ -24,6 +24,26 @@ policydiff serve pair.json
 - **Size**. Frames are JPEGs embedded in the JSON, about 10 KB each at the default `--image-size 224`. Use `--image-size 0` to skip them or `--max-steps` to cut episodes short.
 - **Scope**. These are arm-and-gripper manipulation policies with camera and language input. They cannot drive a different robot than the one they were trained on. Treat a handful of episodes as a demo, not a benchmark: success rates need many episodes per task.
 
+## Import recordings with the CLI
+
+Convert one recording (paired or single-run) or pair two recordings directly from the command line without writing Python. `policydiff import` auto-detects each input's format through the adapter registry, prints what it detected, checks compatibility with `check()` / `check_pair()`, and guarantees the output passes `validate()`.
+
+```bash
+policydiff import run_a.mcap run_b.mcap -o pair.json.gz
+policydiff import run_a.mcap run_b.mcap -o pair.json.gz --robot arm.urdf --save-map policydiff-map.yaml
+policydiff import run_a.mcap run_b.mcap -o pair.json.gz --map policydiff-map.yaml
+policydiff import run_a.mcap run_b.mcap -o pair.json.gz --dt 0.05 --yes
+policydiff import lerobot_dir -o ep0.json.gz --episode 0
+policydiff import run_a.csv run_b.parquet -o pair.json.gz --names Baseline Candidate --yes
+```
+
+- **Formats**. Auto-detects `native` (`.json`, `.json.gz`), `lerobot` (parquet shards and v2/v3 dataset directories), `ros2_mcap` (`.mcap`), `rosbag` (`.bag`, `.db3`, ROS 2 bag dirs), `hdf5` (`.h5`, `.hdf5`), and `tabular` (`.csv`, `.tsv`, non-LeRobot `.parquet`). Override with `--adapter NAME` when needed.
+- **Interactive fixes**. When stdin is a TTY (and neither `--yes`, `--non-interactive`, nor a fully-resolving `--map` skips prompts), `policydiff import` walks through each issue using stdlib prompts: resampling rate mismatches and irregular timestamps to a shared `dt`, confirming or overriding `(task, seed)` pairing, converting mismatched units, fuzzy-renaming mismatched signals with `difflib.get_close_matches()`, reordering B's signals to match A, prompting for missing units, and estimating clock lag with `tracking()` before offering to trim the leading offset. Pass `--robot PATH` (URDF, or MJCF/xacro/SDF with `.[sim]`) to check state signal names against movable robot joints during the walkthrough.
+- **Saved mapping files**. At the end of an interactive session (or whenever `--save-map PATH` is supplied), choices are saved to `policydiff-map.yaml` (when PyYAML is installed) or `policydiff-map.json` (dependency-free fallback). Re-run with `--map PATH` to replay `state`/`action` selection, `renames`, `units`, `dt`, `reorder`, `lag_trim`, `task`, and `seed` deterministically with no prompts.
+- **Safety checks and CI**. Non-TTY stdin (and `--non-interactive`) never prompts. If unresolved issues remain (such as `dt_mismatch`, `irregular_timestamps`, `signal_order_mismatch`, `signal_name_mismatch`, or `unmatched_episode_key`), `policydiff import` prints each issue with its code, location, message, and fix suggestion and exits with code `2` without writing output. Pass `--yes` to apply safe automatic fixes only (resampling and unambiguous signal reordering); ambiguous name mismatches, pairing mismatches, and unfixable errors still exit `2`.
+
+The Python adapter APIs below remain available for custom pipelines.
+
 ## Optional integrations
 
 Install extras from the checkout as needed.
@@ -39,10 +59,11 @@ policydiff serve skeleton.json
 - **MuJoCo**. Drag either 3D view in the skeleton example to orbit both. `policydiff.adapters.skeleton(run, model_path, qpos)` takes MJCF or MuJoCo-compatible URDF and one full qpos vector per frame in the compiled model order. It draws body origins and parent links, centered on the first body. Fixed links may be fused by MuJoCo. This view omits meshes. The original Hopper overlay and same-input mode use the specialized demo format.
 - **MuJoCo Playground and MJX**. See [MuJoCo Playground and MJX](#mujoco-playground-and-mjx) below.
 - **Gymnasium and Stable-Baselines3**. Install `python -m pip install '.[sb3]'`. Use `from policydiff.adapters import sb3` then `a = sb3('baseline.zip', 'ppo', env, 'Baseline', seed=42)`, or wrap checkpoints with `policydiff.SB3Runner(path, 'ppo')` for `record_gym` and `evaluate_runners`. Repeat for B and call save with the environment control interval. Only load trusted checkpoints. Supports PPO, SAC and TD3 for flat Box observations and actions with deterministic predictions. Supply the same preprocessing and wrappers used during training. For other actors use `policydiff.record_gym(env, predict, name, seed)` or `policydiff.record_vector_gym(vec_env, predict, name, seeds)` for vector environments.
-- **LeRobot and ROS 2**. Install `python -m pip install '.[logs]'`. Use `from policydiff.adapters import lerobot, lerobot_episodes, ros2_mcap, ros2_mcap_topics`. Pass either a single parquet shard (`a, dt = lerobot('part.parquet', 0, 'A')`) or a LeRobot v2/v3 dataset root directory containing `meta/info.json` and `data/chunk-*/*.parquet` (`a, dt = lerobot('dataset_dir', 0, 'A')`). Dataset directories support v2 per-episode shards (`episode_XXXXXX.parquet`, `meta/episodes.jsonl`), v3 multi-episode shards (`file-XXX.parquet`, `meta/episodes/**/*.parquet` or `meta/episodes.jsonl`), episodes spanning multiple shards, signal names from `meta/info.json`, and `fps` interval fallback when timestamps are absent. Call `lerobot_episodes(path)` to list sorted episode indices. Or call `a, dt = ros2_mcap('a.mcap', 'A')` for CDR JointState data on `/joint_states` with position and effort arrays (effort is a measured signal displayed in Actions, not a command), or pass `state` and `action` topic mappings for multi-topic MCAP logs — see [ROS 2 MCAP topics](#ros-2-mcap-topics) below. Neither adapter decodes videos. Use two matching runs and verify intervals and time origins before saving.
+- **LeRobot and ROS 2**. Install `python -m pip install '.[logs]'` for parquet shards and ROS 2 MCAP logs. For Hugging Face Hub datasets and video decoding, install `'.[hub]'`, `'.[video]'`, or the combined `'.[lerobot]'` extra (`pyarrow`, `huggingface-hub`, `av`, `pillow`). Use `from policydiff.adapters import lerobot, lerobot_episodes, pair_lerobot, ros2_mcap, ros2_mcap_topics`. Pass a single parquet shard (`a, dt = lerobot('part.parquet', 0, 'A')`), a LeRobot v2/v3 dataset root directory containing `meta/info.json` and `data/chunk-*/*.parquet` (`a, dt = lerobot('dataset_dir', 0, 'A')`), or a Hugging Face dataset repo ID (`a, dt = lerobot('lerobot/aloha_sim_insertion_human', 0, 'A', revision=None, cache_dir=None)`). For Hub repos, only `meta/info.json`, episode index metadata, the single matching parquet shard (plus continuation shards if an episode spans files), and — only when `decode_video=True` — the matching camera MP4 are downloaded via `huggingface_hub`. Dataset directories and Hub repos support v2 per-episode shards (`episode_XXXXXX.parquet`, `meta/episodes.jsonl`), v3 multi-episode shards (`file-XXX.parquet`, `meta/episodes/**/*.parquet` or `meta/episodes.jsonl`), episodes spanning multiple shards, signal names from `meta/info.json`, and `fps` interval fallback when timestamps are absent. Video decoding is off by default (`decode_video=False`); pass `decode_video=True, camera=None, image_size=224` (use `image_size=0` to skip) to decode `observation.images.*` frames via PyAV (falling back to `torchvision.io.read_video`), slice v3 multi-episode videos using `from_timestamp`/`to_timestamp`, and embed aspect-preserving downscaled JPEGs per frame. `episode_index` is preserved as `run.seed` so two datasets pair episode by episode; call `pair_lerobot(ds_a, ds_b, episode_index, names=('A', 'B'))` to build a validated paired episode dict with `seed=int(episode_index)`. Call `lerobot_episodes(path)` to list sorted episode indices. Or call `a, dt = ros2_mcap('a.mcap', 'A')` for CDR JointState data on `/joint_states` with position and effort arrays (effort is a measured signal displayed in Actions, not a command), or pass `state` and `action` topic mappings for multi-topic MCAP logs — see [ROS 2 MCAP topics](#ros-2-mcap-topics) below. `ros2_mcap` does not decode videos. Use two matching runs and verify intervals and time origins before saving.
 - **ROS 1 `.bag` and ROS 2 `.db3` bags**. Install `python -m pip install '.[ros]'` (no ROS installation required). Use `from policydiff.adapters import rosbag` (or the `ros1_bag` and `ros2_db3` aliases). Call `a, dt = rosbag('run.bag', 'A')` on a ROS 1 `.bag` file, a ROS 2 sqlite3 bag directory, or a `.db3` file to read `sensor_msgs/msg/JointState` messages on `/joint_states` (or another `topic`). Positions map to state signals and efforts map to `<joint> effort` action signals, matching `ros2_mcap`; pass `action='velocity'` or `action='auto'` when effort is absent. Verify matching signal schemas, intervals, and time origins before saving; irregular logs need external resampling.
 - **HDF5 datasets (robomimic, ALOHA, LIBERO)**. Install `python -m pip install '.[hdf5]'`. Use `from policydiff.adapters import hdf5, hdf5_episodes`. `hdf5_episodes('demos.hdf5')` lists available episodes (`demo_0`, `demo_1`, ... for robomimic/LIBERO; `/` for single-episode ALOHA files). Call `a, dt = hdf5('demos.hdf5', 'A', demo='demo_0')` to auto-detect robomimic/LIBERO (`data/demo_<N>/obs/*`, `actions`, optional `rewards`, inferring `dt` from `data.attrs["env_args"]` `control_freq`) or ALOHA (`/observations/qpos`, optional `qvel`/`effort`, `/action`, optional `/rewards`, using `dt` or file `dt`/`fps` attributes). Camera/uint8 image tensors are skipped automatically; only numeric 1D/2D low-dim vectors are loaded. Pass `obs_keys`, `action_key`, or `dt` to filter signals or override defaults, then save matching runs with `policydiff.save`.
-- **Isaac Lab**. Call `policydiff.adapters.isaac_sample(run, env, actions, index=0)` for one environment or `policydiff.adapters.isaac_batch_sample(recorder, env, actions, rewards=..., dones=..., robot='robot')` with a `BatchedRecorder` before stepping a batched scene with a robot articulation. Pass `indices=...` to record a subset of environments. These hooks expect `joint_names` and `joint_pos` and have not been verified on an Isaac installation. For exported policies, see [TorchScript policies](comparison.md#torchscript-policies).
+- **Isaac Lab and USD robot descriptions**. Install `python -m pip install '.[usd]'` for full OpenUSD support (via `usd-core` / `pxr`), including binary `.usd`/`.usdc` stages, composition arcs, and `UsdPhysics` articulations. Standard ASCII `.usda` files also work without `usd-core` via a built-in fallback parser. Pass `.usd`, `.usda`, or `.usdc` files directly to `policydiff.load_model()`, `policydiff.attach_model()`, `policydiff.geometry.bind_recordings()`, or `--model robot.usd` on `policydiff serve`, `export`, and `export-site`. Supported schemas include `ArticulationRootAPI`, `RigidBodyAPI`, `PhysicsRevoluteJoint` (converting degree limits to radians), `PhysicsPrismaticJoint`, `PhysicsFixedJoint`, `PhysicsSphericalJoint`, `Mesh` (triangulated into OBJ), `Cube`, `Sphere`, `Cylinder`, `Capsule`, `xformOp` transforms, and `primvars:displayColor`. For runtime recording hooks, call `policydiff.adapters.isaac_sample(run, env, actions, index=0)` for one environment or `policydiff.adapters.isaac_batch_sample(recorder, env, actions, rewards=..., dones=..., robot='robot')` with a `BatchedRecorder` before stepping a batched scene with a robot articulation. Pass `indices=...` to record a subset of environments. These hooks expect `joint_names` and `joint_pos` and have not been verified on an Isaac installation. For exported policies, see [TorchScript policies](comparison.md#torchscript-policies).
+- **ManiSkill (SAPIEN)**. See [ManiSkill (SAPIEN)](#maniskill-sapien) below for single-environment and batched rollout recording, TCP pose capture, and URDF geometry attachment.
 - **PyBullet and Genesis**. See [PyBullet and Genesis](#pybullet-and-genesis) below.
 - **Sim-to-real**. See [Sim-to-real replay](#sim-to-real-replay) below to replay a hardware recording's commands in MuJoCo and measure the gap. `policydiff diff pair.json --lag` estimates B's delay behind A on every state signal. In Python, `policydiff.adapters.tracking(a, b, 'Joint 1 (rad)', dt, max_shift=20)` does the same for one signal on `Run` objects, or on runs loaded from a saved file with `signals=episode['signals']`. These estimates search whole-sample shifts on a fixed interior window. Periodic signals can have ambiguous matches. The estimate alone does not identify the cause of a delay.
 
@@ -101,6 +122,54 @@ Supported ROS 2 message types:
 - **Field specs and mappings**. Pass a string (`"/odom:pose.position"`), a list of strings/dicts, a topic-keyed dict (`{"/joint_states": ["position", "velocity"], "/odom": "pose.position"}`), a prefix-keyed dict (`{"ft": "/wrench:force"}`), or a structured dict with `topic` plus optional `field`, `prefix`, `names` (for multi-arrays), `joints` (for `JointState`/`JointTrajectory`), `frames` (for `TFMessage`), and `point_index` (for `JointTrajectory`).
 - **Clock synchronization**. With `rate_hz=None`, frames sample on `clock_topic` (default: the first `state` topic) using latest-value hold for all other topics, starting once every mapped topic has published; the reference clock must be regular. Pass `rate_hz` (for example `rate_hz=50`) to resample irregular or multi-rate streams onto a fixed `1 / rate_hz` grid with latest-value hold.
 
+### ROS 2 live recorder node (`policydiff_ros`)
+
+Record live ROS 2 topics directly to the streaming [`.pdrec.jsonl` / `.pdrec.jsonl.gz`](format.md#11-streaming-line-delimited-format-pdrecjsonl--pdrecjsonlgz) format without writing glue code. The package lives under `sdk/ros2/policydiff_ros/` as an `ament_python` package and keeps the base `policydiff` install dependency-free.
+
+```bash
+# Build in your ROS 2 workspace (tested on Jazzy)
+mkdir -p ~/ros2_ws/src
+ln -s /path/to/policydiff/sdk/ros2/policydiff_ros ~/ros2_ws/src/policydiff_ros
+cd ~/ros2_ws && colcon build --packages-select policydiff_ros
+source install/setup.bash
+
+# Record immediately with autostart (default)
+ros2 run policydiff_ros record \
+    --state /joint_states:position \
+    --action /cmd:data \
+    --rate 50 \
+    --task "Pick" --name "Hardware-A" \
+    -o run.pdrec.jsonl
+
+# Gzip-compressed streaming output (flushed with Z_SYNC_FLUSH)
+ros2 run policydiff_ros record \
+    --state /joint_states:position \
+    --state /odom:pose.position \
+    --action /cmd:data \
+    --reward /reward:data \
+    --rate 50 \
+    -o run.pdrec.jsonl.gz
+```
+
+- **Field-spec syntax**. `--state` and `--action` are repeatable and reuse the same `topic` / `topic:field` syntax as [`ros2_mcap_topics`](#ros-2-mcap-topics) (for example `/joint_states:position`, `/odom:pose.position`, `/tf:ee_link.translation`, `/wrench:force`, `/cmd:data[0:2]`). Optional `--reward` records a scalar reward topic (such as `std_msgs/msg/Float64` or `Float32`, or a single-element `topic:field` spec).
+- **Topic discovery and clock**. Message types are discovered automatically from the ROS graph (or supplied upfront via repeatable `--topic-type /topic=pkg/msg/Type`). Incoming messages are merged onto a fixed `1 / --rate` timer using latest-value hold; recording starts emitting frames once every state and action topic has published at least one valid message.
+- **Start/stop services**. Pass `--no-autostart` (or `--wait-for-service`) to idle until triggered over `std_srvs/srv/Trigger`:
+
+```bash
+ros2 run policydiff_ros record \
+    --state /joint_states:position \
+    --action /cmd:data \
+    --rate 50 --no-autostart -o run.pdrec.jsonl
+
+# In another terminal:
+ros2 service call /policydiff_recorder/start std_srvs/srv/Trigger "{}"
+ros2 service call /policydiff_recorder/stop std_srvs/srv/Trigger "{}"
+```
+
+`~/stop` (or `Ctrl-C` / `--max-frames N`) flushes any pending frames, writes the trailing `summary` line, and closes the file so it is immediately ready for `policydiff convert`, `policydiff diff`, and `policydiff compare`.
+
+- **Standalone Python core**. `policydiff_ros.recorder_core.TopicRecorder` has zero `rclpy` dependency, so it can be embedded in simulators or unit tests directly. When `policydiff` is installed in the same Python environment, it reuses `policydiff.ros_topics` and `policydiff.recorder.StreamingRun` directly.
+
 ## MuJoCo Playground and MJX
 
 Compare two Brax checkpoints in any [MuJoCo Playground](https://github.com/google-deepmind/mujoco_playground) environment. Playground needs MuJoCo 3.6 or later, so install it in a separate environment from the `sim` extra, which pins MuJoCo 3.3.7 for the bundled Hopper demo.
@@ -134,6 +203,95 @@ runs = playground(env, a, "PPO", seeds=range(8))   # one Run per seed
 ```
 
 MJX must be the same release as MuJoCo, so with the `sim` extra install `'.[sim,mjx]' mujoco-mjx==3.3.7`. For a plain MJX model without Playground, `policydiff.mjx.mjx_rollout(mj_model, policy, name, seeds, steps=..., substeps=...)` calls `policy(mjx_data, key)` for the control vector, starts from keyframe 0 (or qpos0), records reward as zero and uses `mj_model.opt.timestep * substeps` as the interval. `compare_playground` accepts any object with `reset(key)`, `step(state, action)`, `mj_model` and `dt`, and a state with `data`, `obs`, `reward` and `done`.
+
+## ManiSkill (SAPIEN)
+
+Record single or vectorized [ManiSkill](https://github.com/haosulab/ManiSkill) manipulation rollouts, including active joint positions and velocities, end-effector TCP pose, actions, rewards, optional RGB camera frames, and compiled URDF robot geometry for 3D replay.
+
+```bash
+python -m pip install '.[maniskill]'
+# Add '.[urdf,sim]' (or mujoco) to compile and attach agent.urdf_path for 3D replay.
+```
+
+All ManiSkill, SAPIEN, PyTorch, NumPy, MuJoCo, and Pillow imports are lazy so the base `policydiff` install stays dependency-free.
+
+### Single-environment and manual sampling
+
+```python
+from policydiff import save
+from policydiff.adapters import (
+    maniskill_attach_model,
+    maniskill_sample,
+    record_maniskill,
+)
+
+# Record a full rollout (derives dt = 1 / control_freq automatically):
+run_a, dt = record_maniskill(
+    env,
+    baseline_policy,
+    "Baseline",
+    seed=42,
+    steps=200,
+    include_velocities=True,
+    include_tcp=True,
+    render_images=False,
+    attach_model=True,
+)
+run_b, _ = record_maniskill(
+    env,
+    candidate_policy,
+    "Candidate",
+    seed=42,
+    steps=200,
+    attach_model=True,
+)
+save(
+    "maniskill_pair.json.gz",
+    run_a,
+    run_b,
+    dt=dt,
+    seed=42,
+    task="PickCube-v1",
+    outcomes=(run_a.outcome, run_b.outcome),
+)
+```
+
+For custom loops, call `maniskill_sample(run, env, action, reward=0.0, env_index=0, include_velocities=True, include_tcp=True, image=None, image_size=224)` to log one step directly, and `maniskill_attach_model(run, env, qpos_rows)` afterwards to attach `env.unwrapped.agent.urdf_path` and per-frame forward kinematics via `policydiff.geometry.attach_model`.
+
+- **Signals**. State records active joint positions under each joint's name (`[j.name for j in robot.get_active_joints()]`), optional joint velocities (`<joint>_vel`), and optional TCP pose (`tcp_x`, `tcp_y`, `tcp_z`, `tcp_qw`, `tcp_qx`, `tcp_qy`, `tcp_qz`) from `agent.tcp.pose` for both batched `(N, 3)`/`(N, 4)` and unbatched `(3,)`/`(4,)` poses. Actions are recorded as `action_0`, `action_1`, ...
+- **Timing and outcomes**. `dt` is derived from `1 / control_freq` by checking `env.unwrapped.control_freq`, `sim_config.control_freq`, and `agent.control_freq`. Episode outcome is `"Success"` when `info.get("success")` is truthy, else `"Terminated"` or `"Time limit"`.
+- **Camera frames**. Pass `render_images=True` (with `image_size=224`, or `0` to disable) to embed downscaled RGB JPEG frames from `env.render()`.
+- **URDF geometry**. `attach_model=True` resolves `env.unwrapped.agent.urdf_path` (string or `Path`), compiles it through MuJoCo, and attaches meshes and per-frame `motion` for the interactive 3D viewer.
+
+### Batched / vectorized environments
+
+```python
+from policydiff import pair_runs, save_episodes
+from policydiff.adapters import record_maniskill_batch
+
+runs_a, dt = record_maniskill_batch(
+    vec_env,
+    baseline_policy,
+    "Baseline",
+    seeds=[10, 11, 12],
+    steps=200,
+    include_velocities=True,
+    include_tcp=True,
+    attach_model=True,
+)
+runs_b, _ = record_maniskill_batch(
+    vec_env,
+    candidate_policy,
+    "Candidate",
+    seeds=[10, 11, 12],
+    steps=200,
+    attach_model=True,
+)
+episodes = pair_runs(runs_a, runs_b, dt=dt, task="PickCube-v1")
+save_episodes("maniskill_batch.json.gz", episodes)
+```
+
+`record_maniskill_batch` wraps `BatchedRecorder` so each environment freezes on its first completion (`"Success"`, `"Terminated"`, or `"Time limit"`), preventing post-reset frames from vectorized autoreset from contaminating earlier runs. Pass either a single name string or a list of per-env names matching `seeds`.
 
 ## PyBullet and Genesis
 
