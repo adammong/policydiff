@@ -317,6 +317,22 @@ def compare(args):
                 "a_steps": len(a["frames"]),
                 "b_steps": len(b["frames"]),
             }
+            if "clock_alignment" in ep:
+                row["clock_alignment"] = dict(ep["clock_alignment"])
+            else:
+                t0_a, t0_b = a.get("time_origin"), b.get("time_origin")
+                if (
+                    _finite_number(t0_a)
+                    and _finite_number(t0_b)
+                    and abs(t0_b - t0_a)
+                    > max(1e-9, 4.0 * math.ulp(max(1.0, abs(t0_a), abs(t0_b))))
+                ):
+                    row["clock_alignment"] = {
+                        "mode": "relative",
+                        "origin_a": float(t0_a),
+                        "origin_b": float(t0_b),
+                        "offset_seconds": float(t0_b - t0_a),
+                    }
             if not args.stat:
                 if (
                     args.actions
@@ -760,6 +776,21 @@ def terminal(data):
         lines.append(
             f"{r['task']} seed {r['seed']}  {r['a']} {fmt(r['a_return'])} → {r['b']} {fmt(r['b_return'])}  Δ {fmt(r['delta'])}  steps {r['a_steps']} → {r['b_steps']}"
         )
+        if "clock_alignment" in r:
+            ca = r["clock_alignment"]
+            offset = ca["offset_seconds"]
+            offset_str = "0" if offset == 0 else f"{offset:+.7g}"
+            align_line = (
+                f"  clock {ca['mode']}: start {fmt(ca['origin_a'])} s vs {fmt(ca['origin_b'])} s"
+                f" (offset {offset_str} s)"
+            )
+            if "overlap_start" in ca and "overlap_end" in ca:
+                align_line += (
+                    f"  overlap [{fmt(ca['overlap_start'])}, {fmt(ca['overlap_end'])}] s"
+                )
+            elif offset != 0:
+                align_line += "  [relative alignment; start times differ]"
+            lines.append(align_line)
         for section in ("actions", "observations", "same_input"):
             if section not in r:
                 continue

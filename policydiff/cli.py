@@ -504,6 +504,15 @@ def main():
         help="Resample irregular timestamps onto a uniform interval",
     )
     tab.add_argument(
+        "--clock",
+        choices=["relative", "shared"],
+        default="relative",
+        help=(
+            "Clock alignment when pairing two inputs: 'relative' pairs from each run's "
+            "first sample (default), 'shared' aligns onto the overlapping absolute time window"
+        ),
+    )
+    tab.add_argument(
         "--format",
         choices=["csv", "parquet"],
         help="Explicit input format (default: infer from extension)",
@@ -571,7 +580,7 @@ def main():
         if args.command == "parity":
             return parity.run(args)
         if args.command == "tabular":
-            from .tabular import convert_tabular
+            from .tabular import convert_tabular, format_clock_alignment
 
             if args.output is not None:
                 sources, out_path = args.paths, args.output
@@ -599,12 +608,34 @@ def main():
                 task=args.task,
                 names=args.names,
                 source=args.source,
+                clock=args.clock,
             )
             if len(sources) == 2:
                 print(
                     f"Wrote {out_path} ({len(episodes)} paired episode(s)). "
                     f"Open it with: policydiff serve {out_path}"
                 )
+                for ep in episodes:
+                    ca = ep.get("clock_alignment")
+                    if ca is not None:
+                        summary = format_clock_alignment(ca)
+                        print(f"  seed {ep['seed']}: {summary}")
+                        if ca["mode"] == "relative" and ca["offset_seconds"] != 0:
+                            print(
+                                f"WARNING: seed {ep['seed']} paired with --clock relative despite "
+                                f"differing start times ({ca['origin_a']:.7g} s vs {ca['origin_b']:.7g} s, "
+                                f"offset {ca['offset_seconds']:+.7g} s). "
+                                "Pass --clock shared to align on overlapping wall time.",
+                                file=sys.stderr,
+                            )
+                    else:
+                        t0_a = ep["runs"][0].get("time_origin")
+                        t0_b = ep["runs"][1].get("time_origin")
+                        if t0_a is not None and t0_b is not None:
+                            print(
+                                f"  seed {ep['seed']}: clock {args.clock}: "
+                                f"start {t0_a:.7g} s vs {t0_b:.7g} s (offset 0 s)"
+                            )
             else:
                 print(f"Wrote {out_path} ({len(episodes)} episode(s)).")
             return 0

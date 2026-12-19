@@ -4043,6 +4043,413 @@ class TabularAdapterTests(unittest.TestCase):
         self.assertEqual(len(run_max.frames), 3)
 
 
+class TimeOriginAlignmentTests(unittest.TestCase):
+    """Tests for time_origin tracking, clock_alignment metadata, and --clock relative|shared."""
+
+    def setUp(self):
+        self.temp = TemporaryDirectory()
+        self.root = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _run_cli(self, *args, code=0):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            patch.object(sys, "argv", ["policydiff", *map(str, args)]),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            if code:
+                with self.assertRaises(SystemExit) as raised:
+                    policydiff.cli.main()
+                self.assertEqual(raised.exception.code, code)
+            else:
+                result = policydiff.cli.main()
+                self.assertIn(result, (None, 0))
+        return stdout.getvalue(), stderr.getvalue()
+
+    def _validate_schema_if_available(self, payload):
+        if importlib.util.find_spec("jsonschema") is None:
+            return
+        import jsonschema
+
+        schema_path = Path(__file__).resolve().parent.parent / "docs" / "format.schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf8"))
+        jsonschema.Draft202012Validator(schema).validate(payload)
+
+    def _write_csv(self, name, rows):
+        path = self.root / name
+        path.write_text("\n".join(["t,q,u", *rows]) + "\n", encoding="utf-8")
+        return path
+
+    def test_identical_shifted_csvs_relative_mode_surfaces_offset(self):
+        # Exact reproduction of #107: identical samples starting at 0 s and 10 s.
+        csv_a = self._write_csv(
+            "run_0s.csv",
+            [f"{i * 0.2:.1f},{i * 0.5:.2f},{1.0 if i < 3 else -1.0:.1f}" for i in range(6)],
+        )
+        csv_b = self._write_csv(
+            "run_10s.csv",
+            [f"{10.0 + i * 0.2:.1f},{i * 0.5:.2f},{1.0 if i < 3 else -1.0:.1f}" for i in range(6)],
+        )
+        out_json = self.root / "pair_rel.json"
+
+        stdout, stderr = self._run_cli(
+            "tabular",
+            csv_a,
+            csv_b,
+            out_json,
+            "--time", "t",
+            "--state", "q",
+            "--action", "u",
+            "--clock", "relative",
+        )
+        self.assertIn("clock relative", stdout)
+        self.assertIn("0 s vs 10 s", stdout)
+        self.assertIn("+10 s", stdout)
+        self.assertIn("WARNING", stderr)
+        self.assertIn("--clock shared", stderr)
+        self.assertIn("+10 s", stderr)
+
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertEqual(len(data), 1)
+        ep = data[0]
+        self.assertEqual(ep["runs"][0]["time_origin"], 0.0)
+        self.assertEqual(ep["runs"][1]["time_origin"], 10.0)
+        self.assertEqual(
+            ep["clock_alignment"],
+            {
+                "mode": "relative",
+                "origin_a": 0.0,
+                "origin_b": 10.0,
+                "offset_seconds": 10.0,
+            },
+        )
+        self._validate_schema_if_available(data)
+
+        # doctor passes with a time_origin_mismatch warning and zero errors
+        doc_out, _ = self._run_cli("doctor", out_json, "--json")
+        doc = json.loads(doc_out)
+        self.assertEqual(doc["errors"], [])
+        self.assertIn("time_origin_mismatch", {i["code"] for i in doc["issues"]})
+
+        # diff surfaces offset in both JSON and terminal even though observation error is 0
+        diff_json_out, _ = self._run_cli(
+            "diff", out_json, "--actions", "--observations", "--json"
+        )
+        diff_data = json.loads(diff_json_out)
+        ep_row = diff_data["episodes"][0]
+        self.assertEqual(ep_row["observations"][0]["mae"], 0.0)
+        self.assertEqual(ep_row["actions"][0]["mae"], 0.0)
+        self.assertEqual(ep_row["clock_alignment"], ep["clock_alignment"])
+
+        diff_text, _ = self._run_cli("diff", out_json, "--observations")
+        self.assertIn("clock relative", diff_text)
+        self.assertIn("0 s vs 10 s", diff_text)
+        self.assertIn("offset +10 s", diff_text)
+
+    def test_same_origin_uniform_csvs_record_time_origin_without_alignment(self):
+        csv_a = self._write_csv("same_a.csv", ["5.0,0.0,1.0", "5.1,1.0,1.0", "5.2,2.0,1.0"])
+        csv_b = self._write_csv("same_b.csv", ["5.0,0.0,1.0", "5.1,1.0,1.0", "5.2,2.0,1.0"])
+        out_json = self.root / "same.json"
+        _, stderr = self._run_cli(
+            "tabular", csv_a, csv_b, out_json, "--time", "t", "--state", "q", "--action", "u"
+        )
+        self.assertEqual(stderr, "")
+        data = json.loads(out_json.read_text(encoding="utf-8"))
+        self.assertEqual(data[0]["runs"][0]["time_origin"], 5.0)
+        self.assertEqual(data[0]["runs"][1]["time_origin"], 5.0)
+        self.assertNotIn("clock_alignment", data[0])
+        self._validate_schema_if_available(data)
+
+    def test_non_overlapping_csvs_rejected_in_shared_mode(self):
+        from policydiff.tabular import convert_tabular
+
+        csv_a = self._write_csv("a_0_1.csv", [f"{i * 0.2:.1f},{i:.1f},1.0" for i in range(6)])
+        csv_b = self._write_csv(
+            "b_10_11.csv", [f"{10.0 + i * 0.2:.1f},{i:.1f},1.0" for i in range(6)]
+        )
+        out_json = self.root / "nope.json"
+
+        with self.assertRaisesRegex(ValueError, r"\[0, 1\] s vs \[10, 11\] s"):
+            convert_tabular(
+                [csv_a, csv_b],
+                out_json,
+                time="t",
+                state="q",
+                action="u",
+                clock="shared",
+            )
+
+        _, stderr = self._run_cli(
+            "tabular",
+            csv_a,
+            csv_b,
+            out_json,
+            "--time", "t",
+            "--state", "q",
+            "--action", "u",
+            "--clock", "shared",
+            code=2,
+        )
+        self.assertIn("[0, 1] s", stderr)
+        self.assertIn("[10, 11] s", stderr)
+
+        # Single touching endpoint leaves no positive overlap window.
+        csv_touch = self._write_csv("touch.csv", [f"{1.0 + i * 0.2:.1f},{i:.1f},1.0" for i in range(6)])
+        with self.assertRaisesRegex(ValueError, "do not overlap"):
+            convert_tabular(
+                [csv_a, csv_touch],
+                out_json,
+                time="t",
+                state="q",
+                action="u",
+                clock="shared",
+            )
+
+        # Overlap shorter than one dt leaves fewer than 2 shared samples.
+        csv_short = self._write_csv("short.csv", [f"{0.9 + i * 0.2:.1f},{i:.1f},1.0" for i in range(6)])
+        with self.assertRaisesRegex(ValueError, "fewer than 2 shared samples"):
+            convert_tabular(
+                [csv_a, csv_short],
+                out_json,
+                time="t",
+                state="q",
+                action="u",
+                clock="shared",
+            )
+
+    def test_overlapping_shifted_csvs_shared_mode_aligns_wall_time(self):
+        # Same underlying wall-time signal: q(t) = 2*t, u(t) = 1.0 if t < 1.2 else -1.0
+        csv_a = self._write_csv(
+            "wall_a.csv",
+            [
+                f"{i * 0.1:.1f},{2.0 * i * 0.1:.4f},{1.0 if i * 0.1 < 1.2 - 1e-9 else -1.0:.1f}"
+                for i in range(21)  # [0.0, 2.0] s
+            ],
+        )
+        csv_b = self._write_csv(
+            "wall_b.csv",
+            [
+                f"{0.5 + i * 0.1:.1f},{2.0 * (0.5 + i * 0.1):.4f},{1.0 if 0.5 + i * 0.1 < 1.2 - 1e-9 else -1.0:.1f}"
+                for i in range(21)  # [0.5, 2.5] s
+            ],
+        )
+
+        # Relative mode sees the shift as a non-zero observation error.
+        out_rel = self.root / "wall_rel.json"
+        self._run_cli(
+            "tabular", csv_a, csv_b, out_rel, "--time", "t", "--state", "q", "--action", "u", "--clock", "relative"
+        )
+        rel_diff = json.loads(
+            self._run_cli("diff", out_rel, "--observations", "--json")[0]
+        )
+        self.assertGreater(rel_diff["episodes"][0]["observations"][0]["mae"], 0.9)
+        self.assertEqual(rel_diff["episodes"][0]["clock_alignment"]["offset_seconds"], 0.5)
+
+        # Shared mode aligns onto [0.5, 2.0] s (16 samples) with zero error.
+        out_shared = self.root / "wall_shared.json"
+        stdout, stderr = self._run_cli(
+            "tabular",
+            csv_a,
+            csv_b,
+            out_shared,
+            "--time", "t",
+            "--state", "q",
+            "--action", "u",
+            "--clock", "shared",
+        )
+        self.assertIn("clock shared", stdout)
+        self.assertIn("overlap [0.5, 2] s", stdout)
+        self.assertEqual(stderr, "")
+
+        data = json.loads(out_shared.read_text(encoding="utf-8"))
+        ep = data[0]
+        self.assertEqual(ep["runs"][0]["time_origin"], 0.0)
+        self.assertEqual(ep["runs"][1]["time_origin"], 0.5)
+        self.assertEqual(
+            ep["clock_alignment"],
+            {
+                "mode": "shared",
+                "origin_a": 0.0,
+                "origin_b": 0.5,
+                "offset_seconds": 0.5,
+                "overlap_start": 0.5,
+                "overlap_end": 2.0,
+            },
+        )
+        self.assertEqual(len(ep["runs"][0]["frames"]), 16)
+        self.assertEqual(len(ep["runs"][1]["frames"]), 16)
+        self.assertAlmostEqual(ep["runs"][0]["frames"][0][1], 1.0)
+        self.assertAlmostEqual(ep["runs"][1]["frames"][0][1], 1.0)
+        self.assertAlmostEqual(ep["runs"][0]["frames"][-1][1], 4.0)
+        self.assertAlmostEqual(ep["runs"][1]["frames"][-1][1], 4.0)
+        self._validate_schema_if_available(data)
+
+        # doctor emits no time_origin_mismatch warning for shared alignment
+        doc = json.loads(self._run_cli("doctor", out_shared, "--json")[0])
+        self.assertEqual(doc["errors"], [])
+        self.assertNotIn("time_origin_mismatch", {i["code"] for i in doc["issues"]})
+
+        diff_out, _ = self._run_cli("diff", out_shared, "--actions", "--observations", "--json")
+        diff_data = json.loads(diff_out)
+        self.assertAlmostEqual(diff_data["episodes"][0]["observations"][0]["mae"], 0.0, places=9)
+        self.assertAlmostEqual(diff_data["episodes"][0]["actions"][0]["mae"], 0.0, places=9)
+        self.assertEqual(diff_data["episodes"][0]["clock_alignment"], ep["clock_alignment"])
+
+        diff_text, _ = self._run_cli("diff", out_shared, "--observations")
+        self.assertIn("clock shared", diff_text)
+        self.assertIn("overlap [0.5, 2] s", diff_text)
+
+    def test_single_run_tabular_pair_diff_surfaces_time_origin(self):
+        csv_a = self._write_csv("s_a.csv", ["0.0,0.0,1.0", "0.1,1.0,1.0", "0.2,2.0,1.0"])
+        csv_b = self._write_csv("s_b.csv", ["10.0,0.0,1.0", "10.1,1.0,1.0", "10.2,2.0,1.0"])
+        out_a = self.root / "s_a.json"
+        out_b = self.root / "s_b.json"
+        self._run_cli("tabular", csv_a, out_a, "--time", "t", "--state", "q", "--action", "u")
+        self._run_cli("tabular", csv_b, out_b, "--time", "t", "--state", "q", "--action", "u")
+
+        diff_data = json.loads(
+            self._run_cli("diff", out_a, out_b, "--observations", "--json")[0]
+        )
+        self.assertEqual(
+            diff_data["episodes"][0]["clock_alignment"],
+            {
+                "mode": "relative",
+                "origin_a": 0.0,
+                "origin_b": 10.0,
+                "offset_seconds": 10.0,
+            },
+        )
+        self.assertEqual(diff_data["episodes"][0]["observations"][0]["mae"], 0.0)
+
+    def test_invalid_clock_mode_rejected(self):
+        from policydiff.tabular import convert_tabular
+
+        csv_a = self._write_csv("m.csv", ["0.0,0.0,1.0", "0.1,1.0,1.0"])
+        with self.assertRaisesRegex(ValueError, "Unsupported clock mode"):
+            convert_tabular([csv_a], self.root / "x.json", time="t", state="q", action="u", clock="bogus")
+
+    def test_time_origin_and_clock_alignment_validation(self):
+        from policydiff.recorder import episode as make_episode
+
+        # Run omits time_origin when None (backward compatible)
+        r_plain = Run("A", "Sim")
+        r_plain.log({"q": 0.0}, {"u": 1.0})
+        r_plain.log({"q": 1.0}, {"u": 1.0})
+        self.assertNotIn("time_origin", r_plain.data("Recorded"))
+
+        # Run validates time_origin
+        for bad in (True, False, float("nan"), float("inf"), float("-inf"), "0.0"):
+            with self.assertRaises(ValueError):
+                Run("A", "Sim", time_origin=bad)
+
+        r_a = Run("A", "Sim", time_origin=0.0)
+        r_b = Run("B", "Sim", time_origin=10.0)
+        for r in (r_a, r_b):
+            r.log({"q": 0.0}, {"u": 1.0})
+            r.log({"q": 1.0}, {"u": 1.0})
+        self.assertEqual(r_a.data("Recorded")["time_origin"], 0.0)
+        self.assertEqual(r_b.data("Recorded")["time_origin"], 10.0)
+
+        # Valid relative and shared episodes pass both check() and JSON Schema
+        ep_rel = make_episode(
+            r_a,
+            r_b,
+            dt=0.1,
+            clock_alignment={
+                "mode": "relative",
+                "origin_a": 0.0,
+                "origin_b": 10.0,
+                "offset_seconds": 10.0,
+            },
+        )
+        self.assertEqual([i for i in check(ep_rel) if i.severity == "error"], [])
+        self._validate_schema_if_available([ep_rel])
+
+        ep_shared = make_episode(
+            r_a,
+            r_b,
+            dt=0.1,
+            clock_alignment={
+                "mode": "shared",
+                "origin_a": 0.0,
+                "origin_b": 0.5,
+                "offset_seconds": 0.5,
+                "overlap_start": 0.5,
+                "overlap_end": 2.0,
+            },
+        )
+        self.assertEqual(check(ep_shared), [])
+        self._validate_schema_if_available([ep_shared])
+
+        # Invalid time_origin cases in artifacts.check()
+        for bad_origin in (True, "1.0", None, float("nan"), float("inf")):
+            bad_ep = copy.deepcopy(ep_rel)
+            bad_ep["runs"][0]["time_origin"] = bad_origin
+            codes = {i.code for i in check(bad_ep) if i.severity == "error"}
+            self.assertIn("invalid_time_origin", codes)
+
+        # Invalid clock_alignment cases rejected by both episode() and artifacts.check()
+        bad_alignments = [
+            "relative",
+            {"mode": "offset", "origin_a": 0.0, "origin_b": 1.0, "offset_seconds": 1.0},
+            {"mode": "relative", "origin_a": True, "origin_b": 1.0, "offset_seconds": 1.0},
+            {"mode": "relative", "origin_a": 0.0, "origin_b": float("nan"), "offset_seconds": 1.0},
+            {"mode": "relative", "origin_a": 0.0, "origin_b": 1.0, "offset_seconds": float("inf")},
+            {"mode": "relative", "origin_a": 0.0, "origin_b": 1.0},
+            {
+                "mode": "relative",
+                "origin_a": 0.0,
+                "origin_b": 1.0,
+                "offset_seconds": 1.0,
+                "extra": 1,
+            },
+            {
+                "mode": "shared",
+                "origin_a": 0.0,
+                "origin_b": 0.5,
+                "offset_seconds": 0.5,
+                "overlap_start": 0.5,
+            },
+            {
+                "mode": "shared",
+                "origin_a": 0.0,
+                "origin_b": 0.5,
+                "offset_seconds": 0.5,
+                "overlap_start": 2.0,
+                "overlap_end": 0.5,
+            },
+        ]
+        for bad_ca in bad_alignments:
+            with self.assertRaises(ValueError):
+                make_episode(r_a, r_b, dt=0.1, clock_alignment=bad_ca)
+            bad_ep = copy.deepcopy(ep_rel)
+            bad_ep["clock_alignment"] = bad_ca
+            codes = {i.code for i in check(bad_ep) if i.severity == "error"}
+            self.assertIn("invalid_clock_alignment", codes)
+
+        if importlib.util.find_spec("jsonschema") is not None:
+            import jsonschema
+
+            schema_path = Path(__file__).resolve().parent.parent / "docs" / "format.schema.json"
+            schema = json.loads(schema_path.read_text(encoding="utf8"))
+            validator = jsonschema.Draft202012Validator(schema)
+            bad_schema_ep = copy.deepcopy(ep_rel)
+            bad_schema_ep["runs"][0]["time_origin"] = True
+            with self.assertRaises(jsonschema.ValidationError):
+                validator.validate([bad_schema_ep])
+            bad_schema_ep2 = copy.deepcopy(ep_rel)
+            bad_schema_ep2["clock_alignment"]["mode"] = "invalid"
+            with self.assertRaises(jsonschema.ValidationError):
+                validator.validate([bad_schema_ep2])
+            bad_schema_ep3 = copy.deepcopy(ep_rel)
+            bad_schema_ep3["clock_alignment"]["overlap_start"] = 0.5
+            with self.assertRaises(jsonschema.ValidationError):
+                validator.validate([bad_schema_ep3])
+
+
 def _ns_odom(px=1.0, py=2.0, pz=3.0, qx=0.0, qy=0.0, qz=0.0, qw=1.0,
              lx=0.5, ly=0.0, lz=0.0, ax=0.0, ay=0.0, az=0.1):
     return SimpleNamespace(

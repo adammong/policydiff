@@ -33,6 +33,70 @@ def _validate_dt(dt):
     return dt
 
 
+def _validate_time_origin(time_origin):
+    if time_origin is None:
+        return None
+    if (
+        isinstance(time_origin, bool)
+        or not isinstance(time_origin, (int, float))
+        or not math.isfinite(time_origin)
+    ):
+        raise ValueError(f"Expected a finite number for time_origin, got {time_origin!r}")
+    return float(time_origin)
+
+
+_CLOCK_ALIGNMENT_MODES = ("relative", "shared")
+_CLOCK_ALIGNMENT_REQUIRED = ("mode", "origin_a", "origin_b", "offset_seconds")
+_CLOCK_ALIGNMENT_ALLOWED = set(_CLOCK_ALIGNMENT_REQUIRED) | {"overlap_start", "overlap_end"}
+
+
+def _validate_clock_alignment(clock_alignment):
+    if clock_alignment is None:
+        return None
+    if not isinstance(clock_alignment, Mapping):
+        raise ValueError("clock_alignment must be a mapping")
+    extra = set(clock_alignment.keys()) - _CLOCK_ALIGNMENT_ALLOWED
+    if extra:
+        raise ValueError(f"Unexpected clock_alignment field(s): {sorted(extra)}")
+    missing = [key for key in _CLOCK_ALIGNMENT_REQUIRED if key not in clock_alignment]
+    if missing:
+        raise ValueError(f"Missing required clock_alignment field(s): {missing}")
+    mode = clock_alignment["mode"]
+    if not isinstance(mode, str) or mode not in _CLOCK_ALIGNMENT_MODES:
+        raise ValueError(
+            f"Unsupported clock_alignment mode {mode!r}; choose 'relative' or 'shared'"
+        )
+    out = {"mode": mode}
+    for key in ("origin_a", "origin_b", "offset_seconds"):
+        val = clock_alignment[key]
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+        ):
+            raise ValueError(f"Expected a finite number for clock_alignment.{key}, got {val!r}")
+        out[key] = float(val)
+    has_start = "overlap_start" in clock_alignment
+    has_end = "overlap_end" in clock_alignment
+    if has_start != has_end:
+        raise ValueError("clock_alignment.overlap_start and overlap_end must be provided together")
+    if has_start:
+        for key in ("overlap_start", "overlap_end"):
+            val = clock_alignment[key]
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+            ):
+                raise ValueError(
+                    f"Expected a finite number for clock_alignment.{key}, got {val!r}"
+                )
+            out[key] = float(val)
+        if out["overlap_end"] < out["overlap_start"]:
+            raise ValueError("clock_alignment.overlap_end must be >= overlap_start")
+    return out
+
+
 def _validate_task(task):
     if not isinstance(task, str):
         raise ValueError(f"Task must be a string, got {task!r}")
@@ -133,8 +197,9 @@ def _batch_dict_rows(mapping, num_envs, label):
 
 
 class Run:
-    def __init__(self, name, source="Simulation"):
+    def __init__(self, name, source="Simulation", time_origin=None):
         self.name, self.source = name, source
+        self.time_origin = _validate_time_origin(time_origin)
         self.frames = []
         self.schema = None
 
@@ -157,12 +222,14 @@ class Run:
         )
 
     def data(self, outcome):
+        origin = _validate_time_origin(getattr(self, "time_origin", None))
         return dict(
             name=self.name,
             source=self.source,
             outcome=outcome,
             score=sum(f[0] for f in self.frames),
             frames=self.frames,
+            **({"time_origin": origin} if origin is not None else {}),
             **({"motion": self.motion} if hasattr(self, "motion") else {}),
             **({"skeleton": self.skeleton} if hasattr(self, "skeleton") else {}),
         )
@@ -363,11 +430,21 @@ class BatchedRecorder:
                 run.outcome = "Time limit"
 
 
-def episode(a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorded")):
+def episode(
+    a,
+    b,
+    *,
+    dt,
+    seed=0,
+    task="Robot",
+    outcomes=("Recorded", "Recorded"),
+    clock_alignment=None,
+):
     """Build one paired episode for save_episodes."""
     _validate_dt(dt)
     seed = _validate_seed(seed)
     _validate_task(task)
+    alignment = _validate_clock_alignment(clock_alignment)
     if a.schema != b.schema or min(len(a.frames), len(b.frames)) < 2:
         raise ValueError(
             "Supply at least two samples per run with matching schemas and a positive dt"
@@ -379,6 +456,7 @@ def episode(a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorded")
         seed=seed,
         dt=dt,
         runs=[a.data(outcomes[0]), b.data(outcomes[1])],
+        **({"clock_alignment": alignment} if alignment is not None else {}),
         **model_fields(a, b),
     )
 
