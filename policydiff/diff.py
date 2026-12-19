@@ -912,7 +912,12 @@ def run(args):
                     t.get("name", t["metric"]),
                     fmt(r["value"]),
                 )
-            print(f"{sum(not r['passed'] for r in rows)} failed / {len(rows)} checks")
+            failed = sum(not r["passed"] and not r.get("unscored") for r in rows)
+            unscored = sum(bool(r.get("unscored")) for r in rows)
+            summary = f"{failed} failed / {len(rows)} checks"
+            if unscored:
+                summary += f" ({unscored} unscored)"
+            print(summary)
             if any(r.get("unscored") for r in rows):
                 print(
                     "Reward checks cannot run on episodes without rewards. "

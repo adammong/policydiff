@@ -804,9 +804,9 @@ def _interactive_wizard_single(
         if save_map_path is None and not saved_map.is_empty():
             default_name = default_map_filename()
             if _ask_yes_no(f"\nSave choices to a mapping file ({default_name})?", default=True):
-                chosen = _ask(f"  Path [{default_name}]: ") or default_name
-                written = save_import_mapping(saved_map, chosen)
-                print(f"Saved mapping to {written}", file=out)
+                written = _prompt_save_mapping(saved_map, default_name, out=out)
+                if written is not None:
+                    print(f"Saved mapping to {written}", file=out)
     except _PromptEOF:
         print("\nInput ended (EOF); stopping interactive prompts.", file=out)
         aborted = True
@@ -869,7 +869,7 @@ def _interactive_wizard_pair(
             suggested = (
                 dt_override
                 if dt_override is not None
-                else float(dt_issues[0].fix["dt"])  # type: ignore[index]
+                else _suggested_pair_dt(dt_issues[0], cur_a, cur_b)
             )
             print("\nSampling rate mismatch:", file=out)
             print(f"  {format_issue(dt_issues[0])}", file=out)
@@ -1097,13 +1097,44 @@ def _interactive_wizard_pair(
         if save_map_path is None and not saved_map.is_empty():
             default_name = default_map_filename()
             if _ask_yes_no(f"\nSave choices to a mapping file ({default_name})?", default=True):
-                chosen = _ask(f"  Path [{default_name}]: ") or default_name
-                written = save_import_mapping(saved_map, chosen)
-                print(f"Saved mapping to {written}", file=out)
+                written = _prompt_save_mapping(saved_map, default_name, out=out)
+                if written is not None:
+                    print(f"Saved mapping to {written}", file=out)
     except _PromptEOF:
         print("\nInput ended (EOF); stopping interactive prompts.", file=out)
         aborted = True
     return cur_a, cur_b, applied, aborted
+
+
+def _prompt_save_mapping(
+    saved_map: ImportMapping, default_name: str, *, out: TextIO
+) -> Path | None:
+    """Ask for a mapping path, re-prompting on bad extensions and confirming overwrites."""
+    while True:
+        chosen = _ask(f"  Path [{default_name}]: ") or default_name
+        path = Path(chosen)
+        ext = path.suffix.lower()
+        if ext not in (".json", ".yaml", ".yml"):
+            print("  Mapping files must end in .json, .yaml or .yml.", file=out)
+            continue
+        if ext in (".yaml", ".yml") and _try_import("yaml") is None:
+            print("  Saving YAML needs PyYAML; choose a .json path instead.", file=out)
+            continue
+        if path.exists() and not _ask_yes_no(f"  {path} exists. Overwrite?", default=False):
+            if _ask_yes_no("  Choose another path?", default=True):
+                continue
+            print("  Mapping not saved.", file=out)
+            return None
+        return save_import_mapping(saved_map, path)
+
+
+def _suggested_pair_dt(issue: Issue, ep_a: dict[str, Any], ep_b: dict[str, Any]) -> float:
+    """Return the dt a pair mismatch suggests, else the coarser of the two runs' dt."""
+    fix = issue.fix if isinstance(issue.fix, dict) else {}
+    dt = fix.get("dt")
+    if isinstance(dt, (int, float)) and not isinstance(dt, bool) and math.isfinite(dt) and dt > 0:
+        return float(dt)
+    return max(float(ep_a["dt"]), float(ep_b["dt"]))
 
 
 def _format_fix_hint(issue: Issue) -> str | None:
@@ -1781,7 +1812,11 @@ def _apply_safe_fixes_pair(
     pair_issues = check_pair(cur_a, cur_b)
     dt_issues = [i for i in pair_issues if i.code == "dt_mismatch" and not i.location.startswith(("a.", "b."))]
     if dt_issues:
-        target = dt_override if dt_override is not None else float(dt_issues[0].fix["dt"])  # type: ignore[index]
+        target = (
+            dt_override
+            if dt_override is not None
+            else _suggested_pair_dt(dt_issues[0], cur_a, cur_b)
+        )
         if not _is_close_dt(float(cur_a["dt"]), target):
             old_a = float(cur_a["dt"])
             cur_a = _resample_episode_dict(cur_a, target)
