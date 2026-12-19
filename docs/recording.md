@@ -78,6 +78,9 @@ policydiff tabular run_a.parquet run_a.json \
 
 - **Grouping and pairing**. Pass one input plus an output JSON (or `-o/--output`) to write a single-run trace for `policydiff diff run_a.json run_b.json`, or pass two inputs plus an output JSON to write a paired file directly. End the output path in `.json.gz` to gzip it automatically. `--episode` groups rows into separate episodes and `--seed` attaches each episode's integer seed.
 - **Irregular timestamps**. Without `--dt` or `--resample-irregular`, timestamps must be regular (checked by `interval()`). Passing `--dt` resamples onto that exact uniform step; `--resample-irregular` resamples irregular logs onto their median step. Continuous state and reward signals use linear interpolation while action commands use zero-order hold.
+- **Time origin and clock alignment (`--clock relative|shared`)**. Every tabular run records its original first timestamp in seconds as `time_origin` (even on uniform grids). When pairing two logs:
+  - `--clock relative` (default) pairs samples relative to each run's start time. When start times differ, `clock_alignment` (`mode: "relative"`, `origin_a`, `origin_b`, `offset_seconds`) is stored on the episode, a warning is printed to `stderr`, and `policydiff diff` surfaces the offset even when signal error is zero.
+  - `--clock shared` aligns both runs onto their overlapping absolute time window `[max(t0_a, t0_b), min(t1_a, t1_b)]` on a shared uniform grid (`dt` or the common interval), storing `overlap_start` and `overlap_end` in `clock_alignment`. Non-overlapping windows (or overlaps leaving fewer than 2 shared samples) fail with a `ValueError` reporting both original time ranges.
 - **Python API**. Import `tabular`, `csv_log`, `parquet_log`, and `resample_samples` from `policydiff.adapters`:
 
 ```python

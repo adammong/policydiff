@@ -287,6 +287,37 @@
         "type": "number"
       }
     },
+    "clockAlignment": {
+      "type": "object",
+      "description": "Optional clock alignment metadata describing how paired runs' start times relate.",
+      "required": ["mode", "origin_a", "origin_b", "offset_seconds"],
+      "additionalProperties": false,
+      "dependentRequired": {
+        "overlap_start": ["overlap_end"],
+        "overlap_end": ["overlap_start"]
+      },
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["relative", "shared"]
+        },
+        "origin_a": {
+          "type": "number"
+        },
+        "origin_b": {
+          "type": "number"
+        },
+        "offset_seconds": {
+          "type": "number"
+        },
+        "overlap_start": {
+          "type": "number"
+        },
+        "overlap_end": {
+          "type": "number"
+        }
+      }
+    },
     "altActions": {
       "type": "array",
       "minItems": 2,
@@ -364,6 +395,10 @@
         "timestamps": {
           "$ref": "#/$defs/timestamps"
         },
+        "time_origin": {
+          "type": "number",
+          "description": "Original start timestamp of the run, in seconds."
+        },
         "motion": {
           "$ref": "#/$defs/motion"
         },
@@ -420,6 +455,9 @@
         },
         "timestamps": {
           "$ref": "#/$defs/timestamps"
+        },
+        "clock_alignment": {
+          "$ref": "#/$defs/clockAlignment"
         },
         "model": {
           "$ref": "#/$defs/model"
@@ -512,6 +550,10 @@
         },
         "timestamps": {
           "$ref": "#/$defs/timestamps"
+        },
+        "time_origin": {
+          "type": "number",
+          "description": "Original start timestamp of the run, in seconds."
         }
       }
     },
@@ -545,6 +587,9 @@
         },
         "timestamps": {
           "$ref": "#/$defs/timestamps"
+        },
+        "clock_alignment": {
+          "$ref": "#/$defs/clockAlignment"
         }
       }
     }

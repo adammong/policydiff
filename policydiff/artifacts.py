@@ -78,6 +78,9 @@ def _first_timestamp(ep):
         ts = runs[0].get("timestamps")
         if isinstance(ts, list) and ts and _is_number(ts[0]) and isfinite(ts[0]):
             return ts[0]
+        origin = runs[0].get("time_origin")
+        if _is_number(origin) and isfinite(origin):
+            return origin
     return None
 
 
@@ -354,6 +357,101 @@ def check_format(ep):
             raise ValueError(
                 f"Unsupported recording format version {fmt!r}; expected {FORMAT_VERSION}"
             )
+
+
+def _check_clock_alignment(ca, location):
+    issues = []
+    if not isinstance(ca, dict):
+        return [
+            Issue(
+                "invalid_clock_alignment",
+                "error",
+                location,
+                "clock_alignment must be a mapping",
+                None,
+            )
+        ]
+    required = ("mode", "origin_a", "origin_b", "offset_seconds")
+    allowed = set(required) | {"overlap_start", "overlap_end"}
+    for key in sorted(set(ca.keys()) - allowed):
+        issues.append(
+            Issue(
+                "invalid_clock_alignment",
+                "error",
+                f"{location}.{key}",
+                f"Unexpected clock_alignment field {key!r}",
+                None,
+            )
+        )
+    mode = ca.get("mode")
+    if not isinstance(mode, str) or mode not in ("relative", "shared"):
+        issues.append(
+            Issue(
+                "invalid_clock_alignment",
+                "error",
+                f"{location}.mode",
+                f"Expected clock_alignment mode 'relative' or 'shared', got {mode!r}",
+                None,
+            )
+        )
+    for key in ("origin_a", "origin_b", "offset_seconds"):
+        if key not in ca:
+            issues.append(
+                Issue(
+                    "invalid_clock_alignment",
+                    "error",
+                    f"{location}.{key}",
+                    f"Missing required clock_alignment field {key!r}",
+                    None,
+                )
+            )
+        elif not _is_number(ca[key]) or not isfinite(ca[key]):
+            issues.append(
+                Issue(
+                    "invalid_clock_alignment",
+                    "error",
+                    f"{location}.{key}",
+                    f"Expected finite number for clock_alignment.{key}, got {ca[key]!r}",
+                    None,
+                )
+            )
+    has_start = "overlap_start" in ca
+    has_end = "overlap_end" in ca
+    if has_start != has_end:
+        issues.append(
+            Issue(
+                "invalid_clock_alignment",
+                "error",
+                location,
+                "clock_alignment.overlap_start and overlap_end must be provided together",
+                None,
+            )
+        )
+    elif has_start:
+        valid_bounds = True
+        for key in ("overlap_start", "overlap_end"):
+            if not _is_number(ca[key]) or not isfinite(ca[key]):
+                valid_bounds = False
+                issues.append(
+                    Issue(
+                        "invalid_clock_alignment",
+                        "error",
+                        f"{location}.{key}",
+                        f"Expected finite number for clock_alignment.{key}, got {ca[key]!r}",
+                        None,
+                    )
+                )
+        if valid_bounds and ca["overlap_end"] < ca["overlap_start"]:
+            issues.append(
+                Issue(
+                    "invalid_clock_alignment",
+                    "error",
+                    location,
+                    f"clock_alignment.overlap_end ({ca['overlap_end']:g}) must be >= overlap_start ({ca['overlap_start']:g})",
+                    None,
+                )
+            )
+    return issues
 
 
 def _valid_skeleton(skel, frames):
@@ -659,6 +757,19 @@ def _check_episode(ep, prefix=""):
                             location=f"{rloc}.timestamps",
                         )
                     )
+            if "time_origin" in run:
+                t0 = run["time_origin"]
+                if not _is_number(t0) or not isfinite(t0):
+                    issues.append(
+                        Issue(
+                            "invalid_time_origin",
+                            "error",
+                            f"{rloc}.time_origin",
+                            f"Expected finite number for time_origin, got {t0!r}",
+                            None,
+                        )
+                    )
+            if isinstance(frames, list):
                 if run.get("skeleton") is not None and not _valid_skeleton(run["skeleton"], frames):
                     issues.append(Issue("invalid_skeleton", "error", f"{rloc}.skeleton", "Invalid skeleton", None))
                 if "alt_actions" in run and run["alt_actions"] is not None:
@@ -731,6 +842,8 @@ def _check_episode(ep, prefix=""):
                                     )
         if len(runs) == 2 and all(isinstance(r, dict) for r in runs):
             ts_a, ts_b = runs[0].get("timestamps"), runs[1].get("timestamps")
+            ca = ep.get("clock_alignment")
+            ca_mode = ca.get("mode") if isinstance(ca, dict) else None
             if (
                 isinstance(ts_a, list)
                 and ts_a
@@ -752,6 +865,25 @@ def _check_episode(ep, prefix=""):
                             {"op": "align_lag"},
                         )
                     )
+            elif ca_mode != "shared":
+                t0_a, t0_b = runs[0].get("time_origin"), runs[1].get("time_origin")
+                if (
+                    _is_number(t0_a)
+                    and isfinite(t0_a)
+                    and _is_number(t0_b)
+                    and isfinite(t0_b)
+                ):
+                    tol = max(1e-9, 4.0 * math.ulp(max(1.0, abs(t0_a), abs(t0_b))))
+                    if abs(t0_a - t0_b) > tol:
+                        issues.append(
+                            Issue(
+                                "time_origin_mismatch",
+                                "warning",
+                                loc("runs"),
+                                f"Run time origins differ ({t0_a:g}s vs {t0_b:g}s, offset {t0_b - t0_a:+g}s)",
+                                {"op": "align_lag"},
+                            )
+                        )
 
     if "same_input" in ep:
         alt = ep["same_input"]
@@ -843,6 +975,9 @@ def _check_episode(ep, prefix=""):
                 location=loc("timestamps"),
             )
         )
+
+    if "clock_alignment" in ep:
+        issues.extend(_check_clock_alignment(ep["clock_alignment"], loc("clock_alignment")))
 
     issues.extend(_prefix_issues(geometry_issues(ep), prefix))
     return issues
