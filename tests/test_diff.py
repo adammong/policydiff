@@ -866,6 +866,24 @@ class DiffCLI(unittest.TestCase):
         self.assertIn("5", err)
         self.assertIn("missing rewards", err.lower())
 
+        # test gates never pass reward metrics on unscored episodes
+        suite = self.root / "reward_suite.json"
+        suite.write_text(json.dumps({"tests": [
+            {"metric": "return_delta", "min": -5},
+            {"metric": "actions.mae", "signal": "u", "max": 10},
+        ]}), encoding="utf8")
+        status, out, err = run_cli("test", suite, unscored_path)
+        self.assertEqual(status, 2)
+        self.assertIn("UNSCORED", out)
+        self.assertIn("without rewards", err)
+        status, out, err = run_cli("test", suite, unscored_path, "--json")
+        rows = json.loads(out)
+        self.assertIs(rows[0]["unscored"], True)
+        self.assertIsNone(rows[0]["value"])
+        self.assertIs(rows[1]["passed"], True)
+        status, out, err = run_cli("test", suite, zero_path)
+        self.assertEqual(status, 0)
+
         # check on measured zero exits 0 with scored=True, delta=0.0, status='pass'
         status, out, err = run_cli("check", zero_path)
         self.assertEqual(status, 0)

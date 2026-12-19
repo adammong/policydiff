@@ -2,7 +2,7 @@
 
 from math import isfinite
 
-from .artifacts import DEMO, config, paired
+from .artifacts import DEMO, config, episode_has_rewards, paired
 from .diff import score_delta, signal_stats
 
 EPISODE_METRICS = ("return_delta", "return", "duration")
@@ -52,6 +52,7 @@ def test_suite(spec, path=None):
     rows = []
     for ep in paired([path or DEMO]):
         a, b = ep["runs"]
+        scored = episode_has_rewards(ep)
         metrics = {
             "return": b["score"],
             "duration": len(b["frames"]) * ep["dt"],
@@ -59,6 +60,19 @@ def test_suite(spec, path=None):
         signals = {}
         for test in checks:
             metric = test["metric"]
+            if not scored and metric in ("return", "return_delta"):
+                # Missing rewards cannot satisfy a reward gate; never report a fake 0.
+                rows.append(
+                    {
+                        "seed": ep["seed"],
+                        "task": ep.get("task", "Hopper"),
+                        "test": test,
+                        "value": None,
+                        "passed": False,
+                        "unscored": True,
+                    }
+                )
+                continue
             if metric == "return_delta":
                 value = score_delta(a["score"], b["score"])
             elif metric in metrics:

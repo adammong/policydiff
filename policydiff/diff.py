@@ -875,14 +875,22 @@ def run(args):
             for r in rows:
                 t = r["test"]
                 print(
-                    "PASS" if r["passed"] else "FAIL",
+                    "UNSCORED" if r.get("unscored") else "PASS" if r["passed"] else "FAIL",
                     r["task"],
                     r["seed"],
                     t.get("name", t["metric"]),
                     fmt(r["value"]),
                 )
             print(f"{sum(not r['passed'] for r in rows)} failed / {len(rows)} checks")
-        return int(any(not r["passed"] for r in rows))
+            if any(r.get("unscored") for r in rows):
+                print(
+                    "Reward checks cannot run on episodes without rewards. "
+                    "Re-import with --reward or drop return metrics from the suite.",
+                    file=sys.stderr,
+                )
+        if any(not r["passed"] and not r.get("unscored") for r in rows):
+            return 1
+        return 2 if any(r.get("unscored") for r in rows) else 0
     if args.command == "doctor":
         try:
             result = doctor(args)
