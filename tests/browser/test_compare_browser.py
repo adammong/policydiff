@@ -353,6 +353,171 @@ def main():
         duration.fill("0")
         page.get_by_label("Gap threshold").fill("1")
         expect(page.get_by_role("status")).to_have_text("No sustained gap")
+
+        # Failure navigator: rank suspicious & unscored episodes ahead of clean ones.
+        navigator_episodes = [
+            {
+                "task": "Navigator",
+                "signals": [["Gripper", "Position"], ["Force"]],
+                "seed": 4,
+                "dt": 0.1,
+                "runs": [
+                    {
+                        "name": "Baseline",
+                        "source": "Simulation",
+                        "outcome": "Time limit",
+                        "score": 10.0,
+                        "has_rewards": True,
+                        "frames": [[0.5, 1.0, 0.1, 0.0, None] for _ in range(20)],
+                    },
+                    {
+                        "name": "Candidate",
+                        "source": "Simulation",
+                        "outcome": "Time limit",
+                        "score": 10.5,
+                        "has_rewards": True,
+                        "frames": [[0.525, 1.0, 0.15, 0.0, None] for _ in range(20)],
+                    },
+                ],
+            },
+            {
+                "task": "Navigator",
+                "signals": [["Gripper", "Position"], ["Force"]],
+                "seed": 3,
+                "dt": 0.1,
+                "runs": [
+                    {
+                        "name": "Baseline",
+                        "source": "Simulation",
+                        "outcome": "Time limit",
+                        "score": 10.0,
+                        "has_rewards": True,
+                        "frames": [[0.5, 1.0, 0.0, 0.0, None] for _ in range(20)],
+                    },
+                    {
+                        "name": "Candidate",
+                        "source": "Simulation",
+                        "outcome": "Time limit",
+                        "score": 10.0,
+                        "has_rewards": True,
+                        "frames": [
+                            [0.5, 1.0, 0.0 if t < 10 else 1.2, 0.0, None]
+                            for t in range(20)
+                        ],
+                    },
+                ],
+            },
+            {
+                "task": "Navigator",
+                "signals": [["Gripper", "Position"], ["Force"]],
+                "seed": 2,
+                "dt": 0.1,
+                "runs": [
+                    {
+                        "name": "Baseline",
+                        "source": "Simulation",
+                        "outcome": "Time limit",
+                        "score": 0.0,
+                        "has_rewards": False,
+                        "frames": [[0.0, 1.0, 0.2, 0.1, None] for _ in range(20)],
+                    },
+                    {
+                        "name": "Candidate",
+                        "source": "Simulation",
+                        "outcome": "Terminated",
+                        "score": 0.0,
+                        "has_rewards": False,
+                        "frames": [[0.0, 1.0, 0.2, 0.1, None] for _ in range(8)],
+                    },
+                ],
+            },
+            {
+                "task": "Navigator",
+                "signals": [["Gripper", "Position"], ["Force"]],
+                "seed": 1,
+                "dt": 0.1,
+                "runs": [
+                    {
+                        "name": "Baseline",
+                        "source": "Simulation",
+                        "outcome": "Time limit",
+                        "score": 0.0,
+                        "has_rewards": False,
+                        "frames": [
+                            [0.0, 1.0 if t < 5 else 0.0, 0.0, 0.0, None]
+                            for t in range(16)
+                        ],
+                    },
+                    {
+                        "name": "Candidate",
+                        "source": "Simulation",
+                        "outcome": "Time limit",
+                        "score": 0.0,
+                        "has_rewards": False,
+                        "frames": [[0.0, 1.0, 0.0, 0.0, None] for _ in range(16)],
+                    },
+                ],
+            },
+        ]
+        nav_path = root / "navigator.json"
+        nav_path.write_text(json.dumps(navigator_episodes))
+        page.set_viewport_size({"width": 1200, "height": 900})
+        open_report("navigator.html", nav_path)
+        ep_buttons = page.locator("aside button")
+        expect(ep_buttons).to_have_count(4)
+        # Flagged episodes (including unscored and delta=0) rank ahead of clean Seed 4.
+        expect(ep_buttons.nth(0)).to_contain_text("Seed 1")
+        expect(ep_buttons.nth(0)).to_contain_text("Unscored")
+        expect(ep_buttons.nth(1)).to_contain_text("Seed 2")
+        expect(ep_buttons.nth(1)).to_contain_text("Unscored")
+        expect(ep_buttons.nth(2)).to_contain_text("Seed 3")
+        expect(ep_buttons.nth(3)).to_contain_text("Seed 4")
+        expect(page.locator("aside")).to_contain_text("Missed Close 1")
+        expect(page.locator("aside")).to_contain_text("Early stop")
+        expect(page.locator("aside")).to_contain_text("Gap > 0.50 on Position")
+
+        # Filters narrow the list accurately.
+        filter_select = page.get_by_label("Filter episodes", exact=True)
+        filter_select.select_option(label="Early stops")
+        expect(ep_buttons).to_have_count(1)
+        expect(ep_buttons.nth(0)).to_contain_text("Seed 2")
+        filter_select.select_option(label="Missed milestones")
+        expect(ep_buttons).to_have_count(1)
+        expect(ep_buttons.nth(0)).to_contain_text("Seed 1")
+        filter_select.select_option(label="Threshold violations")
+        expect(ep_buttons).to_have_count(2)
+        # Raising threshold dynamically removes violations.
+        threshold_input = page.get_by_label("Violation threshold", exact=True)
+        threshold_input.fill("1.5")
+        expect(ep_buttons).to_have_count(0)
+        expect(page.locator("aside")).to_contain_text("No matching episodes")
+        threshold_input.fill("0.5")
+        expect(ep_buttons).to_have_count(2)
+        filter_select.select_option(label="All")
+        expect(ep_buttons).to_have_count(4)
+
+        # Sorting by return puts scored episodes ahead of unscored ones.
+        page.get_by_label("Sort episodes", exact=True).select_option(label="Return change")
+        expect(ep_buttons.nth(0)).to_contain_text("Seed 3")
+        expect(ep_buttons.nth(1)).to_contain_text("Seed 4")
+        page.get_by_label("Sort episodes", exact=True).select_option(label="Suspicious")
+        expect(ep_buttons.nth(0)).to_contain_text("Seed 1")
+
+        # Clicking flagged reasons / episodes jumps straight to the relevant frame and signal.
+        page.locator("aside .flag-chip", has_text="Gap > 0.50 on Position").click()
+        expect(slider).to_have_value("10")
+        expect(page.get_by_label("Signal", exact=True)).to_have_value("1")
+        page.locator("aside .flag-chip", has_text="Early stop").click()
+        expect(slider).to_have_value("7")
+        page.locator("aside .flag-chip", has_text="Missed Close 1").click()
+        expect(slider).to_have_value("5")
+        expect(page.get_by_label("Signal", exact=True)).to_have_value("0")
+
+        # Mobile width check with Failure navigator open.
+        page.set_viewport_size({"width": 375, "height": 800})
+        page.locator(".navigator-mobile summary").click()
+        page.wait_for_function("document.body.scrollWidth <= innerWidth", timeout=3000)
+
         assert not errors, errors
         browser.close()
 
