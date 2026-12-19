@@ -88,18 +88,149 @@ button:disabled {
   border: 1px solid #45494e;
 }
 aside {
-  width: clamp(144px, 16cqw, 210px);
+  width: clamp(192px, 19cqw, 256px);
+  flex-shrink: 0;
   background: #17191c;
   padding: 16px 6px;
   border-right: 1px solid var(--edge);
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   max-height: 850px;
 }
 aside button {
   width: 100%;
   justify-content: space-between;
-  padding: 10px 7px;
-  margin-top: 2px;
+  padding: 8px 7px;
+  margin-top: 0;
+}
+.nav-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.nav-control {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  min-width: 0;
+}
+.nav-control span {
+  flex-shrink: 0;
+}
+.nav-control select,
+.nav-control input {
+  width: 62%;
+  max-width: 140px;
+  min-width: 0;
+  background: #202327;
+  color: #e1e3e7;
+  border: 1px solid #3c4047;
+  border-radius: 4px;
+  padding: 3px 5px;
+  font-size: 11px;
+}
+.episode-item {
+  border-radius: 5px;
+  margin-top: 4px;
+  padding-bottom: 4px;
+  border: 1px solid transparent;
+}
+.episode-item[data-selected="true"] {
+  background: #23272c;
+  border-color: #3a3f46;
+}
+.episode-item button[aria-pressed="true"] {
+  background: transparent;
+}
+.episode-item button:hover {
+  background: #31353b;
+}
+.flag-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 7px 3px;
+}
+.flag-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  font-size: 10px;
+  line-height: 1.25;
+  padding: 2px 6px;
+  border-radius: 999px;
+  border: 1px solid #45494e;
+  background: #23262b;
+  color: #d6dae0;
+  cursor: pointer;
+  text-decoration: none;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.flag-chip:hover {
+  filter: brightness(1.15);
+}
+.flag-chip:focus-visible {
+  outline: 1px solid #94bfff;
+  outline-offset: 1px;
+}
+.flag-early-stop {
+  border-color: #8c4b40;
+  background: #35211e;
+  color: #ffb19f;
+}
+.flag-missed-milestone {
+  border-color: #8c6a38;
+  background: #33291b;
+  color: #ffd394;
+}
+.flag-threshold {
+  border-color: #3f668c;
+  background: #1c2936;
+  color: #9ecbff;
+}
+.flag-return {
+  border-color: #7d533b;
+  background: #30241d;
+  color: #ffbd96;
+}
+.flag-unscored {
+  border-color: #45494e;
+  background: #22252a;
+  color: var(--muted);
+  cursor: default;
+}
+.navigator-mobile {
+  border-bottom: 1px solid var(--edge);
+  background: #17191c;
+  padding: 6px 9px;
+}
+.navigator-mobile summary {
+  cursor: pointer;
+  font-size: 11px;
+  color: #c8cdd4;
+}
+.nav-mobile-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.nav-mobile-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.nav-mobile-controls .nav-control {
+  flex: 1 1 135px;
+}
+.nav-mobile-controls .nav-control select,
+.nav-mobile-controls .nav-control input {
+  width: auto;
+  flex: 1 1 70px;
+  max-width: 100%;
 }
 .workspace {
   display: flex;

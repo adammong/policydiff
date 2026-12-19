@@ -3,7 +3,6 @@ import { createRoot } from "react-dom/client";
 import {
   AlertTriangle,
   ArrowRight,
-  ArrowUp,
   Bookmark as BookmarkIcon,
   Check,
   GitCompare,
@@ -22,6 +21,8 @@ import {
 } from "lucide-react";
 import {
   bookmarkFragment,
+  DEFAULT_VIOLATION_THRESHOLD,
+  analyzeEpisode,
   change,
   channels,
   colors,
@@ -37,6 +38,7 @@ import {
   signed,
   type Bookmark,
   type Episode,
+  type EpisodeFlag,
 } from "./data";
 import { Hopper } from "./Hopper";
 import "./style.css";
@@ -44,7 +46,12 @@ import "./style.css";
 const episodes: Episode[] = JSON.parse(
   document.getElementById("recordings")!.textContent!,
 );
-episodes.sort((a, b) => change(a) - change(b));
+episodes.sort(
+  (a, b) =>
+    analyzeEpisode(b, DEFAULT_VIOLATION_THRESHOLD).suspiciousScore -
+      analyzeEpisode(a, DEFAULT_VIOLATION_THRESHOLD).suspiciousScore ||
+    change(a) - change(b),
+);
 const multipleTasks = new Set(episodes.map((e) => e.task)).size > 1;
 const label = (ep: Episode) =>
   (multipleTasks ? (ep.task || "Hopper") + " · " : "") + "Seed " + ep.seed;
@@ -421,12 +428,58 @@ function Bookmarks({
   );
 }
 
+type SortMode = "suspicious" | "return";
+type FilterMode = "all" | "early-stop" | "missed-milestone" | "threshold";
+
 function App() {
   const [initial] = useState(() =>
     parseFragment(window.location.hash, episodes, defaultState),
   );
   const [index, setIndex] = useState(initial.index);
+  const [sortMode, setSortMode] = useState<SortMode>("suspicious");
+  const [filterMode, setFilterMode] = useState<FilterMode>("all");
+  const [thresholdText, setThresholdText] = useState(
+    String(DEFAULT_VIOLATION_THRESHOLD),
+  );
+  const parsedThreshold =
+    thresholdText !== "" &&
+    Number.isFinite(+thresholdText) &&
+    +thresholdText >= 0
+      ? +thresholdText
+      : null;
+  const analyses = useMemo(
+    () => episodes.map((e) => analyzeEpisode(e, parsedThreshold)),
+    [parsedThreshold],
+  );
+  const visibleEntries = useMemo(() => {
+    const entries = episodes
+      .map((e, origIndex) => ({
+        ep: e,
+        origIndex,
+        analysis: analyses[origIndex],
+      }))
+      .filter(({ analysis }) =>
+        filterMode === "all"
+          ? true
+          : analysis.flags.some((flag) => flag.kind === filterMode),
+      );
+    entries.sort((x, y) => {
+      if (sortMode === "return") {
+        if (x.analysis.scored !== y.analysis.scored)
+          return x.analysis.scored ? -1 : 1;
+        if (x.analysis.scored)
+          return change(x.ep) - change(y.ep) || x.origIndex - y.origIndex;
+      }
+      return (
+        y.analysis.suspiciousScore - x.analysis.suspiciousScore ||
+        change(x.ep) - change(y.ep) ||
+        x.origIndex - y.origIndex
+      );
+    });
+    return entries;
+  }, [analyses, filterMode, sortMode]);
   const ep = episodes[index];
+  const currentAnalysis = analyses[index];
   const [inspect, setInspect] = useState(() => window.innerWidth > 960);
   const [overlay, setOverlay] = useState(false);
   const [reset, setReset] = useState(0);
@@ -508,8 +561,7 @@ function App() {
     setExtra(extra.map((j) => (j === i ? signal : j)));
     setSignal(i);
   }
-  function choose(i: number) {
-    const nextEp = episodes[i];
+  function resetLoopFor(nextEp: Episode) {
     const newEnd = playbackEnd(nextEp);
     if (
       (hasLoopBounds || loopActive) &&
@@ -521,11 +573,57 @@ function App() {
     ) {
       clearLoop();
     }
+  }
+  function jumpToFlag(i: number, flag: EpisodeFlag) {
+    const target = episodes[i];
+    resetLoopFor(target);
+    const targetEnd = playbackEnd(target);
+    const targetFields = channels(target);
+    const sigIdx = Math.min(
+      Math.max(0, flag.signalIndex),
+      Math.max(0, targetFields.length - 1),
+    );
     setExtra([]);
     setIndex(i);
-    const def = defaultState(episodes[i]);
-    setSignal(def.signal);
-    setPosition(def.frame);
+    setSignal(sigIdx);
+    setPosition(Math.min(targetEnd, Math.max(0, flag.frame)));
+    play(false);
+    setOverlay(false);
+  }
+  function choose(i: number) {
+    const target = episodes[i];
+    resetLoopFor(target);
+    const close = firstClose(target);
+    const targetAnalysis = analyses[i];
+    const behavioral = targetAnalysis.flags.find(
+      (f) => f.kind === "missed-milestone" || f.kind === "early-stop",
+    );
+    if (behavioral) {
+      jumpToFlag(i, behavioral);
+      return;
+    }
+    if (close) {
+      setExtra([]);
+      setIndex(i);
+      setSignal(close.column - 1);
+      setPosition(close.row);
+      play(false);
+      setOverlay(false);
+      return;
+    }
+    if (target.signals) {
+      const thresholdFlag = targetAnalysis.flags.find(
+        (f) => f.kind === "threshold",
+      );
+      if (thresholdFlag) {
+        jumpToFlag(i, thresholdFlag);
+        return;
+      }
+    }
+    setExtra([]);
+    setIndex(i);
+    setSignal(0);
+    setPosition(null);
     play(false);
     setOverlay(false);
   }
@@ -682,34 +780,110 @@ function App() {
       <div className="flex flex-1 min-w-0">
         {episodes.length > 1 && (
           <aside>
-            <div className="flex justify-between px-2 mb-4">
-              <b>Episodes</b>
-              <span>{episodes.length}</span>
+            <div className="flex justify-between items-center px-2 mb-2">
+              <b>Failure navigator</b>
+              <span>
+                {filterMode === "all"
+                  ? episodes.length
+                  : `${visibleEntries.length}/${episodes.length}`}
+              </span>
             </div>
-            <small className="flex items-center gap-1 px-2 mb-1">
-              Return change <ArrowUp size={11} />
-            </small>
-            {episodes.map((e, i) => (
-              <button
-                key={episodeKey(e)}
-                aria-pressed={i === index}
-                onClick={() => choose(i)}
-              >
-                <div className="truncate">{label(e)}</div>
-                <code
-                  style={{
-                    color:
-                      change(e) < 0
-                        ? colors[1]
-                        : change(e) > 0
-                          ? "#83ceb2"
-                          : "inherit",
-                  }}
+            <div className="nav-controls px-2 mb-3">
+              <label className="nav-control">
+                <span>Sort</span>
+                <select
+                  aria-label="Sort episodes"
+                  value={sortMode}
+                  onChange={(e) => setSortMode(e.target.value as SortMode)}
                 >
-                  {signed(change(e), 1)}
-                </code>
-              </button>
-            ))}
+                  <option value="suspicious">Suspicious</option>
+                  <option value="return">Return change</option>
+                </select>
+              </label>
+              <label className="nav-control">
+                <span>Filter</span>
+                <select
+                  aria-label="Filter episodes"
+                  value={filterMode}
+                  onChange={(e) => setFilterMode(e.target.value as FilterMode)}
+                >
+                  <option value="all">All</option>
+                  <option value="early-stop">Early stops</option>
+                  <option value="missed-milestone">Missed milestones</option>
+                  <option value="threshold">Threshold violations</option>
+                </select>
+              </label>
+              <label className="nav-control">
+                <span>Threshold</span>
+                <input
+                  aria-label="Violation threshold"
+                  type="number"
+                  min="0"
+                  step="any"
+                  value={thresholdText}
+                  onChange={(e) => setThresholdText(e.target.value)}
+                />
+              </label>
+            </div>
+            {visibleEntries.length === 0 ? (
+              <small className="block px-2 py-3">No matching episodes</small>
+            ) : (
+              visibleEntries.map(({ ep: e, origIndex: i, analysis }) => (
+                <div
+                  key={i}
+                  className="episode-item"
+                  data-selected={i === index ? "true" : undefined}
+                >
+                  <button aria-pressed={i === index} onClick={() => choose(i)}>
+                    <div className="truncate">{label(e)}</div>
+                    <code
+                      className="shrink-0"
+                      style={{
+                        color: !analysis.scored
+                          ? "var(--muted)"
+                          : change(e) < 0
+                            ? colors[1]
+                            : change(e) > 0
+                              ? "#83ceb2"
+                              : "inherit",
+                      }}
+                    >
+                      {analysis.scored ? signed(change(e), 1) : "Unscored"}
+                    </code>
+                  </button>
+                  {(analysis.flags.length > 0 || !analysis.scored) && (
+                    <div className="flag-list">
+                      {!analysis.scored && analysis.flags.length === 0 && (
+                        <span className="flag-chip flag-unscored">
+                          Unscored
+                        </span>
+                      )}
+                      {analysis.flags.map((flag, fi) => (
+                        <a
+                          key={fi}
+                          role="button"
+                          tabIndex={0}
+                          className={`flag-chip flag-${flag.kind}`}
+                          title={`${flag.reason} — jump to ${format(flag.frame * e.dt, 2)} s`}
+                          onClick={(ev) => {
+                            ev.preventDefault();
+                            jumpToFlag(i, flag);
+                          }}
+                          onKeyDown={(ev) => {
+                            if (ev.key === "Enter" || ev.key === " ") {
+                              ev.preventDefault();
+                              jumpToFlag(i, flag);
+                            }
+                          }}
+                        >
+                          {flag.badge}
+                        </a>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))
+            )}
           </aside>
         )}
         <div className="flex-1 min-w-0 flex flex-col">
@@ -718,12 +892,25 @@ function App() {
             <select
               className="mobile"
               aria-label="Episode"
-              value={index}
-              onChange={(e) => choose(+e.target.value)}
+              value={
+                visibleEntries.some((entry) => entry.origIndex === index)
+                  ? index
+                  : ""
+              }
+              onChange={(e) => {
+                if (e.target.value !== "") choose(+e.target.value);
+              }}
             >
-              {episodes.map((e, i) => (
+              {!visibleEntries.some((entry) => entry.origIndex === index) && (
+                <option disabled value="">
+                  {visibleEntries.length === 0 ? "No matches" : "Select episode"}
+                </option>
+              )}
+              {visibleEntries.map(({ ep: e, origIndex: i, analysis }) => (
                 <option key={i} value={i}>
                   {label(e)}
+                  {!analysis.scored ? " · Unscored" : ""}
+                  {analysis.flags[0] ? ` · ${analysis.flags[0].badge}` : ""}
                 </option>
               ))}
             </select>
@@ -806,6 +993,85 @@ function App() {
                 ×
               </button>
             </div>
+          )}
+          {episodes.length > 1 && (
+            <details className="mobile navigator-mobile">
+              <summary>
+                Failure navigator ·{" "}
+                {currentAnalysis.flags.length > 0
+                  ? `${currentAnalysis.flags.length} flag${currentAnalysis.flags.length === 1 ? "" : "s"}`
+                  : currentAnalysis.scored
+                    ? "Clean"
+                    : "Unscored"}
+              </summary>
+              <div className="nav-mobile-body">
+                <div className="nav-mobile-controls">
+                  <label className="nav-control">
+                    <span>Sort</span>
+                    <select
+                      aria-label="Mobile sort episodes"
+                      value={sortMode}
+                      onChange={(e) => setSortMode(e.target.value as SortMode)}
+                    >
+                      <option value="suspicious">Suspicious</option>
+                      <option value="return">Return change</option>
+                    </select>
+                  </label>
+                  <label className="nav-control">
+                    <span>Filter</span>
+                    <select
+                      aria-label="Mobile filter episodes"
+                      value={filterMode}
+                      onChange={(e) =>
+                        setFilterMode(e.target.value as FilterMode)
+                      }
+                    >
+                      <option value="all">All</option>
+                      <option value="early-stop">Early stops</option>
+                      <option value="missed-milestone">
+                        Missed milestones
+                      </option>
+                      <option value="threshold">Threshold violations</option>
+                    </select>
+                  </label>
+                  <label className="nav-control">
+                    <span>Threshold</span>
+                    <input
+                      aria-label="Mobile violation threshold"
+                      type="number"
+                      min="0"
+                      step="any"
+                      value={thresholdText}
+                      onChange={(e) => setThresholdText(e.target.value)}
+                    />
+                  </label>
+                </div>
+                {currentAnalysis.flags.length > 0 && (
+                  <div className="flag-list">
+                    {currentAnalysis.flags.map((flag, fi) => (
+                      <a
+                        key={fi}
+                        role="button"
+                        tabIndex={0}
+                        className={`flag-chip flag-${flag.kind}`}
+                        onClick={(ev) => {
+                          ev.preventDefault();
+                          jumpToFlag(index, flag);
+                        }}
+                        onKeyDown={(ev) => {
+                          if (ev.key === "Enter" || ev.key === " ") {
+                            ev.preventDefault();
+                            jumpToFlag(index, flag);
+                          }
+                        }}
+                      >
+                        {flag.badge}
+                      </a>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </details>
           )}
           <div className="workspace flex-1">
             <div className="flex flex-col min-w-0 flex-1">
