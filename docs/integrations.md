@@ -43,6 +43,7 @@ policydiff serve skeleton.json
 - **ROS 1 `.bag` and ROS 2 `.db3` bags**. Install `python -m pip install '.[ros]'` (no ROS installation required). Use `from policydiff.adapters import rosbag` (or the `ros1_bag` and `ros2_db3` aliases). Call `a, dt = rosbag('run.bag', 'A')` on a ROS 1 `.bag` file, a ROS 2 sqlite3 bag directory, or a `.db3` file to read `sensor_msgs/msg/JointState` messages on `/joint_states` (or another `topic`). Positions map to state signals and efforts map to `<joint> effort` action signals, matching `ros2_mcap`; pass `action='velocity'` or `action='auto'` when effort is absent. Verify matching signal schemas, intervals, and time origins before saving; irregular logs need external resampling.
 - **HDF5 datasets (robomimic, ALOHA, LIBERO)**. Install `python -m pip install '.[hdf5]'`. Use `from policydiff.adapters import hdf5, hdf5_episodes`. `hdf5_episodes('demos.hdf5')` lists available episodes (`demo_0`, `demo_1`, ... for robomimic/LIBERO; `/` for single-episode ALOHA files). Call `a, dt = hdf5('demos.hdf5', 'A', demo='demo_0')` to auto-detect robomimic/LIBERO (`data/demo_<N>/obs/*`, `actions`, optional `rewards`, inferring `dt` from `data.attrs["env_args"]` `control_freq`) or ALOHA (`/observations/qpos`, optional `qvel`/`effort`, `/action`, optional `/rewards`, using `dt` or file `dt`/`fps` attributes). Camera/uint8 image tensors are skipped automatically; only numeric 1D/2D low-dim vectors are loaded. Pass `obs_keys`, `action_key`, or `dt` to filter signals or override defaults, then save matching runs with `policydiff.save`.
 - **Isaac Lab**. Call `policydiff.adapters.isaac_sample(run, env, actions, index=0)` for one environment or `policydiff.adapters.isaac_batch_sample(recorder, env, actions, rewards=..., dones=..., robot='robot')` with a `BatchedRecorder` before stepping a batched scene with a robot articulation. Pass `indices=...` to record a subset of environments. These hooks expect `joint_names` and `joint_pos` and have not been verified on an Isaac installation. For exported policies, see [TorchScript policies](comparison.md#torchscript-policies).
+- **ManiSkill (SAPIEN)**. See [ManiSkill (SAPIEN)](#maniskill-sapien) below for single-environment and batched rollout recording, TCP pose capture, and URDF geometry attachment.
 - **Sim-to-real**. See [Sim-to-real replay](#sim-to-real-replay) below to replay a hardware recording's commands in MuJoCo and measure the gap. `policydiff diff pair.json --lag` estimates B's delay behind A on every state signal. In Python, `policydiff.adapters.tracking(a, b, 'Joint 1 (rad)', dt, max_shift=20)` does the same for one signal on `Run` objects, or on runs loaded from a saved file with `signals=episode['signals']`. These estimates search whole-sample shifts on a fixed interior window. Periodic signals can have ambiguous matches. The estimate alone does not identify the cause of a delay.
 
 ### Sim-to-real replay
@@ -133,3 +134,92 @@ runs = playground(env, a, "PPO", seeds=range(8))   # one Run per seed
 ```
 
 MJX must be the same release as MuJoCo, so with the `sim` extra install `'.[sim,mjx]' mujoco-mjx==3.3.7`. For a plain MJX model without Playground, `policydiff.mjx.mjx_rollout(mj_model, policy, name, seeds, steps=..., substeps=...)` calls `policy(mjx_data, key)` for the control vector, starts from keyframe 0 (or qpos0), records reward as zero and uses `mj_model.opt.timestep * substeps` as the interval. `compare_playground` accepts any object with `reset(key)`, `step(state, action)`, `mj_model` and `dt`, and a state with `data`, `obs`, `reward` and `done`.
+
+## ManiSkill (SAPIEN)
+
+Record single or vectorized [ManiSkill](https://github.com/haosulab/ManiSkill) manipulation rollouts, including active joint positions and velocities, end-effector TCP pose, actions, rewards, optional RGB camera frames, and compiled URDF robot geometry for 3D replay.
+
+```bash
+python -m pip install '.[maniskill]'
+# Add '.[urdf,sim]' (or mujoco) to compile and attach agent.urdf_path for 3D replay.
+```
+
+All ManiSkill, SAPIEN, PyTorch, NumPy, MuJoCo, and Pillow imports are lazy so the base `policydiff` install stays dependency-free.
+
+### Single-environment and manual sampling
+
+```python
+from policydiff import save
+from policydiff.adapters import (
+    maniskill_attach_model,
+    maniskill_sample,
+    record_maniskill,
+)
+
+# Record a full rollout (derives dt = 1 / control_freq automatically):
+run_a, dt = record_maniskill(
+    env,
+    baseline_policy,
+    "Baseline",
+    seed=42,
+    steps=200,
+    include_velocities=True,
+    include_tcp=True,
+    render_images=False,
+    attach_model=True,
+)
+run_b, _ = record_maniskill(
+    env,
+    candidate_policy,
+    "Candidate",
+    seed=42,
+    steps=200,
+    attach_model=True,
+)
+save(
+    "maniskill_pair.json.gz",
+    run_a,
+    run_b,
+    dt=dt,
+    seed=42,
+    task="PickCube-v1",
+    outcomes=(run_a.outcome, run_b.outcome),
+)
+```
+
+For custom loops, call `maniskill_sample(run, env, action, reward=0.0, env_index=0, include_velocities=True, include_tcp=True, image=None, image_size=224)` to log one step directly, and `maniskill_attach_model(run, env, qpos_rows)` afterwards to attach `env.unwrapped.agent.urdf_path` and per-frame forward kinematics via `policydiff.geometry.attach_model`.
+
+- **Signals**. State records active joint positions under each joint's name (`[j.name for j in robot.get_active_joints()]`), optional joint velocities (`<joint>_vel`), and optional TCP pose (`tcp_x`, `tcp_y`, `tcp_z`, `tcp_qw`, `tcp_qx`, `tcp_qy`, `tcp_qz`) from `agent.tcp.pose` for both batched `(N, 3)`/`(N, 4)` and unbatched `(3,)`/`(4,)` poses. Actions are recorded as `action_0`, `action_1`, ...
+- **Timing and outcomes**. `dt` is derived from `1 / control_freq` by checking `env.unwrapped.control_freq`, `sim_config.control_freq`, and `agent.control_freq`. Episode outcome is `"Success"` when `info.get("success")` is truthy, else `"Terminated"` or `"Time limit"`.
+- **Camera frames**. Pass `render_images=True` (with `image_size=224`, or `0` to disable) to embed downscaled RGB JPEG frames from `env.render()`.
+- **URDF geometry**. `attach_model=True` resolves `env.unwrapped.agent.urdf_path` (string or `Path`), compiles it through MuJoCo, and attaches meshes and per-frame `motion` for the interactive 3D viewer.
+
+### Batched / vectorized environments
+
+```python
+from policydiff import pair_runs, save_episodes
+from policydiff.adapters import record_maniskill_batch
+
+runs_a, dt = record_maniskill_batch(
+    vec_env,
+    baseline_policy,
+    "Baseline",
+    seeds=[10, 11, 12],
+    steps=200,
+    include_velocities=True,
+    include_tcp=True,
+    attach_model=True,
+)
+runs_b, _ = record_maniskill_batch(
+    vec_env,
+    candidate_policy,
+    "Candidate",
+    seeds=[10, 11, 12],
+    steps=200,
+    attach_model=True,
+)
+episodes = pair_runs(runs_a, runs_b, dt=dt, task="PickCube-v1")
+save_episodes("maniskill_batch.json.gz", episodes)
+```
+
+`record_maniskill_batch` wraps `BatchedRecorder` so each environment freezes on its first completion (`"Success"`, `"Terminated"`, or `"Time limit"`), preventing post-reset frames from vectorized autoreset from contaminating earlier runs. Pass either a single name string or a list of per-env names matching `seeds`.
