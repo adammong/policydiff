@@ -402,7 +402,7 @@ def main():
         target.add_argument(
             "--model",
             type=Path,
-            help="Local MJCF/URDF/xacro/SDF with joint names matching state columns",
+            help="Local MJCF/URDF/xacro/SDF/USD with joint names matching state columns",
         )
         target.add_argument(
             "--action-unit", help="Unit of corresponding named joint commands"
