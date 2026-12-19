@@ -87,6 +87,45 @@ jobs:
           python tests/browser/test_browser.py
           python tests/browser/test_mesh_browser.py
 
+  notebook:
+    name: Quickstart notebook
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install base package and notebook runner
+        run: python -m pip install . nbformat nbclient nbconvert ipykernel
+      - name: Execute quickstart notebook (skipping gpu and colab-only cells)
+        run: |
+          python - <<'EOF'
+          import nbformat
+          from nbclient import NotebookClient
+
+          nb = nbformat.read("examples/quickstart.ipynb", as_version=4)
+          skip_tags = {"gpu", "colab-only"}
+          nb.cells = [
+              cell
+              for cell in nb.cells
+              if not (skip_tags & set(cell.get("metadata", {}).get("tags", [])))
+          ]
+          code_cells = [c for c in nb.cells if c.cell_type == "code"]
+          assert code_cells, "No executable code cells left after tag filtering"
+
+          client = NotebookClient(nb, timeout=180, kernel_name="python3")
+          client.execute()
+
+          for idx, cell in enumerate(code_cells):
+              assert cell.execution_count is not None, f"Code cell {idx} did not execute"
+              for output in cell.get("outputs", []):
+                  assert output.get("output_type") != "error", (
+                      f"Code cell {idx} failed: {output.get('ename')}: {output.get('evalue')}"
+                  )
+          print(f"Executed {len(code_cells)} code cells without errors (skipped: {sorted(skip_tags)})")
+          EOF
+
   build:
     name: Build and smoke-test wheel
     runs-on: ubuntu-latest
