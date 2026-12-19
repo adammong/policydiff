@@ -733,3 +733,19 @@ class TestTimeUnitsWithClockAlignment(unittest.TestCase):
             self.assertAlmostEqual(relative["runs"][1]["time_origin"], 1.15)
             validate(shared)
             validate(relative)
+
+
+class TestResampleKeepsFrameMetadata(unittest.TestCase):
+    def test_resample_holds_images_and_keeps_run_metadata(self):
+        from policydiff import Run, resample
+
+        run = Run("cam", "Robot", has_rewards=False)
+        for i in range(3):
+            run.log({"q": float(i)}, {"u": 0.0}, jpeg=bytes([i + 1]) * 4)
+        run.seed = 7
+        out = resample(run, [0.0, 0.1, 0.2], dt=0.05)
+        images = [f[-1] for f in out.frames]
+        self.assertEqual(len(images), 5)
+        self.assertEqual(images, [run.frames[i][-1] for i in (0, 0, 1, 1, 2)])
+        self.assertFalse(out.has_rewards)
+        self.assertEqual(out.seed, 7)
