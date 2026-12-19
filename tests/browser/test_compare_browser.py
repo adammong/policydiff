@@ -50,6 +50,81 @@ def main():
         expect(page.get_by_label("Torso height replay frame")).to_have_value("184")
         page.get_by_label("Remove Reward").click()
         expect(page.locator(".chart")).to_have_count(2)
+        # Replay loop interval controls and synchronized chart bands.
+        loop_toggle = page.get_by_role("button", name="Loop", exact=True)
+        loop_start = page.get_by_label("Loop start", exact=True)
+        loop_end = page.get_by_label("Loop end", exact=True)
+        clear_loop = page.get_by_label("Clear loop", exact=True)
+        expect(loop_toggle).to_be_disabled()
+        expect(clear_loop).to_be_disabled()
+        loop_start.fill("200")
+        loop_end.fill("190")
+        expect(loop_toggle).to_be_disabled()
+        expect(page.get_by_role("status")).to_contain_text("Start must be < end")
+        expect(page.locator(".chart .loop-band")).to_have_count(0)
+        # Quick capture captures current frame (184).
+        page.get_by_label("Set loop start", exact=True).click()
+        expect(loop_start).to_have_value("184")
+        loop_start.fill("180")
+        loop_end.fill("195")
+        expect(page.locator(".chart .loop-band")).to_have_count(2)
+        expect(loop_toggle).to_be_enabled()
+        page.get_by_text("Peak gap", exact=True).click()
+        expect(slider).to_have_value("163")
+        page.get_by_label("Playback speed", exact=True).select_option("2")
+        loop_toggle.click()
+        expect(loop_toggle).to_have_attribute("aria-pressed", "true")
+        expect(page.locator(".chart .loop-band.active")).to_have_count(2)
+        page.get_by_role("button", name="Play", exact=True).click()
+        samples = []
+        wrapped = False
+        for _ in range(25):
+            page.wait_for_timeout(20)
+            p_val, s_val, insp = page.evaluate(
+                """() => {
+                    const p = document.querySelector('input[aria-label="Replay frame"]');
+                    const s = document.querySelector('input[aria-label="Torso height replay frame"]');
+                    const b = document.querySelector('.inspector b');
+                    return [Number(p.value), Number(s.value), b ? b.textContent : ''];
+                }"""
+            )
+            assert s_val == p_val, f"Desynced charts: primary={p_val} stacked={s_val}"
+            assert insp == f"Frame {p_val}", f"Desynced inspector: {insp} vs {p_val}"
+            assert 180 <= p_val <= 195, f"Loop escaped bounds: {p_val}"
+            if samples and p_val < samples[-1]:
+                wrapped = True
+            samples.append(p_val)
+        assert wrapped, f"Expected loop to wrap within [180, 195], got {samples}"
+        expect(page.get_by_role("button", name="Pause", exact=True)).to_be_visible()
+        page.set_viewport_size({"width": 375, "height": 800})
+        page.wait_for_function("document.body.scrollWidth <= innerWidth", timeout=3000)
+        page.set_viewport_size({"width": 1200, "height": 900})
+        page.get_by_role("button", name="Pause", exact=True).click()
+        paused_frame = slider.input_value()
+        expect(page.locator(".inspector b").first).to_have_text(f"Frame {paused_frame}")
+        clear_loop.click()
+        expect(page.locator(".chart .loop-band")).to_have_count(0)
+        expect(loop_start).to_have_value("")
+        expect(loop_end).to_have_value("")
+        expect(loop_toggle).to_be_disabled()
+        expect(loop_toggle).to_have_attribute("aria-pressed", "false")
+        # Playback spans the longer run, so bounds past the shorter run's end
+        # (Seed 88 SAC ends at frame 294) stay valid after switching episodes.
+        loop_start.fill("290")
+        loop_end.fill("300")
+        loop_toggle.click()
+        expect(page.locator(".chart .loop-band.active")).to_have_count(2)
+        page.locator("aside button").filter(has_text="Seed 88").click()
+        expect(loop_start).to_have_value("290")
+        expect(loop_end).to_have_value("300")
+        expect(loop_toggle).to_be_enabled()
+        clear_loop.click()
+        expect(page.locator(".chart .loop-band")).to_have_count(0)
+        # Return to Seed 42 for remaining playback checks.
+        page.locator("aside button").filter(has_text="Seed 42").click()
+        page.get_by_label("Add signal", exact=True).select_option(label="Hip action")
+        page.get_by_text("First divergence", exact=True).click()
+        page.get_by_label("Playback speed", exact=True).select_option("1")
         page.set_viewport_size({"width": 375, "height": 800})
         page.wait_for_function("document.body.scrollWidth <= innerWidth", timeout=3000)
         page.set_viewport_size({"width": 1200, "height": 900})
