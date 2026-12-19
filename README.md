@@ -18,9 +18,9 @@ These are two independently recorded trials with different starting positions. T
 
 Watch SAC and TD3 hop side by side on seed 42. **Peak Δ** jumps to the largest gap in torso height. **Overlay** shows where the robots diverge, and **Same input** compares the actions both policies predict from SAC’s observations.
 
-[![PolicyDiff replay comparing SAC and TD3 in MuJoCo Hopper](https://raw.githubusercontent.com/adammong/policydiff/main/demo.gif)](https://raw.githubusercontent.com/adammong/policydiff/main/demo.mp4)
+[![PolicyDiff replay comparing SAC and TD3 in MuJoCo Hopper](https://raw.githubusercontent.com/adammong/policydiff/main/demos/demo.gif)](https://raw.githubusercontent.com/adammong/policydiff/main/demos/demo.mp4)
 
-[Watch the full 17-second demo (MP4)](https://raw.githubusercontent.com/adammong/policydiff/main/demo.mp4)
+[Watch the full 17-second demo (MP4)](https://raw.githubusercontent.com/adammong/policydiff/main/demos/demo.mp4)
 
 ## Interactive comparison
 
@@ -73,9 +73,9 @@ Exports embed both the demos and the requested data by default; pass `--no-demos
 
 ## 3D playback and joint heatmaps
 
-[![UR5e arm replay with per-joint differences and aligned heatmap strips](https://raw.githubusercontent.com/adammong/policydiff/main/arm-preview.jpg)](https://raw.githubusercontent.com/adammong/policydiff/main/arm-demo.mp4)
+[![UR5e arm replay with per-joint differences and aligned heatmap strips](https://raw.githubusercontent.com/adammong/policydiff/main/demos/arm-preview.jpg)](https://raw.githubusercontent.com/adammong/policydiff/main/demos/arm-demo.mp4)
 
-[Watch the arm walkthrough](https://raw.githubusercontent.com/adammong/policydiff/main/arm-demo.mp4) or run `policydiff serve --arm`. Switch between Hopper and UR5e in the viewer. Both demos run offline in the base install. The UR5e example compares a nominal controller with a scripted 180 ms delay in MuJoCo. Hopper uses the trained SAC and TD3 checkpoints.
+[Watch the arm walkthrough](https://raw.githubusercontent.com/adammong/policydiff/main/demos/arm-demo.mp4) or run `policydiff serve --arm`. Switch between Hopper and UR5e in the viewer. Both demos run offline in the base install. The UR5e example compares a nominal controller with a scripted 180 ms delay in MuJoCo. Hopper uses the trained SAC and TD3 checkpoints.
 
 1. Drag either view to orbit both cameras, scroll to zoom, and double-click to reset. **Overlay** shows A solid and B translucent in world coordinates. Disable **Joint heatmap** for original material colors in split view.
 2. Click a link to inspect its joint in the chart when its name matches a signal. Drag across a heat strip to scrub or use the peak button to seek the earliest maximum. For example, the arm's elbow peaks at 3.280 seconds.
@@ -411,7 +411,7 @@ Install extras from the checkout as needed.
 python -m pip install '.[sim]'
 policydiff evaluate results.json --seeds 42 7
 policydiff serve results.json
-python example_3d.py
+python examples/example_3d.py
 policydiff serve skeleton.json
 ```
 
@@ -515,9 +515,21 @@ MJX must be the same release as MuJoCo, so with the `sim` extra install `'.[sim,
 
 ## Development
 
-Run `python -m unittest test_recorder test_features test_diff test_geometry test_vla test_description test_jax test_mjx test_milestones`. Optional integration tests skip when dependencies are absent. Run `python test_report_browser.py` for report navigation. Run `python test_sync_browser.py` for sync modes and camera playback. Run `python test_browser.py` and `python test_mesh_browser.py` with Playwright and Chromium installed while serving the default demo on port 8765. Build a wheel with `python -m pip wheel . --no-deps -w dist`.
+Run `python -m unittest discover -s tests -v` from the repository root. Tests for optional integrations skip when their dependencies are absent.
 
-The bundled data was generated with Gymnasium 1.2.2, NumPy 2.5.5 and MuJoCo 3.3.7. The evaluate command downloads the two public archives in SOURCES.md unless sac.zip and td3.zip exist locally. It verifies their hashes and reads specific raw actor tensors into NumPy. Each actor uses two ReLU layers and a tanh output. SAC uses the deterministic mean. No pickle is executed by this command.
+Browser tests require Playwright and Chromium. Run these after installing the package.
+
+```bash
+python tests/browser/test_compare_browser.py
+python tests/browser/test_report_browser.py
+python tests/browser/test_sync_browser.py
+```
+
+With the default demo running on port 8765, run `python tests/browser/test_browser.py` and `python tests/browser/test_mesh_browser.py`.
+
+Build a wheel with `python -m pip wheel . --no-deps -w dist`.
+
+The bundled data was generated with Gymnasium 1.2.2, NumPy 2.5.5 and MuJoCo 3.3.7. The evaluate command downloads the two public archives in [SOURCES.md](docs/SOURCES.md) unless sac.zip and td3.zip exist locally. It verifies their hashes and reads specific raw actor tensors into NumPy. Each actor uses two ReLU layers and a tanh output. SAC uses the deterministic mean. No pickle is executed by this command.
 
 - Public Hopper-v3 policies were evaluated in Gymnasium Hopper-v4 with default reset noise, dt 0.008 s and 1,000-step horizon. The six seeds are illustrative. These results are specific to the simulator version and inference implementation. Floating-point differences can change trajectories.
 - Each Hopper frame contains 6 qpos, 6 qvel, 3 executed actions, 3 alternate predictions on this observation, 16 coordinates (two x,z endpoints each for torso, thigh, shin and foot), and transition reward. A null alternate prediction disables same-input mode on A. Episode score is the undiscounted sum of rewards.

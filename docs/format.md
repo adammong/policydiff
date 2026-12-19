@@ -29,7 +29,7 @@ A PolicyDiff recording file is UTF-8 JSON containing **strict RFC 8259 finite nu
 
 ### Gzip compression (`.json.gz`)
 
-Large recordings (especially those with embedded 3D meshes or JPEG frames) may be compressed as standard gzip-compressed UTF-8 JSON (`.json.gz`). For example, the bundled UR5e mesh demo [`policydiff/arm.json.gz`](../policydiff/arm.json.gz) is a standard gzip archive of the JSON array produced by `save()` (compressed with `gzip.compress(..., mtime=0)` in [`example_arm.py`](../example_arm.py) and decompressed on load by `policydiff serve --arm` / `export --arm`).
+Large recordings (especially those with embedded 3D meshes or JPEG frames) may be compressed as standard gzip-compressed UTF-8 JSON (`.json.gz`). For example, the bundled UR5e mesh demo [`policydiff/arm.json.gz`](../policydiff/arm.json.gz) is a standard gzip archive of the JSON array produced by `save()` (compressed with `gzip.compress(..., mtime=0)` in [`example_arm.py`](../examples/example_arm.py) and decompressed on load by `policydiff serve --arm` / `export --arm`).
 
 Decompressing a `.json.gz` file with `gunzip` or Python's `gzip.decompress()` yields a standard PolicyDiff `.json` file that passes `validate()` and `docs/format.schema.json`. All CLI trace inputs (`serve`, `diff`, `doctor`, `check`, `test`, `export`, `export-site`) read `.json.gz` transparently, and `save()`, `save_episodes()`, `save_run()`, and `policydiff tabular` gzip output automatically when the path ends in `.json.gz`.
 

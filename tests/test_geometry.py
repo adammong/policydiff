@@ -376,7 +376,7 @@ class Geometry(unittest.TestCase):
 
         from policydiff.geometry import bind_recordings, check_geometry, geometry_issues
 
-        fixture = Path(__file__).parent / "tests" / "fixtures" / "sdf_capsule.sdf"
+        fixture = Path(__file__).parent / "fixtures" / "sdf_capsule.sdf"
         poses = [[0.0, 0.0], [math.pi / 2, 0.0], [0.0, math.pi / 2]]
         run_a, run_b = Run("A"), Run("B")
         for run in (run_a, run_b):

@@ -1,6 +1,6 @@
 """Check viewer sync modes and flicker-free camera playback on a synthetic paired recording.
 
-Run with Playwright and Chromium installed: python test_sync_browser.py
+Run with Playwright and Chromium installed: python tests/browser/test_sync_browser.py
 """
 
 import base64

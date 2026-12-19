@@ -506,7 +506,7 @@ class SdfToUrdf(unittest.TestCase):
     def test_capsule_visual_collision_fixture_and_validation(self):
         from policydiff.description import sdf_to_urdf
 
-        fixture = Path(__file__).parent / "tests" / "fixtures" / "sdf_capsule.sdf"
+        fixture = Path(__file__).parent / "fixtures" / "sdf_capsule.sdf"
         robot = ET.fromstring(sdf_to_urdf(fixture))
         self.assertEqual(robot.get("name"), "capsule_arm")
 
@@ -803,7 +803,7 @@ class SdfModels(unittest.TestCase):
 
         from policydiff import load_model
 
-        fixture = Path(__file__).parent / "tests" / "fixtures" / "sdf_capsule.sdf"
+        fixture = Path(__file__).parent / "fixtures" / "sdf_capsule.sdf"
         model = load_model(fixture)
 
         # Base has visual + collision capsule; upper_arm has tilted visual capsule;

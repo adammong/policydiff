@@ -26,7 +26,7 @@ from policydiff import (
 from policydiff.artifacts import validate
 from policydiff.cli import read
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests" / "fixtures" / "format"
 SCHEMA_PATH = ROOT / "docs" / "format.schema.json"
 
