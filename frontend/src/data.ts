@@ -71,17 +71,29 @@ export function channels(ep: Episode) {
     unit: i < 2 ? "m" : i < 6 ? "rad" : i < 8 ? "m/s" : i < 12 ? "rad/s" : "",
   }));
 }
-export function series(ep: Episode, col: number) {
+export function series(
+  ep: Episode,
+  col: number,
+  warp?: [number[], number[]] | null,
+) {
   const [a, b] = ep.runs.map((r) => r.frames);
-  const sharedEnd = Math.min(a.length, b.length) - 1;
-  const end = Math.max(a.length, b.length) - 1;
+  // Timeline index i maps to row rowA(i) of A and rowB(i) of B. Raw time spans
+  // the longer run (rows past a run's end are absent); an alignment warp spans
+  // only its matched samples.
+  const rowA = (i: number) => (warp ? warp[0][i] : i);
+  const rowB = (i: number) => (warp ? warp[1][i] : i);
+  const sharedLen = warp
+    ? Math.min(warp[0].length, warp[1].length)
+    : Math.min(a.length, b.length);
+  const sharedEnd = Math.max(0, sharedLen - 1);
+  const end = warp ? sharedEnd : Math.max(a.length, b.length) - 1;
   let peak = 0,
     gap = -1,
     low = Infinity,
     high = -Infinity;
-  for (let i = 0; i <= sharedEnd; i++) {
-    const x = a[i][col],
-      y = b[i][col];
+  for (let i = 0; i < sharedLen; i++) {
+    const x = a[rowA(i)][col],
+      y = b[rowB(i)][col];
     low = Math.min(low, x, y);
     high = Math.max(high, x, y);
     const diff = Math.abs(y - x);
@@ -90,16 +102,18 @@ export function series(ep: Episode, col: number) {
       gap = diff;
     }
   }
-  for (const rows of [a, b]) {
-    for (let i = sharedEnd + 1; i < rows.length; i++) {
-      const v = rows[i][col];
-      low = Math.min(low, v);
-      high = Math.max(high, v);
+  if (!warp) {
+    for (const rows of [a, b]) {
+      for (let i = sharedEnd + 1; i < rows.length; i++) {
+        const v = rows[i][col];
+        low = Math.min(low, v);
+        high = Math.max(high, v);
+      }
     }
   }
   const y = (v: number) =>
     high === low ? 45 : 82 - (74 * (v - low)) / (high - low);
-  const x = (i: number) => (end > 0 ? (i / end) * 1000 : 0);
+  const x = (i: number) => (end > 0 ? (i / end) * 1000 : 500);
   // Bound SVG size while retaining the selected peak and shared boundary.
   const sampleIndexes = (limit: number) => {
     if (limit <= 0) return [0];
@@ -111,21 +125,20 @@ export function series(ep: Episode, col: number) {
   const sharedIndexes = sampleIndexes(sharedEnd);
   if (!sharedIndexes.includes(peak)) sharedIndexes.push(peak);
   sharedIndexes.sort((m, n) => m - n);
-  const lines = [a, b].map((rows) => {
-    const runEnd = rows.length - 1;
+  const point = (rows: Frame[], pick: (i: number) => number, i: number) =>
+    [x(i).toFixed(2), y(rows[pick(i)][col]).toFixed(2)].join(",");
+  const lines = [a, b].map((rows, k) => {
+    const pick = k === 0 ? rowA : rowB;
+    const runEnd = warp ? sharedEnd : rows.length - 1;
     const indexes = sampleIndexes(runEnd);
     if (runEnd >= peak && !indexes.includes(peak)) indexes.push(peak);
     if (runEnd >= sharedEnd && !indexes.includes(sharedEnd))
       indexes.push(sharedEnd);
     indexes.sort((m, n) => m - n);
-    return indexes
-      .map((i) => [x(i).toFixed(2), y(rows[i][col]).toFixed(2)].join(","))
-      .join(" ");
+    return indexes.map((i) => point(rows, pick, i)).join(" ");
   });
-  const sharedPaths = [a, b].map((rows) =>
-    sharedIndexes.map((i) =>
-      [x(i).toFixed(2), y(rows[i][col]).toFixed(2)].join(","),
-    ),
+  const sharedPaths = [a, b].map((rows, k) =>
+    sharedIndexes.map((i) => point(rows, k === 0 ? rowA : rowB, i)),
   );
   return {
     lines,
@@ -143,12 +156,18 @@ export function firstDivergence(
   col: number,
   threshold: number,
   durationMs: number,
+  warp?: [number[], number[]] | null,
 ) {
   const [a, b] = ep.runs.map((run) => run.frames);
+  const len = warp
+    ? Math.min(warp[0].length, warp[1].length)
+    : Math.min(a.length, b.length);
   const required = Math.max(1, Math.ceil(durationMs / (ep.dt * 1000) - 1e-9));
   let count = 0;
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    count = Math.abs(b[i][col] - a[i][col]) > threshold ? count + 1 : 0;
+  for (let i = 0; i < len; i++) {
+    const ra = warp ? warp[0][i] : i;
+    const rb = warp ? warp[1][i] : i;
+    count = Math.abs(b[rb][col] - a[ra][col]) > threshold ? count + 1 : 0;
     if (count === required) return i + 1 - count;
   }
   return null;
