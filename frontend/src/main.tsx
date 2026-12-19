@@ -17,6 +17,8 @@ import {
   RotateCcw,
   Columns2,
   LocateFixed,
+  Repeat,
+  X,
 } from "lucide-react";
 import {
   bookmarkFragment,
@@ -94,17 +96,37 @@ function makeBookmarkId() {
   );
 }
 
-type ChartProps = { frame: number; seek: (n: number) => void };
+type ChartProps = {
+  frame: number;
+  seek: (n: number) => void;
+  loopRange: [number, number] | null;
+  loopActive: boolean;
+};
 type Field = ReturnType<typeof channels>[number];
+
+function parseFrameBound(value: string): number | null {
+  if (value.trim() === "") return null;
+  const n = Number(value);
+  return Number.isInteger(n) ? n : null;
+}
 
 function Chart({
   data,
   frame,
   seek,
   label,
+  loopRange,
+  loopActive,
 }: ChartProps & { data: ReturnType<typeof series>; label: string }) {
   const { end, sharedEnd, lines, area } = data;
   const pct = (i: number) => (end > 0 ? (i / end) * 100 : 0) + "%";
+  const loopBand =
+    loopRange && end > 0
+      ? {
+          left: (loopRange[0] / end) * 100,
+          width: ((loopRange[1] - loopRange[0]) / end) * 100,
+        }
+      : null;
   return (
     <div className="relative chart">
       <svg
@@ -137,6 +159,16 @@ function Chart({
           />
         ))}
       </svg>
+      {loopBand && (
+        <div
+          className={"loop-band" + (loopActive ? " active" : "")}
+          aria-hidden="true"
+          style={{
+            left: loopBand.left + "%",
+            width: loopBand.width + "%",
+          }}
+        />
+      )}
       <div
         className="absolute inset-y-0 w-px bg-gray-300"
         style={{ left: pct(frame) }}
@@ -159,6 +191,8 @@ function ExtraChart({
   field,
   frame,
   seek,
+  loopRange,
+  loopActive,
   remove,
 }: ChartProps & { ep: Episode; field: Field; remove: () => void }) {
   const { name, col, unit } = field;
@@ -188,6 +222,8 @@ function ExtraChart({
         frame={frame}
         seek={seek}
         label={name + " replay frame"}
+        loopRange={loopRange}
+        loopActive={loopActive}
       />
     </>
   );
@@ -398,6 +434,9 @@ function App() {
   const [position, setPosition] = useState<number | null>(initial.frame);
   const [playing, play] = useState(false);
   const [speed, setSpeed] = useState(1);
+  const [loopStartInput, setLoopStartInput] = useState("");
+  const [loopEndInput, setLoopEndInput] = useState("");
+  const [loopActive, setLoopActive] = useState(false);
   const fields = useMemo(() => channels(ep), [ep]);
   const { col, name, unit } = fields[signal];
   const [extra, setExtra] = useState<number[]>(initial.extra);
@@ -413,7 +452,53 @@ function App() {
   );
   const values = rawFrames.map((f) => (f ? f[col] : undefined));
   const shared = frame <= sharedEnd && values[0] !== undefined && values[1] !== undefined;
+  const frameRef = useRef(frame);
+  frameRef.current = frame;
+  const parsedLoopStart = parseFrameBound(loopStartInput);
+  const parsedLoopEnd = parseFrameBound(loopEndInput);
+  const hasLoopBounds =
+    loopStartInput.trim() !== "" || loopEndInput.trim() !== "";
+  const loopValid =
+    parsedLoopStart !== null &&
+    parsedLoopEnd !== null &&
+    parsedLoopStart >= 0 &&
+    parsedLoopEnd <= end &&
+    parsedLoopStart < parsedLoopEnd;
+  const loopRange: [number, number] | null = loopValid
+    ? [parsedLoopStart, parsedLoopEnd]
+    : null;
+  const loopStart = loopActive && loopRange ? loopRange[0] : null;
+  const loopEnd = loopActive && loopRange ? loopRange[1] : null;
+  const loopInvalidMessage = !hasLoopBounds
+    ? null
+    : loopStartInput.trim() === "" || loopEndInput.trim() === ""
+      ? "Set both loop bounds"
+      : parsedLoopStart === null || parsedLoopEnd === null
+        ? "Use whole frame numbers"
+        : parsedLoopStart < 0 || parsedLoopEnd > end
+          ? `Bounds must be 0–${end}`
+          : parsedLoopStart >= parsedLoopEnd
+            ? "Start must be < end"
+            : null;
   const time = (i: number) => format(i * ep.dt);
+  function updateLoopBounds(nextStart: string, nextEnd: string) {
+    setLoopStartInput(nextStart);
+    setLoopEndInput(nextEnd);
+    const s = parseFrameBound(nextStart);
+    const e = parseFrameBound(nextEnd);
+    if (s === null || e === null || s < 0 || e > end || s >= e) {
+      setLoopActive(false);
+    }
+  }
+  function clearLoop() {
+    setLoopStartInput("");
+    setLoopEndInput("");
+    setLoopActive(false);
+  }
+  function toggleLoop() {
+    if (!loopValid) return;
+    setLoopActive(!loopActive);
+  }
   function seek(n: number) {
     play(false);
     setPosition(Math.min(end, Math.max(0, n)));
@@ -424,6 +509,18 @@ function App() {
     setSignal(i);
   }
   function choose(i: number) {
+    const nextEp = episodes[i];
+    const newEnd = playbackEnd(nextEp);
+    if (
+      (hasLoopBounds || loopActive) &&
+      (parsedLoopStart === null ||
+        parsedLoopEnd === null ||
+        parsedLoopStart < 0 ||
+        parsedLoopEnd > newEnd ||
+        parsedLoopStart >= parsedLoopEnd)
+    ) {
+      clearLoop();
+    }
     setExtra([]);
     setIndex(i);
     const def = defaultState(episodes[i]);
@@ -504,24 +601,48 @@ function App() {
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
   function toggle() {
-    if (!playing && frame === end) setPosition(0);
+    if (!playing) {
+      if (loopActive && loopRange) {
+        if (frame < loopRange[0] || frame >= loopRange[1]) {
+          setPosition(loopRange[0]);
+        }
+      } else if (frame === end) {
+        setPosition(0);
+      }
+    }
     play(!playing);
   }
   useEffect(() => {
     if (!playing) return;
+    const looping = loopStart !== null && loopEnd !== null;
     let id = 0,
       previous = performance.now(),
-      cursor = frame;
+      cursor = frameRef.current;
+    if (looping && (cursor < loopStart || cursor >= loopEnd)) {
+      cursor = loopStart;
+      setPosition(loopStart);
+    }
     function advance(now: number) {
       cursor += (Math.max(0, now - previous) * speed) / (ep.dt * 1000);
       previous = now;
+      if (looping) {
+        const span = loopEnd - loopStart + 1;
+        if (cursor >= loopEnd + 1) {
+          cursor = loopStart + ((cursor - loopStart) % span);
+        }
+        setPosition(
+          Math.min(loopEnd, Math.max(loopStart, Math.floor(cursor))),
+        );
+        id = requestAnimationFrame(advance);
+        return;
+      }
       setPosition(Math.min(end, Math.floor(cursor)));
       if (cursor >= end) play(false);
       else id = requestAnimationFrame(advance);
     }
     id = requestAnimationFrame(advance);
     return () => cancelAnimationFrame(id);
-  }, [playing, speed, ep, end]);
+  }, [playing, speed, ep, end, loopStart, loopEnd]);
   useEffect(() => {
     function press(event: KeyboardEvent) {
       if (
@@ -800,6 +921,96 @@ function App() {
                   Peak gap
                 </button>
               </div>
+              <div
+                className="loop-bar flex flex-wrap items-center gap-2"
+                role="group"
+                aria-label="Loop interval"
+              >
+                <button
+                  type="button"
+                  className="box"
+                  aria-pressed={loopActive}
+                  disabled={!loopValid}
+                  onClick={toggleLoop}
+                >
+                  <Repeat />
+                  Loop
+                </button>
+                <div className="loop-field">
+                  <label htmlFor="loop-start">Start</label>
+                  <input
+                    id="loop-start"
+                    aria-label="Loop start"
+                    type="number"
+                    min="0"
+                    max={end}
+                    step="1"
+                    placeholder="0"
+                    value={loopStartInput}
+                    onChange={(e) =>
+                      updateLoopBounds(e.target.value, loopEndInput)
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="loop-set"
+                    aria-label="Set loop start"
+                    title={`Set loop start to frame ${frame}`}
+                    onClick={() =>
+                      updateLoopBounds(String(frame), loopEndInput)
+                    }
+                  >
+                    Set
+                  </button>
+                </div>
+                <div className="loop-field">
+                  <label htmlFor="loop-end">End</label>
+                  <input
+                    id="loop-end"
+                    aria-label="Loop end"
+                    type="number"
+                    min="0"
+                    max={end}
+                    step="1"
+                    placeholder={String(end)}
+                    value={loopEndInput}
+                    onChange={(e) =>
+                      updateLoopBounds(loopStartInput, e.target.value)
+                    }
+                  />
+                  <button
+                    type="button"
+                    className="loop-set"
+                    aria-label="Set loop end"
+                    title={`Set loop end to frame ${frame}`}
+                    onClick={() =>
+                      updateLoopBounds(loopStartInput, String(frame))
+                    }
+                  >
+                    Set
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  aria-label="Clear loop"
+                  title="Clear loop interval"
+                  disabled={!hasLoopBounds && !loopActive}
+                  onClick={clearLoop}
+                >
+                  <X />
+                  Clear
+                </button>
+                {loopRange && (
+                  <code className="loop-meta">
+                    {time(loopRange[0])}–{time(loopRange[1])} s
+                  </code>
+                )}
+                {loopInvalidMessage && (
+                  <small className="loop-error" role="status">
+                    {loopInvalidMessage}
+                  </small>
+                )}
+              </div>
               <section>
                 <div className="flex items-center justify-between mb-2">
                   <select
@@ -830,6 +1041,8 @@ function App() {
                   frame={frame}
                   seek={seek}
                   label="Replay frame"
+                  loopRange={loopRange}
+                  loopActive={loopActive}
                 />
                 {extra.map((i) => (
                   <ExtraChart
@@ -838,6 +1051,8 @@ function App() {
                     field={fields[i]}
                     frame={frame}
                     seek={seek}
+                    loopRange={loopRange}
+                    loopActive={loopActive}
                     remove={() => setExtra(extra.filter((j) => j !== i))}
                   />
                 ))}
