@@ -43,6 +43,7 @@ policydiff serve skeleton.json
 - **ROS 1 `.bag` and ROS 2 `.db3` bags**. Install `python -m pip install '.[ros]'` (no ROS installation required). Use `from policydiff.adapters import rosbag` (or the `ros1_bag` and `ros2_db3` aliases). Call `a, dt = rosbag('run.bag', 'A')` on a ROS 1 `.bag` file, a ROS 2 sqlite3 bag directory, or a `.db3` file to read `sensor_msgs/msg/JointState` messages on `/joint_states` (or another `topic`). Positions map to state signals and efforts map to `<joint> effort` action signals, matching `ros2_mcap`; pass `action='velocity'` or `action='auto'` when effort is absent. Verify matching signal schemas, intervals, and time origins before saving; irregular logs need external resampling.
 - **HDF5 datasets (robomimic, ALOHA, LIBERO)**. Install `python -m pip install '.[hdf5]'`. Use `from policydiff.adapters import hdf5, hdf5_episodes`. `hdf5_episodes('demos.hdf5')` lists available episodes (`demo_0`, `demo_1`, ... for robomimic/LIBERO; `/` for single-episode ALOHA files). Call `a, dt = hdf5('demos.hdf5', 'A', demo='demo_0')` to auto-detect robomimic/LIBERO (`data/demo_<N>/obs/*`, `actions`, optional `rewards`, inferring `dt` from `data.attrs["env_args"]` `control_freq`) or ALOHA (`/observations/qpos`, optional `qvel`/`effort`, `/action`, optional `/rewards`, using `dt` or file `dt`/`fps` attributes). Camera/uint8 image tensors are skipped automatically; only numeric 1D/2D low-dim vectors are loaded. Pass `obs_keys`, `action_key`, or `dt` to filter signals or override defaults, then save matching runs with `policydiff.save`.
 - **Isaac Lab**. Call `policydiff.adapters.isaac_sample(run, env, actions, index=0)` for one environment or `policydiff.adapters.isaac_batch_sample(recorder, env, actions, rewards=..., dones=..., robot='robot')` with a `BatchedRecorder` before stepping a batched scene with a robot articulation. Pass `indices=...` to record a subset of environments. These hooks expect `joint_names` and `joint_pos` and have not been verified on an Isaac installation. For exported policies, see [TorchScript policies](comparison.md#torchscript-policies).
+- **PyBullet and Genesis**. See [PyBullet and Genesis](#pybullet-and-genesis) below.
 - **Sim-to-real**. See [Sim-to-real replay](#sim-to-real-replay) below to replay a hardware recording's commands in MuJoCo and measure the gap. `policydiff diff pair.json --lag` estimates B's delay behind A on every state signal. In Python, `policydiff.adapters.tracking(a, b, 'Joint 1 (rad)', dt, max_shift=20)` does the same for one signal on `Run` objects, or on runs loaded from a saved file with `signals=episode['signals']`. These estimates search whole-sample shifts on a fixed interior window. Periodic signals can have ambiguous matches. The estimate alone does not identify the cause of a delay.
 
 ### Sim-to-real replay
@@ -133,3 +134,60 @@ runs = playground(env, a, "PPO", seeds=range(8))   # one Run per seed
 ```
 
 MJX must be the same release as MuJoCo, so with the `sim` extra install `'.[sim,mjx]' mujoco-mjx==3.3.7`. For a plain MJX model without Playground, `policydiff.mjx.mjx_rollout(mj_model, policy, name, seeds, steps=..., substeps=...)` calls `policy(mjx_data, key)` for the control vector, starts from keyframe 0 (or qpos0), records reward as zero and uses `mj_model.opt.timestep * substeps` as the interval. `compare_playground` accepts any object with `reset(key)`, `step(state, action)`, `mj_model` and `dt`, and a state with `data`, `obs`, `reward` and `done`.
+
+## PyBullet and Genesis
+
+Both PyBullet and Genesis load URDF and MJCF robot descriptions directly, so PolicyDiff can record joint trajectories and attach compiled 3D geometry for side-by-side WebGL replay via `policydiff.geometry.attach_model` (lazy-importing `mujoco` and optional mesh tools). All helpers live in `policydiff.simulators` and are re-exported from `policydiff.adapters`.
+
+```bash
+python -m pip install '.[pybullet]'   # PyBullet + NumPy
+python -m pip install '.[genesis]'    # Genesis + NumPy
+python -m pip install '.[sim,urdf]'   # optional: compile URDF/MJCF for 3D replay
+```
+
+### PyBullet
+
+- `pybullet_sample(run, client, body_id, action, reward=0.0, *, joint_indices=None, include_velocities=True, include_base=False, image=None, image_size=224)` inspects `getNumJoints` / `getJointInfo`, filters out `JOINT_FIXED` joints (decoding `bytes` names as UTF-8), reads `getJointStates` (and optional `getBasePositionAndOrientation`), logs `action_0, ...`, and optionally downscales RGB/RGBA `getCameraImage` frames to JPEG (set `image_size=0` to disable).
+- `record_pybullet(client, body_id, step_fn, predict, name, seed=0, *, steps=200, model_path=None, joint_indices=None, include_velocities=True, include_base=False, camera=None, image_size=224, attach_model=False, dt=None, source="PyBullet")` reads `dt` from `client.getPhysicsEngineParameters()["fixedTimeStep"]` (override with `dt=...`), calls `step_fn(action)` returning `(obs, reward, done[, info])` or `(obs, reward, terminated, truncated, info)`, optionally captures camera images per step, and sets `run.dt` and `run.outcome`.
+- `pybullet_attach_model(run, model_path, qpos_rows, *, action_unit=None)` attaches URDF or MJCF 3D geometry and forward kinematics. Pass `attach_model=True, model_path="robot.urdf"` to `record_pybullet` to attach automatically. When `include_base=True`, PyBullet's `(x, y, z, w)` base quaternion is converted to MuJoCo's `(w, x, y, z)` free-joint order.
+
+```python
+from policydiff import save
+from policydiff.adapters import record_pybullet
+
+run_a = record_pybullet(
+    p, robot_id, step_env, policy_a, "Baseline", seed=0,
+    steps=100, model_path="arm.urdf", attach_model=True,
+    camera={"width": 320, "height": 240, "viewMatrix": view, "projectionMatrix": proj},
+)
+run_b = record_pybullet(
+    p, robot_id, step_env, policy_b, "Candidate", seed=0,
+    steps=100, model_path="arm.urdf", attach_model=True,
+)
+save("pybullet_pair.json.gz", run_a, run_b, dt=run_a.dt, seed=0, task="ArmReach")
+```
+
+### Genesis
+
+- `genesis_sample(run, entity, action, reward=0.0, *, env_index=None, include_velocities=True, image=None, image_size=224)` reads `entity.get_dofs_position()` and optional `entity.get_dofs_velocity()` for Python lists, NumPy arrays, or PyTorch-like tensors (`.detach().cpu().tolist()`). It maps DOFs to non-fixed joint names from `entity.joints` and supports both unbatched 1D `(n_dofs,)` and batched 2D `(n_envs, n_dofs)` tensors via `env_index`.
+- `record_genesis(scene, entity, predict, name, seed=0, *, steps=200, model_path=None, obs_fn=None, reward_fn=None, done_fn=None, env_index=None, include_velocities=True, attach_model=False, control_mode="position", step_fn=None, dt=None, source="Genesis")` reads `dt = scene.sim_options.dt`, calls `entity.control_dofs_position` or `entity.control_dofs_force` (or a custom `step_fn(action)`), steps `scene.step()`, and optionally attaches URDF/MJCF 3D geometry.
+- `record_genesis_batch(scene, entity, predict, names, seeds, *, steps=200, obs_fn=None, reward_fn=None, done_fn=None, include_velocities=True, model_path=None, attach_model=False, control_mode="position", step_fn=None, dt=None, source="Genesis")` records parallel Genesis environments via `BatchedRecorder`, freezing each environment on first `done`/`truncated` so autoreset frames do not contaminate finished runs. Pass a policy name string or one name per seed for `names`. `done_fn` may return a 1D `dones` sequence or a `(terminated, truncated)` tuple.
+- `genesis_attach_model(run, model_path, qpos_rows, *, action_unit=None)` attaches URDF or MJCF 3D geometry and forward kinematics.
+
+```python
+from policydiff import pair_runs, save_episodes
+from policydiff.adapters import record_genesis, record_genesis_batch
+
+runs_a = record_genesis_batch(
+    scene, robot, policy_a, "Baseline", seeds=[0, 1, 2],
+    steps=100, reward_fn=reward_fn, done_fn=done_fn,
+    model_path="arm.urdf", attach_model=True,
+)
+runs_b = record_genesis_batch(
+    scene, robot, policy_b, "Candidate", seeds=[0, 1, 2],
+    steps=100, reward_fn=reward_fn, done_fn=done_fn,
+    model_path="arm.urdf", attach_model=True,
+)
+dt = scene.sim_options.dt
+save_episodes("genesis_pair.json.gz", pair_runs(runs_a, runs_b, dt=dt, task="ArmReach"))
+```
