@@ -26,7 +26,7 @@ if __name__ == "__main__":
         p.locator("#seek").press("End")
         assert "Outside" in p.inner_text("#heatStatus")
         assert p.locator(".heatRow output").first.inner_text() == "—"
-        p.click("#changeRobot")
+        p.select_option("#changeRobot", "arm")
         assert p.locator(".heatRow").count() == 6
         assert p.locator(".heatRow output").nth(2).inner_text() == "0.324 rad"
         assert p.evaluate("ep.model.geoms.length") == 20
@@ -65,7 +65,7 @@ if __name__ == "__main__":
             p.click("#exportBtn")
         path = Path(temp) / "mesh.json"
         download.value.save_as(path)
-        p.click("#changeRobot")
+        p.select_option("#changeRobot", "demo")
         p.click("#importBtn")
         p.set_input_files("#file", path)
         p.wait_for_selector("#modal", state="hidden")

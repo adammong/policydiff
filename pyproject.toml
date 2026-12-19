@@ -67,4 +67,4 @@ policydiff = "policydiff.cli:main"
 [tool.setuptools]
 packages = ["policydiff"]
 [tool.setuptools.package-data]
-policydiff = ["*.js", "*.css", "*.html", "episodes.json", "arm.json.gz", "*-LICENSE.txt"]
+policydiff = ["*.js", "*.css", "*.html", "episodes.json", "arm.json.gz", "humanoid.json.gz", "bimanual.json.gz", "*-LICENSE.txt"]
