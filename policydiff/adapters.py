@@ -31,6 +31,11 @@ from .recorder import (
     record_gym,
     record_vector_gym,
 )
+from .robosuite_adapter import (
+    record_robosuite,
+    robosuite_attach_model,
+    robosuite_sample,
+)
 from .tabular import (
     DEFAULT_DT_ABS_TOL,
     DEFAULT_DT_TOL,
