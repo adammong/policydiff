@@ -23,6 +23,7 @@ import operator
 from pathlib import Path
 import re
 from typing import Any
+import warnings
 
 from .recorder import Run
 
@@ -159,6 +160,11 @@ def _resolve_dt(
     inferred = _dt_from_metadata(*metadata_sources)
     if inferred is not None:
         return inferred
+    warnings.warn(
+        f"RLDS metadata has no dt, control_freq or fps; assuming dt={DEFAULT_DT:g} s. "
+        "Pass dt= or fps= with the dataset's real control rate.",
+        stacklevel=3,
+    )
     return DEFAULT_DT
 
 
@@ -711,6 +717,7 @@ def _open_tfds_dataset(
     *,
     split: str = "train",
     data_dir: str | Path | None = None,
+    download: bool = False,
 ) -> tuple[Any, dict[str, Any]]:
     """Open a TFDS dataset from a local builder directory or registered dataset name."""
     tfds = _require_tfds()
@@ -733,7 +740,19 @@ def _open_tfds_dataset(
     load_kwargs: dict[str, Any] = {"split": split}
     if data_dir is not None:
         load_kwargs["data_dir"] = str(data_dir)
-    ds = tfds.load(name, **load_kwargs)
+    # Open X-Embodiment datasets can be hundreds of GB; never download implicitly.
+    load_kwargs["download"] = bool(download)
+    try:
+        ds = tfds.load(name, **load_kwargs)
+    except Exception as exc:
+        if download:
+            raise
+        raise ValueError(
+            f"TFDS dataset {name!r} is not prepared locally"
+            + (f" in {data_dir}" if data_dir is not None else "")
+            + f" ({exc}). Pass data_dir= pointing at a prepared copy, or download=True "
+            "to let TFDS download and prepare it."
+        ) from exc
     return ds, {"name": name}
 
 
@@ -750,6 +769,7 @@ def _load_source_episodes(
     *,
     split: str = "train",
     data_dir: str | Path | None = None,
+    download: bool = False,
 ) -> tuple[Iterable[Any], dict[str, Any], str]:
     """Normalize a source into (episodes_iterable, metadata, task_label)."""
     if _is_local_path(source):
@@ -768,7 +788,9 @@ def _load_source_episodes(
         raise FileNotFoundError(f"Missing RLDS source: {p}")
 
     if _is_dataset_name(source):
-        ds, meta = _open_tfds_dataset(source, split=split, data_dir=data_dir)
+        ds, meta = _open_tfds_dataset(
+            source, split=split, data_dir=data_dir, download=download
+        )
         return _as_episode_iterable(ds), meta, str(source)
 
     if isinstance(source, Mapping):
@@ -895,12 +917,13 @@ def rlds_episodes(
     *,
     split: str = "train",
     data_dir: str | Path | None = None,
+    download: bool = False,
 ) -> list[Any]:
     """List episodes available in a TFDS dataset, local RLDS fixture, or iterable."""
     from .adapters import EpisodeRef
 
     episodes_iter, top_meta, task = _load_source_episodes(
-        source, split=split, data_dir=data_dir
+        source, split=split, data_dir=data_dir, download=download
     )
     refs: list[EpisodeRef] = []
     for idx, ep_obj in enumerate(episodes_iter):
@@ -938,6 +961,7 @@ def rlds(
     *,
     split: str = "train",
     data_dir: str | Path | None = None,
+    download: bool = False,
     dt: float | None = None,
     fps: float | None = None,
     origin: str = "Dataset",
@@ -951,11 +975,12 @@ def rlds(
 
     ``source`` may be a TFDS dataset directory, a TFDS dataset name, a local
     ``.json`` / ``.jsonl`` RLDS fixture, or an iterable of episode objects /
-    step-list iterables.
+    step-list iterables. A TFDS name is only read from an already prepared
+    copy unless ``download=True``.
     """
     ep_idx = _parse_episode_index(episode)
     episodes_iter, top_meta, _task = _load_source_episodes(
-        source, split=split, data_dir=data_dir
+        source, split=split, data_dir=data_dir, download=download
     )
 
     selected = None

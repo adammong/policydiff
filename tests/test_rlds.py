@@ -171,7 +171,8 @@ class RldsAdapterTests(unittest.TestCase):
 
     def test_dt_fps_and_metadata_resolution(self):
         steps = _make_oxe_steps(num_steps=2)
-        _, default_dt = rlds_from_steps(steps, "Default")
+        with self.assertWarnsRegex(UserWarning, "assuming dt=0.1"):
+            _, default_dt = rlds_from_steps(steps, "Default")
         self.assertAlmostEqual(default_dt, 0.1)
 
         _, fps_dt = rlds_from_steps(steps, "FPS", fps=20.0)
@@ -371,8 +372,11 @@ class RldsAdapterTests(unittest.TestCase):
         fake_tfds = types.ModuleType("tensorflow_datasets")
         fake_tfds.builder_from_directory = lambda builder_dir: _FakeBuilder(builder_dir)
 
-        def _fake_load(name, split="train", data_dir=None):
+        def _fake_load(name, split="train", data_dir=None, download=True):
             calls["load"] = (name, split, data_dir)
+            calls["download"] = download
+            if name == "not_prepared" and not download:
+                raise AssertionError("Dataset not_prepared: could not find data")
             return _FakeTFDataset([fake_ep])
 
         fake_tfds.load = _fake_load
@@ -407,8 +411,14 @@ class RldsAdapterTests(unittest.TestCase):
                     data_dir="/data/oxe",
                 )
                 self.assertEqual(calls["load"], ("bridge_dataset", "train", "/data/oxe"))
+                self.assertIs(calls["download"], False)
                 self.assertAlmostEqual(dt_name, 0.1)
                 self.assertEqual(len(run_name.frames), 3)
+
+                with self.assertRaisesRegex(ValueError, "not prepared locally.*download=True"):
+                    rlds("not_prepared", 0, "Missing")
+                rlds("not_prepared", 0, "Fetched", download=True, dt=0.05)
+                self.assertIs(calls["download"], True)
 
     def test_missing_tfds_raises_missing_extra_error(self):
         with TemporaryDirectory() as tmp:
