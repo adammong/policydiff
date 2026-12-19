@@ -1,10 +1,13 @@
-"""Load robot descriptions (MJCF, URDF, xacro, SDF) into a MuJoCo model.
+"""Load robot descriptions (MJCF, URDF, xacro, SDF, USD) into a MuJoCo model.
 
-URDF, xacro and Gazebo SDF files are preprocessed before MuJoCo compiles them:
+URDF, xacro, Gazebo SDF and OpenUSD / Isaac Sim files are preprocessed before
+MuJoCo compiles them:
 
 - xacro is expanded with optional ``name:=value`` arguments.
 - Gazebo ``.sdf`` ``<model>`` descriptions are converted to URDF (world files
   and plugins are out of scope).
+- OpenUSD ``.usd``/``.usda``/``.usdc`` articulations are converted to URDF
+  (via optional ``usd-core`` / ``pxr``, or a stdlib fallback for ASCII ``.usda``).
 - ``package://``, ``model://`` and ``file://`` mesh URIs become absolute paths.
 - Meshes MuJoCo cannot read (Collada ``.dae`` and others) are converted to
   temporary OBJ files with trimesh, applying the Collada unit scale and up axis.
@@ -49,8 +52,20 @@ def is_sdf(path):
     return Path(path).suffix.lower() == ".sdf"
 
 
+def is_usd(path):
+    from .usd_description import is_usd as _is_usd
+
+    return _is_usd(path)
+
+
+def usd_to_urdf(path, *, scratch=None):
+    from .usd_description import usd_to_urdf as _usd_to_urdf
+
+    return _usd_to_urdf(path, scratch=scratch)
+
+
 def load_model(path, *, packages=None, xacro_args=None):
-    """Compile a local MJCF, URDF, xacro or Gazebo SDF file into an MjModel.
+    """Compile a local MJCF, URDF, xacro, Gazebo SDF or OpenUSD file into an MjModel.
 
     ``packages`` maps ROS package or Gazebo model names to directories and
     takes precedence over ``ROS_PACKAGE_PATH``, ``AMENT_PREFIX_PATH``,
@@ -66,7 +81,8 @@ def load_model(path, *, packages=None, xacro_args=None):
         raise ValueError(f"Missing robot description {path}")
     urdf = path.suffix.lower() == ".urdf" or is_xacro(path)
     sdf = is_sdf(path)
-    if not (urdf or sdf):
+    usd = is_usd(path)
+    if not (urdf or sdf or usd):
         if packages or xacro_args:
             raise ValueError(
                 "Package and xacro options apply to URDF, xacro and SDF only"
@@ -75,20 +91,23 @@ def load_model(path, *, packages=None, xacro_args=None):
     if xacro_args and not is_xacro(path):
         raise ValueError("xacro arguments require a .xacro file")
     resolver = PackageResolver(path, packages)
-    try:
-        if is_xacro(path):
-            robot = ET.fromstring(expand_xacro(path, xacro_args, resolver))
-        elif sdf:
-            robot = ET.fromstring(sdf_to_urdf(path))
-        else:
-            robot = ET.parse(path).getroot()
-    except ET.ParseError as exc:
-        raise ValueError(f"Malformed URDF XML in {path}: {exc}") from exc
-    if robot.tag != "robot":
-        raise ValueError(f"Expected a URDF <robot> in {path}")
-    mimics = _urdf_mimics(robot)
     with tempfile.TemporaryDirectory(prefix="policydiff-mesh-") as scratch:
-        prepare_urdf(robot, path, resolver, Path(scratch))
+        scratch_dir = Path(scratch)
+        try:
+            if is_xacro(path):
+                robot = ET.fromstring(expand_xacro(path, xacro_args, resolver))
+            elif sdf:
+                robot = ET.fromstring(sdf_to_urdf(path))
+            elif usd:
+                robot = ET.fromstring(usd_to_urdf(path, scratch=scratch_dir))
+            else:
+                robot = ET.parse(path).getroot()
+        except ET.ParseError as exc:
+            raise ValueError(f"Malformed URDF XML in {path}: {exc}") from exc
+        if robot.tag != "robot":
+            raise ValueError(f"Expected a URDF <robot> in {path}")
+        mimics = _urdf_mimics(robot)
+        prepare_urdf(robot, path, resolver, scratch_dir)
         try:
             model = mj.MjModel.from_xml_string(ET.tostring(robot, encoding="unicode"))
         except ValueError as exc:

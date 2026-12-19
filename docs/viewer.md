@@ -23,6 +23,25 @@ policydiff check pair.json --tolerance 5
 
 Exports embed both the demos and the requested data by default; pass `--no-demos` to omit the bundled demos, or use `export-site` to write split static assets with lazy-loaded `arm.json.gz`. Keep exports private when recordings are sensitive. The check command prints paired B minus A returns and duration differences. It exits 1 if any B return drops more than the tolerance in absolute reward units, 0 on pass and 2 for an input error. The demo has one lower return at seed 7. This is a screening threshold, not a significance test. Logs without rewards default to zero and cannot establish a reward regression.
 
+## Notebooks (JupyterLab, Classic Notebook, VS Code, Colab)
+
+Render the viewer inline in a sandboxed `<iframe srcdoc="...">` with no localhost server required:
+
+```python
+import policydiff
+
+# Bundled Hopper demo (omits the large UR5e demo by default)
+policydiff.show()
+
+# From a .json or .json.gz recording path
+policydiff.show("pair.json", height=640)
+
+# From an episode dict, a list of episode dicts, or a (run_a, run_b, dt) tuple
+policydiff.show((run_a, run_b, 0.02))
+```
+
+`demos=False` is the default so saved notebook outputs stay small; pass `demos=True` to include both bundled demos inside the iframe. `IPython` is imported lazily, so the base install remains dependency-free. When called inside an active IPython shell, `show()` calls `IPython.display.display(HTML(...))` and returns `None` to avoid duplicate output; outside a shell, it returns a wrapper implementing `_repr_html_()`. Use `policydiff.show_html(...)` when you want the escaped iframe HTML string directly.
+
 ## Interactive comparison
 
 Run `policydiff` or `policydiff compare` after installation for the dark 3D Hopper replay. Drag to orbit, scroll to zoom, and scrub the signal chart to move both recordings. **Peak gap** jumps to the largest absolute difference in the selected signal over the shared frames. **Inspect** shows frame values.

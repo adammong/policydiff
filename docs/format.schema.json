@@ -287,6 +287,67 @@
         "type": "number"
       }
     },
+    "clockAlignment": {
+      "type": "object",
+      "description": "Optional clock alignment metadata describing how paired runs' start times relate.",
+      "required": ["mode", "origin_a", "origin_b", "offset_seconds"],
+      "additionalProperties": false,
+      "dependentRequired": {
+        "overlap_start": ["overlap_end"],
+        "overlap_end": ["overlap_start"]
+      },
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["relative", "shared"]
+        },
+        "origin_a": {
+          "type": "number"
+        },
+        "origin_b": {
+          "type": "number"
+        },
+        "offset_seconds": {
+          "type": "number"
+        },
+        "overlap_start": {
+          "type": "number"
+        },
+        "overlap_end": {
+          "type": "number"
+        }
+      }
+    },
+    "resampling": {
+      "type": "object",
+      "description": "Metadata recorded when a run was resampled onto a uniform time grid.",
+      "required": ["method", "action_method", "target_dt", "source_samples", "output_samples", "source_irregular"],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": ["linear", "zoh"]
+        },
+        "action_method": {
+          "type": "string",
+          "enum": ["linear", "zoh"]
+        },
+        "target_dt": {
+          "$ref": "#/$defs/dt"
+        },
+        "source_samples": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "output_samples": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "source_irregular": {
+          "type": "boolean"
+        }
+      }
+    },
     "altActions": {
       "type": "array",
       "minItems": 2,
@@ -347,6 +408,10 @@
         "score": {
           "type": "number"
         },
+        "has_rewards": {
+          "type": "boolean",
+          "description": "Whether frame rewards were measured. Omitted or true means rewards are available; false marks placeholder rewards as unscored."
+        },
         "frames": {
           "type": "array",
           "minItems": 2,
@@ -359,6 +424,13 @@
         },
         "timestamps": {
           "$ref": "#/$defs/timestamps"
+        },
+        "time_origin": {
+          "type": "number",
+          "description": "Original start timestamp of the run, in seconds."
+        },
+        "resampling": {
+          "$ref": "#/$defs/resampling"
         },
         "motion": {
           "$ref": "#/$defs/motion"
@@ -416,6 +488,9 @@
         },
         "timestamps": {
           "$ref": "#/$defs/timestamps"
+        },
+        "clock_alignment": {
+          "$ref": "#/$defs/clockAlignment"
         },
         "model": {
           "$ref": "#/$defs/model"
@@ -495,6 +570,10 @@
         "score": {
           "type": "number"
         },
+        "has_rewards": {
+          "type": "boolean",
+          "description": "Whether frame rewards were measured. Omitted or true means rewards are available; false marks placeholder rewards as unscored."
+        },
         "frames": {
           "type": "array",
           "minItems": 2,
@@ -504,6 +583,13 @@
         },
         "timestamps": {
           "$ref": "#/$defs/timestamps"
+        },
+        "time_origin": {
+          "type": "number",
+          "description": "Original start timestamp of the run, in seconds."
+        },
+        "resampling": {
+          "$ref": "#/$defs/resampling"
         }
       }
     },
@@ -537,6 +623,9 @@
         },
         "timestamps": {
           "$ref": "#/$defs/timestamps"
+        },
+        "clock_alignment": {
+          "$ref": "#/$defs/clockAlignment"
         }
       }
     }

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 import gzip
+import io
 import json
 import math
 import pickle
@@ -14,7 +15,7 @@ import zipfile
 import operator
 import re
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, runtime_checkable
 
 from .artifacts import validate
@@ -24,6 +25,7 @@ from .recorder import (
     BatchedRecorder,
     Run,
     _tolist,
+    episode as _build_episode,
     pair_runs,
     record_gym,
     record_vector_gym,
@@ -32,6 +34,17 @@ from .robosuite_adapter import (
     record_robosuite,
     robosuite_attach_model,
     robosuite_sample,
+)
+from .tabular import (
+    DEFAULT_DT_ABS_TOL,
+    DEFAULT_DT_TOL,
+    _check_dt_range,
+    _dt_close,
+    _make_resampling_meta,
+    _snap_dt_to_fps,
+    _validate_dt_tol,
+    _validate_fps,
+    resample_samples,
 )
 from .rosbags_adapter import ros1_bag, ros2_db3, rosbag
 from .runners import (
@@ -48,6 +61,9 @@ from .ros_topics import ros2_mcap_topics
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 _PARQUET_MAGIC = b"PAR1"
 _GZIP_MAGIC = b"\x1f\x8b"
+_HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_ROSBAG_MAGIC = b"#ROSBAG V"
 _HOPPER_STATE = (
     "height",
     "pitch",
@@ -355,13 +371,177 @@ def vector(prefix, values):
     return {f"{prefix} {i}": float(x) for i, x in enumerate(values)}
 
 
-def interval(times):
+DEFAULT_INTERVAL_TOL = 0.1
+
+
+def interval(times, *, tol=DEFAULT_INTERVAL_TOL, fps=None, dt_tol=None):
+    """Validate regular timestamps and return their uniform sampling interval.
+
+    ``tol`` (default ``0.1``) is the maximum allowed relative deviation from a
+    uniform grid. When ``fps`` is provided, a regular ``dt`` close to ``1/fps``
+    (within relative tolerance ``dt_tol``, default ``1e-5``,
+    ``abs_tol=min(1e-9, dt_tol)``) snaps to the exact nominal ``1/fps``.
+    """
+    if (
+        isinstance(tol, bool)
+        or not isinstance(tol, (int, float))
+        or not math.isfinite(tol)
+        or tol < 0
+    ):
+        raise ValueError(f"Interval regularity tolerance must be finite and >= 0, got {tol!r}")
+    fps_val = _validate_fps(fps)
+    _validate_dt_tol(dt_tol)
     if len(times) < 2:
         raise ValueError("Need at least two samples")
-    dt = (times[-1] - times[0]) / (len(times) - 1)
-    if dt <= 0 or any(abs(t - times[0] - i * dt) > dt * 0.1 for i, t in enumerate(times)):
+    t0 = times[0]
+    dt = (times[-1] - t0) / (len(times) - 1)
+    if (
+        not math.isfinite(dt)
+        or dt <= 0
+        or any(
+            not math.isfinite(t) or abs(t - t0 - i * dt) > dt * tol
+            for i, t in enumerate(times)
+        )
+    ):
         raise ValueError("Resample irregular timestamps before comparison")
+    if fps_val is not None:
+        return _snap_dt_to_fps(dt, fps_val, dt_tol=dt_tol)
     return dt
+
+
+def resample(run, timestamps, *, dt, method="linear", action_method="zoh"):
+    """Resample a :class:`Run` onto a uniform grid with spacing ``dt``.
+
+    Continuous state and reward signals use ``method`` (default ``"linear"``),
+    while action commands use ``action_method`` (default ``"zoh"``).
+    Returns a new :class:`Run` with ``run.resampled = True`` and structured
+    ``run.resampling`` metadata attached.
+    """
+    if not isinstance(run, Run) or run.schema is None or len(run.frames) < 2:
+        raise ValueError("Expected a Run with at least two logged frames")
+    time_list = list(timestamps)
+    if len(time_list) != len(run.frames):
+        raise ValueError(
+            f"Expected {len(run.frames)} timestamps to match run frames, got {len(time_list)}"
+        )
+    out_dt = _check_dt_range(dt)
+    state_names, action_names = run.schema
+    n_state = len(state_names)
+    n_action = len(action_names)
+    rewards = [float(f[0]) for f in run.frames]
+    states = [f[1 : 1 + n_state] for f in run.frames]
+    actions = [f[1 + n_state : 1 + n_state + n_action] for f in run.frames]
+
+    try:
+        interval(time_list)
+        source_irregular = False
+    except ValueError:
+        source_irregular = True
+
+    grid_times, out_states, out_actions, out_rewards = resample_samples(
+        time_list,
+        states,
+        actions,
+        dt=out_dt,
+        rewards=rewards,
+        method=method,
+        action_method=action_method,
+    )
+    result = Run(
+        run.name,
+        run.source,
+        has_rewards=getattr(run, "has_rewards", True),
+        time_origin=getattr(run, "time_origin", None),
+    )
+    for s_vec, a_vec, r_val in zip(out_states, out_actions, out_rewards):
+        result.log(
+            dict(zip(state_names, s_vec)),
+            dict(zip(action_names, a_vec)),
+            reward=r_val,
+        )
+    images = [f[-1] if len(f) > 1 + n_state + n_action else None for f in run.frames]
+    if any(images):
+        # Camera frames cannot be interpolated: hold the latest source image.
+        src = 0
+        for i, t in enumerate(grid_times):
+            while src + 1 < len(time_list) and time_list[src + 1] <= t + 1e-9 * max(1.0, abs(t)):
+                src += 1
+            result.frames[i][-1] = images[src]
+    result.resampled = True
+    result.resampling = _make_resampling_meta(
+        method=method,
+        action_method=action_method,
+        target_dt=out_dt,
+        source_samples=len(run.frames),
+        output_samples=len(result.frames),
+        source_irregular=source_irregular,
+    )
+    for attr in ("episode", "seed", "outcome"):
+        if hasattr(run, attr):
+            setattr(result, attr, getattr(run, attr))
+    return result
+
+
+def align_pair(
+    run_a,
+    dt_a,
+    run_b,
+    dt_b,
+    *,
+    dt=None,
+    method="linear",
+    action_method="zoh",
+    task="Robot",
+    seed=0,
+):
+    """Align two :class:`Run` objects onto a shared sampling interval and pair them.
+
+    When ``dt`` is ``None``, matching intervals are kept as-is; otherwise the
+    higher-rate interval ``min(dt_a, dt_b)`` is chosen so the faster run is not
+    downsampled. Resampled runs record structured ``resampling`` metadata.
+    """
+    dt_a = _check_dt_range(dt_a)
+    dt_b = _check_dt_range(dt_b)
+    if not isinstance(run_a, Run) or not isinstance(run_b, Run):
+        raise TypeError("Expected Run instances for run_a and run_b")
+    if run_a.schema != run_b.schema or min(len(run_a.frames), len(run_b.frames)) < 2:
+        raise ValueError(
+            "Supply at least two samples per run with matching schemas"
+        )
+    if dt is not None:
+        target_dt = _check_dt_range(dt)
+    elif _dt_close(dt_a, dt_b):
+        target_dt = dt_a
+    else:
+        target_dt = min(dt_a, dt_b)
+
+    res_a = (
+        run_a
+        if _dt_close(dt_a, target_dt)
+        else resample(
+            run_a,
+            [i * dt_a for i in range(len(run_a.frames))],
+            dt=target_dt,
+            method=method,
+            action_method=action_method,
+        )
+    )
+    res_b = (
+        run_b
+        if _dt_close(dt_b, target_dt)
+        else resample(
+            run_b,
+            [i * dt_b for i in range(len(run_b.frames))],
+            dt=target_dt,
+            method=method,
+            action_method=action_method,
+        )
+    )
+    outcomes = (
+        getattr(run_a, "outcome", "Recorded"),
+        getattr(run_b, "outcome", "Recorded"),
+    )
+    return _build_episode(res_a, res_b, dt=target_dt, seed=seed, task=task, outcomes=outcomes)
 
 
 def _read_native_payload(path: Path) -> list[dict[str, Any]]:
@@ -540,6 +720,8 @@ class NativeAdapter:
             result.motion = run_data["motion"]
         if "skeleton" in run_data:
             result.skeleton = run_data["skeleton"]
+        if "resampling" in run_data:
+            result.resampling = run_data["resampling"]
         return result, float(ep["dt"])
 
 
@@ -557,7 +739,96 @@ def _expand_parquet_fields(row: dict[str, Any], columns: list[str]) -> dict[str,
 
 _V2_SHARD_RE = re.compile(r"episode_(\d+)\.parquet$")
 _V3_SHARD_RE = re.compile(r"file-(\d+)\.parquet$")
+_V2_VIDEO_RE = re.compile(r"episode_(\d+)\.mp4$")
+_V3_VIDEO_RE = re.compile(r"file-(\d+)\.mp4$")
 _CHUNK_DIR_RE = re.compile(r"chunk-(\d+)$")
+_HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+_LOCAL_FILE_SUFFIXES = (".parquet", ".mcap", ".json", ".gz", ".bag", ".db3", ".hdf5", ".h5")
+_VIDEO_META_FIELDS = ("chunk_index", "file_index", "from_timestamp", "to_timestamp")
+
+
+def _is_hf_repo_id(path: str | Path) -> bool:
+    """Return True when ``path`` looks like a Hugging Face dataset repo ID rather than a local path."""
+    if not isinstance(path, str):
+        return False
+    raw = path.strip()
+    if not raw or raw != path:
+        return False
+    if raw.startswith(("/", "./", "../", "~")) or "\\" in raw:
+        return False
+    if raw.lower().endswith(_LOCAL_FILE_SUFFIXES):
+        return False
+    if Path(raw).exists():
+        return False
+    parts = raw.split("/")
+    if len(parts) != 2 or ".." in parts:
+        return False
+    return bool(_HF_REPO_ID_RE.match(raw))
+
+
+def _natural_parts_key(parts: tuple[str, ...]):
+    return tuple(
+        tuple(
+            (0, int(tok), "") if tok.isdigit() else (1, 0, tok)
+            for tok in re.split(r"(\d+)", part)
+        )
+        for part in parts
+    )
+
+
+def _natural_key(path: Path, root: Path | None = None):
+    rel = path.relative_to(root) if root is not None else path
+    return _natural_parts_key(rel.parts)
+
+
+def _natural_rel_key(rel: str):
+    return _natural_parts_key(PurePosixPath(rel).parts)
+
+
+def _hub_download(
+    hf: Any,
+    repo_id: str,
+    filename: str,
+    *,
+    revision: str | None = None,
+    cache_dir: str | Path | None = None,
+) -> Path:
+    kwargs: dict[str, Any] = {"repo_type": "dataset"}
+    if revision is not None:
+        kwargs["revision"] = revision
+    if cache_dir is not None:
+        kwargs["cache_dir"] = cache_dir
+    return Path(hf.hf_hub_download(repo_id, filename, **kwargs))
+
+
+def _hub_list_files(
+    hf: Any,
+    repo_id: str,
+    *,
+    revision: str | None = None,
+) -> list[str]:
+    kwargs: dict[str, Any] = {"repo_type": "dataset"}
+    if revision is not None:
+        kwargs["revision"] = revision
+    return list(hf.list_repo_files(repo_id, **kwargs))
+
+
+def _ensure_dataset_file(dataset: dict[str, Any], rel_or_path: str | Path) -> Path:
+    """Resolve a dataset file path, lazily downloading from HF Hub when needed."""
+    if dataset.get("hf_repo_id") is None:
+        p = Path(rel_or_path)
+        return p if p.is_absolute() else Path(dataset["root"]) / p
+    rel = str(rel_or_path).replace("\\", "/").lstrip("/")
+    files: dict[str, Path] = dataset["hf_files"]
+    if rel not in files:
+        files[rel] = _hub_download(
+            dataset["hf"],
+            dataset["hf_repo_id"],
+            rel,
+            revision=dataset.get("revision"),
+            cache_dir=dataset.get("cache_dir"),
+        )
+    return files[rel]
 
 
 def _episode_id(episode: Any) -> int:
@@ -569,15 +840,16 @@ def _episode_id(episode: Any) -> int:
         raise ValueError(f"Expected integer episode index, got {episode!r}") from exc
 
 
-def _natural_key(path: Path, root: Path | None = None):
-    rel = path.relative_to(root) if root is not None else path
-    return tuple(
-        tuple(
-            (0, int(tok), "") if tok.isdigit() else (1, 0, tok)
-            for tok in re.split(r"(\d+)", part)
+def _parse_lerobot_info_text(text: str, source: Path | str) -> dict[str, Any]:
+    try:
+        info = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid LeRobot meta/info.json in {source}: {exc}") from exc
+    if not isinstance(info, dict):
+        raise ValueError(
+            f"Invalid LeRobot meta/info.json in {source}: expected JSON object"
         )
-        for part in rel.parts
-    )
+    return info
 
 
 def _lerobot_info(root: Path | str) -> dict[str, Any]:
@@ -587,14 +859,10 @@ def _lerobot_info(root: Path | str) -> dict[str, Any]:
             f"Unrecognized LeRobot dataset layout in {root}: missing meta/info.json"
         )
     try:
-        info = json.loads(info_path.read_text(encoding="utf8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        text = info_path.read_text(encoding="utf8")
+    except OSError as exc:
         raise ValueError(f"Invalid LeRobot meta/info.json in {root}: {exc}") from exc
-    if not isinstance(info, dict):
-        raise ValueError(
-            f"Invalid LeRobot meta/info.json in {root}: expected JSON object"
-        )
-    return info
+    return _parse_lerobot_info_text(text, root)
 
 
 def _lerobot_fps(info: dict[str, Any] | None) -> float | None:
@@ -667,24 +935,77 @@ def _lerobot_interval(
     times: list[float | None] | None,
     fps: float | None = None,
     sample_count: int | None = None,
+    *,
+    dt_tol: float | None = None,
 ) -> float:
     count = len(times) if times is not None else (sample_count or 0)
     if count < 2:
         raise ValueError("Need at least two samples")
     if times is None:
         if fps is not None:
-            return 1.0 / fps
+            return 1.0 / _validate_fps(fps)
         raise ValueError("Missing timestamp column and valid fps in meta/info.json")
     if any(t is None for t in times):
         if all(t is None for t in times) and fps is not None:
-            return 1.0 / fps
+            return 1.0 / _validate_fps(fps)
         raise ValueError("Missing timestamp values in LeRobot episode")
-    dt = interval(times)
-    if fps is not None:
-        nominal = 1.0 / fps
-        if math.isclose(dt, nominal, rel_tol=1e-5, abs_tol=1e-9):
-            return nominal
-    return dt
+    return interval(times, fps=fps, dt_tol=dt_tol)
+
+
+def _classify_lerobot_layout(
+    source: Path | str,
+    info: dict[str, Any],
+    shard_names: list[str],
+    has_meta_parquet: bool,
+    has_jsonl: bool,
+) -> str:
+    """Classify a LeRobot dataset as v2 or v3 from info.json and shard filenames."""
+    version_raw = info.get("codebase_version")
+    version_major = None
+    if version_raw is not None and str(version_raw).strip():
+        ver = str(version_raw).strip().lower()
+        if ver == "2" or ver.startswith(("v2", "2.")):
+            version_major = "v2"
+        elif ver == "3" or ver.startswith(("v3", "3.")):
+            version_major = "v3"
+        else:
+            raise ValueError(
+                f"Unsupported LeRobot dataset version in {source}: {version_raw!r}"
+            )
+
+    data_path = str(info.get("data_path") or "")
+    path_hint = None
+    if "{file_index" in data_path or "file-" in data_path:
+        path_hint = "v3"
+    elif "{episode_index" in data_path or "episode_" in data_path:
+        path_hint = "v2"
+
+    v2_shards = [n for n in shard_names if _V2_SHARD_RE.match(n)]
+    v3_shards = [n for n in shard_names if _V3_SHARD_RE.match(n)]
+
+    if v3_shards and not v2_shards:
+        layout = "v3"
+    elif v2_shards and not v3_shards:
+        layout = "v2"
+    elif version_major is not None:
+        layout = version_major
+    elif path_hint is not None:
+        layout = path_hint
+    elif has_meta_parquet:
+        layout = "v3"
+    elif has_jsonl:
+        layout = "v2"
+    else:
+        raise ValueError(
+            f"Unrecognized LeRobot dataset layout in {source}: expected v2 or v3 parquet shards"
+        )
+
+    if version_major is not None and version_major != layout:
+        raise ValueError(
+            f"Inconsistent LeRobot dataset layout in {source}: "
+            f"meta/info.json specifies {version_raw!r} but data shards match {layout}"
+        )
+    return layout
 
 
 def _lerobot_layout(root: Path | str) -> dict[str, Any]:
@@ -696,26 +1017,6 @@ def _lerobot_layout(root: Path | str) -> dict[str, Any]:
         raise ValueError(
             f"Unrecognized LeRobot dataset layout in {root}: missing data directory"
         )
-
-    version_raw = info.get("codebase_version")
-    version_major = None
-    if version_raw is not None and str(version_raw).strip():
-        ver = str(version_raw).strip().lower()
-        if ver == "2" or ver.startswith(("v2", "2.")):
-            version_major = "v2"
-        elif ver == "3" or ver.startswith(("v3", "3.")):
-            version_major = "v3"
-        else:
-            raise ValueError(
-                f"Unsupported LeRobot dataset version in {root}: {version_raw!r}"
-            )
-
-    data_path = str(info.get("data_path") or "")
-    path_hint = None
-    if "{file_index" in data_path or "file-" in data_path:
-        path_hint = "v3"
-    elif "{episode_index" in data_path or "episode_" in data_path:
-        path_hint = "v2"
 
     shards = sorted(
         data_dir.glob("chunk-*/*.parquet"), key=lambda p: _natural_key(p, root)
@@ -734,8 +1035,6 @@ def _lerobot_layout(root: Path | str) -> dict[str, Any]:
             f"Unrecognized LeRobot dataset layout in {root}: no parquet data shards found"
         )
 
-    v2_shards = [p for p in shards if _V2_SHARD_RE.match(p.name)]
-    v3_shards = [p for p in shards if _V3_SHARD_RE.match(p.name)]
     meta_episodes_dir = root / "meta" / "episodes"
     meta_parquet = (
         sorted(
@@ -747,28 +1046,9 @@ def _lerobot_layout(root: Path | str) -> dict[str, Any]:
     meta_jsonl = root / "meta" / "episodes.jsonl"
     has_jsonl = meta_jsonl.is_file()
 
-    if v3_shards and not v2_shards:
-        layout = "v3"
-    elif v2_shards and not v3_shards:
-        layout = "v2"
-    elif version_major is not None:
-        layout = version_major
-    elif path_hint is not None:
-        layout = path_hint
-    elif meta_parquet:
-        layout = "v3"
-    elif has_jsonl:
-        layout = "v2"
-    else:
-        raise ValueError(
-            f"Unrecognized LeRobot dataset layout in {root}: expected v2 or v3 parquet shards"
-        )
-
-    if version_major is not None and version_major != layout:
-        raise ValueError(
-            f"Inconsistent LeRobot dataset layout in {root}: "
-            f"meta/info.json specifies {version_raw!r} but data shards match {layout}"
-        )
+    layout = _classify_lerobot_layout(
+        root, info, [p.name for p in shards], bool(meta_parquet), has_jsonl
+    )
 
     return dict(
         root=root,
@@ -777,6 +1057,103 @@ def _lerobot_layout(root: Path | str) -> dict[str, Any]:
         shards=shards,
         meta_parquet=meta_parquet,
         meta_jsonl=meta_jsonl if has_jsonl else None,
+        video_files=None,
+    )
+
+
+def _lerobot_hub_dataset(
+    repo_id: str,
+    *,
+    revision: str | None = None,
+    cache_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Inspect a LeRobot dataset on the Hugging Face Hub, downloading only meta/info.json."""
+    hf = _require_extra(
+        "huggingface_hub",
+        "hub",
+        "loading LeRobot datasets from the Hugging Face Hub",
+    )
+    repo_files = _hub_list_files(hf, repo_id, revision=revision)
+    if "meta/info.json" not in repo_files:
+        raise ValueError(
+            f"Unrecognized LeRobot dataset layout in {repo_id}: missing meta/info.json"
+        )
+    info_path = _hub_download(
+        hf, repo_id, "meta/info.json", revision=revision, cache_dir=cache_dir
+    )
+    try:
+        info_text = info_path.read_text(encoding="utf8")
+    except OSError as exc:
+        raise ValueError(f"Invalid LeRobot meta/info.json in {repo_id}: {exc}") from exc
+    info = _parse_lerobot_info_text(info_text, repo_id)
+
+    shards = sorted(
+        (
+            f
+            for f in repo_files
+            if f.startswith("data/")
+            and f.endswith(".parquet")
+            and (
+                len(PurePosixPath(f).parts) == 3
+                and _CHUNK_DIR_RE.match(PurePosixPath(f).parts[1])
+            )
+        ),
+        key=_natural_rel_key,
+    )
+    if not shards:
+        shards = sorted(
+            (
+                f
+                for f in repo_files
+                if f.startswith("data/")
+                and f.endswith(".parquet")
+                and (
+                    _V2_SHARD_RE.match(PurePosixPath(f).name)
+                    or _V3_SHARD_RE.match(PurePosixPath(f).name)
+                )
+            ),
+            key=_natural_rel_key,
+        )
+    if not shards:
+        raise ValueError(
+            f"Unrecognized LeRobot dataset layout in {repo_id}: no parquet data shards found"
+        )
+
+    meta_parquet = sorted(
+        (
+            f
+            for f in repo_files
+            if f.startswith("meta/episodes/") and f.endswith(".parquet")
+        ),
+        key=_natural_rel_key,
+    )
+    has_jsonl = "meta/episodes.jsonl" in repo_files
+    video_files = sorted(
+        (f for f in repo_files if f.startswith("videos/") and f.lower().endswith(".mp4")),
+        key=_natural_rel_key,
+    )
+
+    layout = _classify_lerobot_layout(
+        repo_id,
+        info,
+        [PurePosixPath(f).name for f in shards],
+        bool(meta_parquet),
+        has_jsonl,
+    )
+
+    return dict(
+        root=repo_id,
+        hf=hf,
+        hf_repo_id=repo_id,
+        hf_files={"meta/info.json": info_path},
+        revision=revision,
+        cache_dir=cache_dir,
+        layout=layout,
+        info=info,
+        shards=shards,
+        meta_parquet=meta_parquet,
+        meta_jsonl="meta/episodes.jsonl" if has_jsonl else None,
+        video_files=video_files,
     )
 
 
@@ -810,20 +1187,48 @@ def _extract_meta_entry(row: dict[str, Any]):
             length = int(stop) - int(start)
     elif length is not None:
         length = int(length)
-    return ep_id, shard_hint, length
+    videos: dict[str, dict[str, Any]] = {}
+    for key, val in row.items():
+        if key.startswith("videos/") and val is not None:
+            rest = key[len("videos/") :]
+            if "/" in rest:
+                cam_key, field_name = rest.rsplit("/", 1)
+                if field_name in _VIDEO_META_FIELDS:
+                    videos.setdefault(cam_key, {})[field_name] = (
+                        int(val)
+                        if field_name in ("chunk_index", "file_index")
+                        else float(val)
+                    )
+    nested_videos = row.get("videos")
+    if isinstance(nested_videos, dict):
+        for cam_key, spec in nested_videos.items():
+            if isinstance(spec, dict):
+                entry_vid = videos.setdefault(str(cam_key), {})
+                for field_name in _VIDEO_META_FIELDS:
+                    val = spec.get(field_name)
+                    if val is not None:
+                        entry_vid[field_name] = (
+                            int(val)
+                            if field_name in ("chunk_index", "file_index")
+                            else float(val)
+                        )
+    return ep_id, shard_hint, length, videos
 
 
 def _merge_meta_rows(rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
     index: dict[int, dict[str, Any]] = {}
     for row in rows:
-        ep_id, shard_hint, length = _extract_meta_entry(row)
-        entry = index.setdefault(ep_id, {"shards": [], "length": None})
+        ep_id, shard_hint, length, videos = _extract_meta_entry(row)
+        entry = index.setdefault(ep_id, {"shards": [], "length": None, "videos": {}})
         if shard_hint is not None and shard_hint not in entry["shards"]:
             entry["shards"].append(shard_hint)
         if length is not None and length > 0:
             entry["length"] = (
                 length if entry["length"] is None else max(entry["length"], length)
             )
+        if videos:
+            for cam_key, spec in videos.items():
+                entry["videos"].setdefault(cam_key, {}).update(spec)
     return index
 
 
@@ -868,22 +1273,34 @@ def _read_episodes_parquet(paths: list[Path]) -> dict[int, dict[str, Any]]:
             raise ValueError(
                 f"Missing episode_index column in LeRobot metadata: {meta_path}"
             )
-        cols = [c for c in wanted if c in available]
+        cols = [
+            c
+            for c in available
+            if c in wanted
+            or (
+                c.startswith("videos/")
+                and c.rsplit("/", 1)[-1] in _VIDEO_META_FIELDS
+            )
+        ]
         rows.extend(pq.read_table(str(meta_path), columns=cols).to_pylist())
     return _merge_meta_rows(rows)
 
 
 def _load_episode_index(dataset: dict[str, Any]) -> dict[int, dict[str, Any]] | None:
+    meta_parquet = dataset["meta_parquet"]
+    meta_jsonl = dataset["meta_jsonl"]
     if dataset["layout"] == "v3":
-        if dataset["meta_parquet"]:
-            return _read_episodes_parquet(dataset["meta_parquet"])
-        if dataset["meta_jsonl"] is not None:
-            return _read_episodes_jsonl(dataset["meta_jsonl"])
+        if meta_parquet:
+            local = [_ensure_dataset_file(dataset, p) for p in meta_parquet]
+            return _read_episodes_parquet(local)
+        if meta_jsonl is not None:
+            return _read_episodes_jsonl(_ensure_dataset_file(dataset, meta_jsonl))
         return None
-    if dataset["meta_jsonl"] is not None:
-        return _read_episodes_jsonl(dataset["meta_jsonl"])
-    if dataset["meta_parquet"]:
-        return _read_episodes_parquet(dataset["meta_parquet"])
+    if meta_jsonl is not None:
+        return _read_episodes_jsonl(_ensure_dataset_file(dataset, meta_jsonl))
+    if meta_parquet:
+        local = [_ensure_dataset_file(dataset, p) for p in meta_parquet]
+        return _read_episodes_parquet(local)
     return None
 
 
@@ -947,30 +1364,37 @@ def _read_shard_rows(
 
 
 def _resolve_v3_shard(
-    dataset: dict[str, Any], chunk_idx: int, file_idx: int, shard_lookup: dict[tuple[int, int], Path]
-) -> Path | None:
+    dataset: dict[str, Any], chunk_idx: int, file_idx: int, shard_lookup: dict[tuple[int, int], Any]
+) -> Any:
     info = dataset["info"]
-    root = dataset["root"]
+    is_hub = dataset.get("hf_repo_id") is not None
     data_path = info.get("data_path")
+    candidates: list[str] = []
     if isinstance(data_path, str) and data_path:
         try:
-            candidate = root / data_path.format(
-                chunk_index=chunk_idx, file_index=file_idx
-            )
+            candidates.append(data_path.format(chunk_index=chunk_idx, file_index=file_idx))
         except (KeyError, ValueError, IndexError):
-            candidate = None
-        if candidate is not None and candidate.is_file():
+            pass
+    candidates.append(f"data/chunk-{chunk_idx:03d}/file-{file_idx:03d}.parquet")
+    if is_hub:
+        shard_set = set(dataset["shards"])
+        for rel in candidates:
+            norm = rel.replace("\\", "/").lstrip("/")
+            if norm in shard_set:
+                return norm
+        return shard_lookup.get((chunk_idx, file_idx))
+    root = dataset["root"]
+    for rel in candidates:
+        candidate = root / rel
+        if candidate.is_file():
             return candidate
-    default = root / "data" / f"chunk-{chunk_idx:03d}" / f"file-{file_idx:03d}.parquet"
-    if default.is_file():
-        return default
     return shard_lookup.get((chunk_idx, file_idx))
 
 
-def _resolve_v2_shards(dataset: dict[str, Any], episode: int) -> list[Path]:
+def _resolve_v2_shards(dataset: dict[str, Any], episode: int) -> list[Any]:
     info = dataset["info"]
-    root = dataset["root"]
-    matches: list[Path] = []
+    is_hub = dataset.get("hf_repo_id") is not None
+    matches: list[Any] = []
     chunks_size = info.get("chunks_size", 1000)
     data_path = info.get("data_path")
     if (
@@ -981,16 +1405,24 @@ def _resolve_v2_shards(dataset: dict[str, Any], episode: int) -> list[Path]:
         and chunks_size > 0
     ):
         try:
-            candidate = root / data_path.format(
+            rel = data_path.format(
                 episode_chunk=episode // chunks_size,
                 episode_index=episode,
             )
         except (KeyError, ValueError, IndexError):
-            candidate = None
-        if candidate is not None and candidate.is_file():
-            matches.append(candidate)
+            rel = None
+        if rel is not None:
+            if is_hub:
+                norm = rel.replace("\\", "/").lstrip("/")
+                if norm in dataset["shards"]:
+                    matches.append(norm)
+            else:
+                candidate = dataset["root"] / rel
+                if candidate.is_file():
+                    matches.append(candidate)
     for shard in dataset["shards"]:
-        m = _V2_SHARD_RE.match(shard.name)
+        name = PurePosixPath(shard).name if is_hub else shard.name
+        m = _V2_SHARD_RE.match(name)
         if m and int(m.group(1)) == episode and shard not in matches:
             matches.append(shard)
     return matches
@@ -1002,19 +1434,26 @@ def _collect_dataset_rows(
     *,
     state_cols: list[str] | None = None,
     action_cols: list[str] | None = None,
+    ep_index: dict[int, dict[str, Any]] | None = None,
 ):
+    is_hub = dataset.get("hf_repo_id") is not None
     shards = dataset["shards"]
-    shard_pos = {p.resolve(): i for i, p in enumerate(shards)}
-    visited: set[Path] = set()
+
+    def shard_key(item: Any):
+        return str(item).replace("\\", "/").lstrip("/") if is_hub else Path(item).resolve()
+
+    shard_pos = {shard_key(p): i for i, p in enumerate(shards)}
+    visited: set[Any] = set()
     rows = []
 
-    def read_once(path: Path) -> int:
-        key = path.resolve()
+    def read_once(shard_ref: Any) -> int:
+        key = shard_key(shard_ref)
         if key in visited:
             return 0
         visited.add(key)
+        local_path = _ensure_dataset_file(dataset, shard_ref)
         found = _read_shard_rows(
-            path,
+            local_path,
             episode,
             shard_pos.get(key, len(shards)),
             state_cols=state_cols,
@@ -1023,7 +1462,8 @@ def _collect_dataset_rows(
         rows.extend(found)
         return len(found)
 
-    ep_index = _load_episode_index(dataset)
+    if ep_index is None:
+        ep_index = _load_episode_index(dataset)
     if ep_index is not None and episode not in ep_index:
         raise ValueError(
             f'Episode {episode} not found in LeRobot dataset {dataset["root"]}'
@@ -1035,10 +1475,11 @@ def _collect_dataset_rows(
         for shard in _resolve_v2_shards(dataset, episode):
             read_once(shard)
     else:
-        shard_lookup: dict[tuple[int, int], Path] = {}
+        shard_lookup: dict[tuple[int, int], Any] = {}
         for shard in shards:
-            fm = _V3_SHARD_RE.match(shard.name)
-            cm = _CHUNK_DIR_RE.match(shard.parent.name)
+            p = PurePosixPath(shard) if is_hub else shard
+            fm = _V3_SHARD_RE.match(p.name)
+            cm = _CHUNK_DIR_RE.match(p.parent.name)
             if fm and cm:
                 shard_lookup[(int(cm.group(1)), int(fm.group(1)))] = shard
 
@@ -1048,19 +1489,23 @@ def _collect_dataset_rows(
                 resolved = _resolve_v3_shard(dataset, chunk_idx, file_idx, shard_lookup)
                 if resolved is not None:
                     read_once(resolved)
-                    pos = shard_pos.get(resolved.resolve())
+                    pos = shard_pos.get(shard_key(resolved))
                     if pos is not None:
                         hinted_positions.append(pos)
-            if hinted_positions:
+            if hinted_positions and (expected_len is None or len(rows) < expected_len):
                 pos = max(hinted_positions) + 1
                 while pos < len(shards):
                     added = read_once(shards[pos])
-                    if added == 0:
+                    if added == 0 or (expected_len is not None and len(rows) >= expected_len):
                         break
                     pos += 1
     if not rows or (expected_len is not None and len(rows) < expected_len):
         for shard in shards:
-            read_once(shard)
+            added = read_once(shard)
+            if expected_len is not None and len(rows) >= expected_len:
+                break
+            if expected_len is None and rows and added == 0:
+                break
 
     if not rows:
         raise ValueError(
@@ -1071,7 +1516,264 @@ def _collect_dataset_rows(
             f"Episode {episode} expected {expected_len} frames, found {len(rows)}. "
             "Check for missing or duplicate shards."
         )
-    return rows
+    return rows, entry
+
+
+def _lerobot_video_rel_paths(dataset: dict[str, Any]) -> list[str]:
+    if dataset.get("video_files") is not None:
+        return list(dataset["video_files"])
+    root = Path(dataset["root"])
+    videos_dir = root / "videos"
+    if not videos_dir.is_dir():
+        return []
+    found = sorted(videos_dir.rglob("*.mp4"), key=lambda p: _natural_key(p, root))
+    return [p.relative_to(root).as_posix() for p in found]
+
+
+def _lerobot_video_cameras(info: dict[str, Any] | None, video_rels: list[str]) -> list[str]:
+    cameras: list[str] = []
+    if isinstance(info, dict):
+        features = info.get("features")
+        if isinstance(features, dict):
+            for key, spec in sorted(features.items()):
+                if not isinstance(spec, dict):
+                    continue
+                if spec.get("dtype") == "video" and (
+                    key.startswith("observation.images.") or key not in cameras
+                ):
+                    cameras.append(key)
+    for rel in video_rels:
+        parts = PurePosixPath(rel).parts
+        # Standard v2: videos/chunk-000/<camera>/episode_000000.mp4
+        # Standard v3: videos/<camera>/chunk-000/file-000.mp4
+        for part in parts[1:-1]:
+            if _CHUNK_DIR_RE.match(part):
+                continue
+            if part not in cameras:
+                cameras.append(part)
+    # Prefer observation.images.* keys first when auto-selecting.
+    obs_cams = [c for c in cameras if c.startswith("observation.images.")]
+    other_cams = [c for c in cameras if not c.startswith("observation.images.")]
+    return obs_cams + other_cams
+
+
+def _select_lerobot_camera(cameras: list[str], camera: str | None, source: Path | str) -> str:
+    if not cameras:
+        raise ValueError(f"No video cameras found in LeRobot dataset {source}")
+    if camera is None:
+        return cameras[0]
+    if camera in cameras:
+        return camera
+    prefixed = f"observation.images.{camera}"
+    if prefixed in cameras:
+        return prefixed
+    suffix_matches = [c for c in cameras if c.endswith(f".{camera}")]
+    if len(suffix_matches) == 1:
+        return suffix_matches[0]
+    raise ValueError(
+        f"Unknown camera {camera!r} in LeRobot dataset {source}. "
+        f"Available: {', '.join(cameras)}"
+    )
+
+
+def _resolve_lerobot_video(
+    dataset: dict[str, Any],
+    episode: int,
+    entry: dict[str, Any] | None,
+    camera: str | None,
+) -> tuple[Path, float | None, float | None]:
+    """Locate (and for Hub datasets, selectively download) one episode's camera video."""
+    info = dataset["info"]
+    source = dataset["root"]
+    video_rels = _lerobot_video_rel_paths(dataset)
+    video_set = set(video_rels)
+    cameras = _lerobot_video_cameras(info, video_rels)
+    cam_key = _select_lerobot_camera(cameras, camera, source)
+
+    vid_meta = (entry.get("videos") or {}).get(cam_key) if entry else None
+    from_ts = vid_meta.get("from_timestamp") if vid_meta else None
+    to_ts = vid_meta.get("to_timestamp") if vid_meta else None
+    video_path_tmpl = info.get("video_path")
+    chunks_size = info.get("chunks_size", 1000)
+
+    candidates: list[str] = []
+    if dataset["layout"] == "v2":
+        chunk_idx = (
+            episode // chunks_size
+            if isinstance(chunks_size, int) and not isinstance(chunks_size, bool) and chunks_size > 0
+            else 0
+        )
+        if isinstance(video_path_tmpl, str) and video_path_tmpl:
+            try:
+                candidates.append(
+                    video_path_tmpl.format(
+                        episode_chunk=chunk_idx,
+                        video_key=cam_key,
+                        episode_index=episode,
+                    )
+                )
+            except (KeyError, ValueError, IndexError):
+                pass
+        candidates.append(f"videos/chunk-{chunk_idx:03d}/{cam_key}/episode_{episode:06d}.mp4")
+        candidates.append(f"videos/{cam_key}/chunk-{chunk_idx:03d}/episode_{episode:06d}.mp4")
+        for rel in candidates:
+            norm = rel.replace("\\", "/").lstrip("/")
+            if norm in video_set:
+                target = _ensure_dataset_file(dataset, norm)
+                return target, from_ts, to_ts
+        for rel in video_rels:
+            p = PurePosixPath(rel)
+            m = _V2_VIDEO_RE.match(p.name)
+            if m and int(m.group(1)) == episode and cam_key in p.parts:
+                target = _ensure_dataset_file(dataset, rel)
+                return target, from_ts, to_ts
+    else:
+        shard_pair = None
+        if vid_meta and "chunk_index" in vid_meta and "file_index" in vid_meta:
+            shard_pair = (int(vid_meta["chunk_index"]), int(vid_meta["file_index"]))
+        elif entry and entry.get("shards"):
+            shard_pair = entry["shards"][0]
+        if shard_pair is not None:
+            chunk_idx, file_idx = shard_pair
+            if isinstance(video_path_tmpl, str) and video_path_tmpl:
+                try:
+                    candidates.append(
+                        video_path_tmpl.format(
+                            chunk_index=chunk_idx,
+                            video_key=cam_key,
+                            file_index=file_idx,
+                        )
+                    )
+                except (KeyError, ValueError, IndexError):
+                    pass
+            candidates.append(f"videos/{cam_key}/chunk-{chunk_idx:03d}/file-{file_idx:03d}.mp4")
+            candidates.append(f"videos/chunk-{chunk_idx:03d}/{cam_key}/file-{file_idx:03d}.mp4")
+            for rel in candidates:
+                norm = rel.replace("\\", "/").lstrip("/")
+                if norm in video_set:
+                    target = _ensure_dataset_file(dataset, norm)
+                    return target, from_ts, to_ts
+            for rel in video_rels:
+                p = PurePosixPath(rel)
+                fm = _V3_VIDEO_RE.match(p.name)
+                cm = _CHUNK_DIR_RE.match(p.parent.name)
+                if fm and cm and (int(cm.group(1)), int(fm.group(1))) == shard_pair and cam_key in p.parts:
+                    target = _ensure_dataset_file(dataset, rel)
+                    return target, from_ts, to_ts
+        cam_matches = [rel for rel in video_rels if cam_key in PurePosixPath(rel).parts]
+        if len(cam_matches) == 1:
+            target = _ensure_dataset_file(dataset, cam_matches[0])
+            return target, from_ts, to_ts
+
+    raise ValueError(
+        f"No video found for camera {cam_key!r} in episode {episode} of {source}"
+    )
+
+
+def _encode_jpeg_pil(image: Any, size: int) -> bytes:
+    if image.mode != "RGB":
+        image = image.convert("RGB")
+    if size > 0:
+        image.thumbnail((size, size))
+    buf = io.BytesIO()
+    image.save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+def _decode_video_frames(
+    video_path: Path,
+    *,
+    image_size: int = 224,
+    from_timestamp: float | None = None,
+    to_timestamp: float | None = None,
+    expected_count: int | None = None,
+    fps: float | None = None,
+    episode: int | None = None,
+) -> list[bytes] | None:
+    """Decode MP4 frames to downscaled JPEG bytes using PyAV (preferred) or torchvision."""
+    if isinstance(image_size, bool) or not isinstance(image_size, int) or image_size < 0:
+        raise ValueError(f"image_size must be a non-negative integer, got {image_size!r}")
+    if image_size == 0:
+        return None
+
+    av_mod = _try_import("av")
+    tv_io = None if av_mod is not None else _try_import("torchvision.io")
+    if av_mod is None and tv_io is None:
+        raise MissingExtraError("video", "decoding LeRobot video frames")
+    pil_image = _require_extra("PIL.Image", "video", "encoding LeRobot video frames as JPEG")
+
+    jpegs: list[bytes] = []
+    if av_mod is not None:
+        with av_mod.open(str(video_path)) as container:
+            if not container.streams.video:
+                raise ValueError(f"No video stream found in {video_path}")
+            stream = container.streams.video[0]
+            rate = getattr(stream, "average_rate", None) or getattr(stream, "guessed_rate", None)
+            stream_fps = float(rate) if rate else fps
+            tol = min(1e-3, 0.25 / stream_fps) if stream_fps and stream_fps > 0 else 1e-3
+            if (
+                from_timestamp is not None
+                and from_timestamp > 5.0
+                and stream.time_base is not None
+            ):
+                seek_sec = max(0.0, from_timestamp - 1.0)
+                try:
+                    container.seek(
+                        int(seek_sec / float(stream.time_base)),
+                        stream=stream,
+                        backward=True,
+                        any_frame=False,
+                    )
+                except Exception:
+                    container.seek(0)
+            frame_idx = 0
+            for frame in container.decode(video=0):
+                if frame.time is not None:
+                    ts = float(frame.time)
+                elif stream_fps and stream_fps > 0:
+                    ts = frame_idx / stream_fps
+                else:
+                    ts = None
+                frame_idx += 1
+                if from_timestamp is not None and ts is not None and ts < from_timestamp - tol:
+                    continue
+                if to_timestamp is not None and ts is not None and ts >= to_timestamp - tol:
+                    break
+                jpegs.append(_encode_jpeg_pil(frame.to_image(), image_size))
+                if (
+                    to_timestamp is None
+                    and from_timestamp is not None
+                    and expected_count is not None
+                    and len(jpegs) >= expected_count
+                ):
+                    break
+    else:
+        assert tv_io is not None
+        tol = min(1e-3, 0.25 / fps) if fps and fps > 0 else 1e-3
+        read_kwargs: dict[str, Any] = {"pts_unit": "sec"}
+        if from_timestamp is not None:
+            read_kwargs["start_pts"] = max(0.0, from_timestamp - tol)
+        if to_timestamp is not None:
+            read_kwargs["end_pts"] = max(0.0, to_timestamp - tol)
+        video_tensor, _audio, _info = tv_io.read_video(str(video_path), **read_kwargs)
+        for frame in video_tensor:
+            arr = frame.numpy() if hasattr(frame, "numpy") else frame
+            jpegs.append(_encode_jpeg_pil(pil_image.fromarray(arr), image_size))
+        if (
+            to_timestamp is None
+            and from_timestamp is not None
+            and expected_count is not None
+            and len(jpegs) > expected_count
+        ):
+            jpegs = jpegs[:expected_count]
+
+    if expected_count is not None and len(jpegs) != expected_count:
+        ep_label = f" for episode {episode}" if episode is not None else ""
+        raise ValueError(
+            f"Video frame count mismatch{ep_label}: decoded {len(jpegs)} frames "
+            f"from {video_path}, expected {expected_count}"
+        )
+    return jpegs
 
 
 def _build_lerobot_run(
@@ -1081,7 +1783,16 @@ def _build_lerobot_run(
     info: dict[str, Any] | None = None,
     *,
     field_mapping: FieldMapping | None = None,
+    dt: float | None = None,
+    resample_irregular: bool = False,
+    fps: float | None = None,
+    dt_tol: float | None = None,
+    method: str = "linear",
+    action_method: str = "zoh",
+    jpegs: list[bytes] | None = None,
+    seed: int | None = None,
 ) -> tuple[Run, float]:
+    from statistics import median
     has_timestamp = all(
         "timestamp" in row and row["timestamp"] is not None for _, row in indexed_rows
     )
@@ -1107,6 +1818,10 @@ def _build_lerobot_run(
         indexed_rows.sort(key=lambda item: item[0])
 
     rows = [row for _, row in indexed_rows]
+    if jpegs is not None and len(jpegs) != len(rows):
+        raise ValueError(
+            f"Video frame count mismatch: got {len(jpegs)} JPEG frames for {len(rows)} rows"
+        )
     use_default_state = field_mapping is None or field_mapping.state is None
     use_default_action = field_mapping is None or field_mapping.action is None
 
@@ -1131,9 +1846,11 @@ def _build_lerobot_run(
             info, "action", "Action", len(first_action)
         )
 
-    result = Run(name, source)
     has_reward = any("next.reward" in row and row["next.reward"] is not None for row in rows)
-    for row in rows:
+    result = Run(name, source, has_rewards=has_reward)
+    if seed is not None:
+        result.seed = int(seed)
+    for idx, row in enumerate(rows):
         if use_default_state:
             assert state_names is not None
             state_vals = row["observation.state"]
@@ -1169,16 +1886,62 @@ def _build_lerobot_run(
             if has_reward and row.get("next.reward") is not None
             else 0.0
         )
-        result.log(state, action, reward=reward)
+        jpeg = jpegs[idx] if jpegs is not None else None
+        result.log(state, action, reward=reward, jpeg=jpeg)
 
     has_any_timestamp_col = any("timestamp" in row for row in rows)
     times = [row.get("timestamp") for row in rows] if has_any_timestamp_col else None
-    dt = _lerobot_interval(times, fps=_lerobot_fps(info), sample_count=len(rows))
-    return result, dt
+    effective_fps = _validate_fps(fps) if fps is not None else _lerobot_fps(info)
+    _validate_dt_tol(dt_tol)
+    if dt is not None:
+        target_dt = _check_dt_range(dt)
+        if times is None or any(t is None for t in times):
+            raise ValueError("Cannot resample LeRobot episode without complete timestamps")
+        return resample(
+            result, times, dt=target_dt, method=method, action_method=action_method
+        ), target_dt
+    try:
+        out_dt = _lerobot_interval(
+            times, fps=effective_fps, sample_count=len(rows), dt_tol=dt_tol
+        )
+        return result, out_dt
+    except ValueError:
+        if not resample_irregular or times is None or any(t is None for t in times):
+            raise
+        deltas = [times[i + 1] - times[i] for i in range(len(times) - 1)]
+        target_dt = float(median(deltas))
+        if effective_fps is not None:
+            target_dt = _snap_dt_to_fps(target_dt, effective_fps, dt_tol=dt_tol)
+        target_dt = _check_dt_range(target_dt)
+        return resample(
+            result, times, dt=target_dt, method=method, action_method=action_method
+        ), target_dt
 
 
-def lerobot_episodes(path: str | Path) -> list[int]:
-    """List sorted episode indices in a LeRobot parquet shard or v2/v3 dataset directory."""
+def lerobot_episodes(
+    path: str | Path,
+    *,
+    revision: str | None = None,
+    cache_dir: str | Path | None = None,
+) -> list[int]:
+    """List sorted episode indices in a LeRobot parquet shard, v2/v3 directory, or HF Hub repo ID."""
+    if _is_hf_repo_id(path):
+        dataset = _lerobot_hub_dataset(str(path), revision=revision, cache_dir=cache_dir)
+        ep_index = _load_episode_index(dataset)
+        if ep_index is not None:
+            return sorted(ep_index)
+        pq = _require_extra("pyarrow.parquet", "logs", "the 'lerobot' adapter")
+        episodes: set[int] = set()
+        for shard in dataset["shards"]:
+            local = _ensure_dataset_file(dataset, shard)
+            pf = pq.ParquetFile(str(local))
+            if "episode_index" not in pf.schema_arrow.names:
+                raise ValueError(
+                    f'Missing required column "episode_index" in {shard}'
+                )
+            col = pq.read_table(str(local), columns=["episode_index"])["episode_index"]
+            episodes.update(int(x) for x in col.to_pylist() if x is not None)
+        return sorted(episodes)
     p = Path(path)
     if not p.exists():
         raise FileNotFoundError(f"LeRobot path not found: {p}")
@@ -1188,7 +1951,7 @@ def lerobot_episodes(path: str | Path) -> list[int]:
         if ep_index is not None:
             return sorted(ep_index)
         pq = _require_extra("pyarrow.parquet", "logs", "the 'lerobot' adapter")
-        episodes: set[int] = set()
+        episodes = set()
         for shard in dataset["shards"]:
             pf = pq.ParquetFile(str(shard))
             if "episode_index" not in pf.schema_arrow.names:
@@ -1211,7 +1974,7 @@ def lerobot_episodes(path: str | Path) -> list[int]:
 
 
 class LeRobotAdapter:
-    """Adapter for LeRobot Parquet shards and v2/v3 dataset directories."""
+    """Adapter for LeRobot Parquet shards, v2/v3 dataset directories, and HF Hub repo IDs."""
 
     name: str = "lerobot"
     extra: str | None = "logs"
@@ -1247,7 +2010,28 @@ class LeRobotAdapter:
             return False
         return {"episode_index", "timestamp"}.issubset(schema.names)
 
-    def episodes(self, path: str | Path) -> list[EpisodeRef]:
+    def episodes(
+        self,
+        path: str | Path,
+        *,
+        revision: str | None = None,
+        cache_dir: str | Path | None = None,
+    ) -> list[EpisodeRef]:
+        if _is_hf_repo_id(path):
+            repo_id = str(path)
+            task = repo_id.rstrip("/").split("/")[-1]
+            return [
+                EpisodeRef(
+                    id=ep_id,
+                    task=task,
+                    seed=ep_id,
+                    source="Hardware",
+                    meta={"episode_index": ep_id},
+                )
+                for ep_id in lerobot_episodes(
+                    repo_id, revision=revision, cache_dir=cache_dir
+                )
+            ]
         pq = _require_extra("pyarrow.parquet", self.extra, f"the {self.name!r} adapter")
         p = Path(path)
         if p.is_dir():
@@ -1300,8 +2084,28 @@ class LeRobotAdapter:
         path: str | Path,
         ref: EpisodeRef,
         mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+        *,
+        dt: float | None = None,
+        resample_irregular: bool = False,
+        fps: float | None = None,
+        dt_tol: float | None = None,
+        method: str = "linear",
+        action_method: str = "zoh",
+        revision: str | None = None,
+        cache_dir: str | Path | None = None,
+        decode_video: bool = False,
+        camera: str | None = None,
+        image_size: int = 224,
     ) -> tuple[Run, float]:
-        p = Path(path)
+        revision = revision if revision is not None else ref.meta.get("revision")
+        cache_dir = cache_dir if cache_dir is not None else ref.meta.get("cache_dir")
+        decode_video = bool(decode_video or ref.meta.get("decode_video", False))
+        camera = camera if camera is not None else ref.meta.get("camera")
+        if image_size == 224 and "image_size" in ref.meta:
+            image_size = ref.meta["image_size"]
+        if isinstance(image_size, bool) or not isinstance(image_size, int) or image_size < 0:
+            raise ValueError(f"image_size must be a non-negative integer, got {image_size!r}")
+
         field_mapping = load_mapping(mapping)
         ep_id = _episode_id(ref.meta.get("episode_index", ref.id))
         state_cols = (
@@ -1316,31 +2120,81 @@ class LeRobotAdapter:
         )
         name = ref.name or f"episode_{ep_id}"
         source = ref.source or "Hardware"
-        if p.is_dir():
-            dataset = _lerobot_layout(p)
+
+        dataset: dict[str, Any] | None = None
+        if _is_hf_repo_id(path):
+            dataset = _lerobot_hub_dataset(
+                str(path), revision=revision, cache_dir=cache_dir
+            )
+        else:
+            p = Path(path)
+            if p.is_dir():
+                dataset = _lerobot_layout(p)
+
+        if dataset is not None:
             _require_extra("pyarrow.parquet", self.extra, f"the {self.name!r} adapter")
-            indexed_rows = _collect_dataset_rows(
+            indexed_rows, entry = _collect_dataset_rows(
                 dataset, ep_id, state_cols=state_cols, action_cols=action_cols
             )
+            jpegs: list[bytes] | None = None
+            if decode_video and image_size > 0:
+                video_path, from_ts, to_ts = _resolve_lerobot_video(
+                    dataset, ep_id, entry, camera
+                )
+                jpegs = _decode_video_frames(
+                    video_path,
+                    image_size=image_size,
+                    from_timestamp=from_ts,
+                    to_timestamp=to_ts,
+                    expected_count=len(indexed_rows),
+                    fps=_lerobot_fps(dataset["info"]),
+                    episode=ep_id,
+                )
             return _build_lerobot_run(
                 indexed_rows,
                 name,
                 source,
                 info=dataset["info"],
                 field_mapping=field_mapping,
+                dt=dt,
+                resample_irregular=resample_irregular,
+                fps=fps,
+                dt_tol=dt_tol,
+                method=method,
+                action_method=action_method,
+                jpegs=jpegs,
+                seed=ep_id,
             )
+
+        p = Path(path)
         _require_extra("pyarrow.parquet", self.extra, f"the {self.name!r} adapter")
         if not p.exists():
             raise FileNotFoundError(f"LeRobot path not found: {p}")
         if not p.is_file():
             raise ValueError(f"Unsupported LeRobot path: {p}")
+        if decode_video and image_size > 0:
+            raise ValueError(
+                f"Cannot decode video from a standalone parquet shard ({p}); "
+                "pass a LeRobot dataset directory or Hugging Face Hub repo ID"
+            )
         indexed_rows = _read_shard_rows(
             p, ep_id, 0, state_cols=state_cols, action_cols=action_cols
         )
         if not indexed_rows:
             raise ValueError(f"Episode {ep_id} not found in {p}")
         return _build_lerobot_run(
-            indexed_rows, name, source, info=None, field_mapping=field_mapping
+            indexed_rows,
+            name,
+            source,
+            info=None,
+            field_mapping=field_mapping,
+            dt=dt,
+            resample_irregular=resample_irregular,
+            fps=fps,
+            dt_tol=dt_tol,
+            method=method,
+            action_method=action_method,
+            seed=ep_id,
         )
 
 
@@ -1493,7 +2347,16 @@ class Ros2McapAdapter:
         path: str | Path,
         ref: EpisodeRef,
         mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+        *,
+        dt: float | None = None,
+        resample_irregular: bool = False,
+        fps: float | None = None,
+        dt_tol: float | None = None,
+        method: str = "linear",
+        action_method: str = "zoh",
     ) -> tuple[Run, float]:
+        from statistics import median
+
         mcap_decoder = _require_extra(
             "mcap_ros2.decoder", self.extra, f"the {self.name!r} adapter"
         )
@@ -1501,6 +2364,8 @@ class Ros2McapAdapter:
             "mcap.reader", self.extra, f"the {self.name!r} adapter"
         )
         field_mapping = load_mapping(mapping)
+        fps_val = _validate_fps(fps)
+        _validate_dt_tol(dt_tol)
         topic = ref.meta.get("topic")
         if topic is None:
             topic = (
@@ -1533,12 +2398,506 @@ class Ros2McapAdapter:
                     state, action = field_mapping.apply(state, action)
                 result.log(state, action)
                 times.append(message.log_time)
-        return result, interval(times) * 1e-9
+        if len(times) < 2:
+            raise ValueError("Need at least two samples")
+        t0 = times[0]
+        rel_times = [(t - t0) * 1e-9 for t in times]
+        if dt is not None:
+            target_dt = _check_dt_range(dt)
+            return resample(
+                result, rel_times, dt=target_dt, method=method, action_method=action_method
+            ), target_dt
+        try:
+            out_dt = interval(rel_times, fps=fps_val, dt_tol=dt_tol)
+            return result, out_dt
+        except ValueError:
+            if not resample_irregular:
+                raise
+            deltas = [rel_times[i + 1] - rel_times[i] for i in range(len(rel_times) - 1)]
+            target_dt = float(median(deltas))
+            if fps_val is not None:
+                target_dt = _snap_dt_to_fps(target_dt, fps_val, dt_tol=dt_tol)
+            target_dt = _check_dt_range(target_dt)
+            return resample(
+                result, rel_times, dt=target_dt, method=method, action_method=action_method
+            ), target_dt
+
+
+def _apply_mapping_to_run(
+    run: Run, field_mapping: FieldMapping | None
+) -> Run:
+    """Apply a FieldMapping (selection, renames, units) to an already-loaded Run."""
+    if field_mapping is None:
+        return run
+    if run.schema is None:
+        return run
+    state_names, action_names = run.schema
+    n_state = len(state_names)
+    n_action = len(action_names)
+    out = Run(run.name, run.source)
+    for row in run.frames:
+        reward = row[0]
+        raw_state = dict(zip(state_names, row[1 : 1 + n_state]))
+        raw_action = dict(zip(action_names, row[1 + n_state : 1 + n_state + n_action]))
+        jpeg = base64.b64decode(row[-1]) if row[-1] is not None else None
+        combined = {**raw_state, **raw_action}
+        if field_mapping.state is not None:
+            missing = [k for k in field_mapping.state if k not in combined]
+            if missing:
+                raise ValueError(
+                    f"Unknown state field(s): {', '.join(missing)}"
+                )
+            state = {k: combined[k] for k in field_mapping.state}
+        else:
+            state = raw_state
+        if field_mapping.action is not None:
+            missing = [k for k in field_mapping.action if k not in combined]
+            if missing:
+                raise ValueError(
+                    f"Unknown action field(s): {', '.join(missing)}"
+                )
+            action = {k: combined[k] for k in field_mapping.action}
+        else:
+            action = raw_action
+        state, action = field_mapping.apply(state, action)
+        out.log(state, action, reward=reward, jpeg=jpeg)
+    for attr in ("motion", "skeleton", "resampled", "episode", "seed"):
+        if hasattr(run, attr):
+            setattr(out, attr, getattr(run, attr))
+    return out
+
+
+class RosbagAdapter:
+    """Adapter for ROS 1 .bag and ROS 2 .db3 bags via rosbags."""
+
+    name: str = "rosbag"
+    extra: str | None = "ros"
+
+    def detect(self, path: str | Path) -> bool:
+        p = Path(path)
+        if p.is_dir():
+            return (p / "metadata.yaml").is_file() and any(p.glob("*.db3"))
+        if not p.is_file():
+            return False
+        suffix = p.suffix.lower()
+        try:
+            with p.open("rb") as fh:
+                head = fh.read(len(_SQLITE_MAGIC))
+        except OSError:
+            return False
+        if head.startswith(_ROSBAG_MAGIC):
+            return True
+        if suffix == ".bag":
+            return True
+        if suffix == ".db3":
+            return not head or head.startswith(_SQLITE_MAGIC)
+        return False
+
+    def episodes(self, path: str | Path) -> list[EpisodeRef]:
+        _require_extra("rosbags.highlevel", self.extra, f"the {self.name!r} adapter")
+        from contextlib import closing
+        from .rosbags_adapter import JOINT_STATE_TYPES, _import_rosbags, _open_bag
+
+        p = Path(path)
+        any_reader_cls, any_reader_error = _import_rosbags()
+        joint_topics: dict[str, dict[str, Any]] = {}
+        all_topics: dict[str, dict[str, Any]] = {}
+        with closing(_open_bag(p, any_reader_cls, any_reader_error)) as reader:
+            for conn in reader.connections:
+                info = {
+                    "topic": conn.topic,
+                    "schema": conn.msgtype,
+                    "messages": getattr(conn, "msgcount", 0),
+                }
+                all_topics[conn.topic] = info
+                if conn.msgtype in JOINT_STATE_TYPES:
+                    joint_topics[conn.topic] = info
+        selected = joint_topics or all_topics
+        return [
+            EpisodeRef(
+                id=topic,
+                task=p.stem,
+                seed=0,
+                source="Hardware",
+                meta=dict(selected[topic]),
+            )
+            for topic in sorted(selected)
+        ]
+
+    def load(
+        self,
+        path: str | Path,
+        ref: EpisodeRef,
+        mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+    ) -> tuple[Run, float]:
+        _require_extra("rosbags.highlevel", self.extra, f"the {self.name!r} adapter")
+        field_mapping = load_mapping(mapping)
+        topic = ref.meta.get("topic")
+        if topic is None:
+            topic = (
+                ref.id
+                if isinstance(ref.id, str) and ref.id.startswith("/")
+                else "/joint_states"
+            )
+        action_mode = ref.meta.get("action", "auto")
+        run, dt = rosbag(
+            path,
+            ref.name or str(ref.id),
+            topic=topic,
+            source=ref.source or "Hardware",
+            action=action_mode,
+        )
+        return _apply_mapping_to_run(run, field_mapping), dt
+
+
+class Hdf5Adapter:
+    """Adapter for robomimic, LIBERO, and ALOHA HDF5 files."""
+
+    name: str = "hdf5"
+    extra: str | None = "hdf5"
+
+    def detect(self, path: str | Path) -> bool:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        try:
+            with p.open("rb") as fh:
+                head = fh.read(len(_HDF5_MAGIC))
+        except OSError:
+            return False
+        if head == _HDF5_MAGIC:
+            return True
+        return p.suffix.lower() in (".h5", ".hdf5")
+
+    def episodes(self, path: str | Path) -> list[EpisodeRef]:
+        _require_extra("h5py", self.extra, f"the {self.name!r} adapter")
+        p = Path(path)
+        keys = hdf5_episodes(p)
+        refs: list[EpisodeRef] = []
+        for idx, key in enumerate(keys):
+            m = re.fullmatch(r"demo_(\d+)", key)
+            seed = int(m.group(1)) if m else idx
+            refs.append(
+                EpisodeRef(
+                    id=key,
+                    task=p.stem,
+                    seed=seed,
+                    source="Hardware",
+                    meta={"demo": key, "episode_index": idx},
+                )
+            )
+        return refs
+
+    def load(
+        self,
+        path: str | Path,
+        ref: EpisodeRef,
+        mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+    ) -> tuple[Run, float]:
+        _require_extra("h5py", self.extra, f"the {self.name!r} adapter")
+        field_mapping = load_mapping(mapping)
+        demo = ref.meta.get("demo")
+        if demo is None:
+            if isinstance(ref.id, int) and not isinstance(ref.id, bool):
+                demo = ref.id
+            elif isinstance(ref.id, str) and ref.id.strip():
+                demo = ref.id
+        run, dt = hdf5(
+            path,
+            ref.name or str(ref.id),
+            demo=demo,
+            dt=ref.meta.get("dt"),
+            source=ref.source or "Hardware",
+        )
+        return _apply_mapping_to_run(run, field_mapping), dt
+
+
+_TABULAR_TIME_NAMES = ("t", "time", "timestamp", "timestamps", "time_s", "sec", "seconds")
+_TABULAR_REWARD_NAMES = ("reward", "rewards", "rew", "next.reward")
+_TABULAR_EPISODE_NAMES = ("episode", "episode_index", "ep", "episode_id")
+_TABULAR_SEED_NAMES = ("seed",)
+_TABULAR_STATE_EXACT = frozenset({"state", "obs", "observation", "pos", "position"})
+_TABULAR_STATE_PREFIXES = (
+    "q_",
+    "q.",
+    "state_",
+    "state.",
+    "obs_",
+    "obs.",
+    "observation_",
+    "observation.",
+    "pos_",
+    "pos.",
+    "position_",
+    "position.",
+    "joint_",
+    "joint.",
+)
+_TABULAR_ACTION_EXACT = frozenset({"cmd", "action", "act", "torque", "tau", "ctrl", "u"})
+_TABULAR_ACTION_PREFIXES = (
+    "cmd_",
+    "cmd.",
+    "action_",
+    "action.",
+    "act_",
+    "act.",
+    "torque_",
+    "torque.",
+    "tau_",
+    "tau.",
+    "ctrl_",
+    "ctrl.",
+    "u_",
+    "u.",
+)
+
+
+def _first_matching_col(headers: list[str], candidates: tuple[str, ...]) -> str | None:
+    lower_map = {h.lower(): h for h in headers}
+    for name in candidates:
+        if name in lower_map:
+            return lower_map[name]
+    return None
+
+
+def _infer_tabular_schema(headers: list[str]) -> dict[str, Any]:
+    time_col = _first_matching_col(headers, _TABULAR_TIME_NAMES)
+    reward_col = _first_matching_col(headers, _TABULAR_REWARD_NAMES)
+    episode_col = _first_matching_col(headers, _TABULAR_EPISODE_NAMES)
+    seed_col = _first_matching_col(headers, _TABULAR_SEED_NAMES)
+    reserved = {c for c in (time_col, reward_col, episode_col, seed_col) if c is not None}
+    state_cols: list[str] = []
+    action_cols: list[str] = []
+    for col in headers:
+        if col in reserved:
+            continue
+        low = col.lower()
+        if low in _TABULAR_STATE_EXACT or low.startswith(_TABULAR_STATE_PREFIXES):
+            state_cols.append(col)
+        elif low in _TABULAR_ACTION_EXACT or low.startswith(_TABULAR_ACTION_PREFIXES):
+            action_cols.append(col)
+    return {
+        "time": time_col,
+        "reward": reward_col,
+        "episode": episode_col,
+        "seed": seed_col,
+        "state": state_cols,
+        "action": action_cols,
+    }
+
+
+def _read_tabular_headers_and_rows(path: Path) -> tuple[list[str], list[dict[str, Any]] | None]:
+    import csv
+
+    suffix = path.suffix.lower()
+    if suffix in (".csv", ".tsv"):
+        delimiter = "\t" if suffix == ".tsv" else ","
+        with path.open("r", encoding="utf-8-sig", newline="") as fh:
+            reader = csv.reader(fh, delimiter=delimiter)
+            headers = next(reader, None)
+            if not headers:
+                raise ValueError(f"Empty CSV file: {path}")
+            return list(headers), None
+    if suffix in (".parquet", ".pq"):
+        pq = _require_extra("pyarrow.parquet", "logs", "Parquet tabular files")
+        schema = pq.read_schema(str(path))
+        return list(schema.names), None
+    raise ValueError(f"Unsupported tabular file extension {suffix!r}: {path}")
+
+
+class TabularAdapter:
+    """Adapter for CSV, TSV, and generic (non-LeRobot) Parquet logs."""
+
+    name: str = "tabular"
+    extra: str | None = None
+
+    def detect(self, path: str | Path) -> bool:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        suffix = p.suffix.lower()
+        if suffix in (".csv", ".tsv"):
+            try:
+                with p.open("rb") as fh:
+                    sample = fh.read(512)
+            except OSError:
+                return False
+            if not sample or b"\x00" in sample:
+                return False
+            return True
+        if suffix in (".parquet", ".pq"):
+            pq = _try_import("pyarrow.parquet")
+            if pq is None:
+                # Defer to LeRobotAdapter when pyarrow is unavailable so
+                # detection remains unambiguous.
+                return False
+            try:
+                schema = pq.read_schema(p)
+            except Exception:
+                return False
+            return not {"episode_index", "timestamp"}.issubset(schema.names)
+        return False
+
+    def episodes(self, path: str | Path) -> list[EpisodeRef]:
+        import csv
+        from .tabular import _parse_episode_id, _parse_seed
+
+        p = Path(path)
+        headers, _ = _read_tabular_headers_and_rows(p)
+        inferred = _infer_tabular_schema(headers)
+        ep_col = inferred["episode"]
+        seed_col = inferred["seed"]
+        if ep_col is None:
+            seed_val = 0
+            if seed_col is not None:
+                if p.suffix.lower() in (".csv", ".tsv"):
+                    delim = "\t" if p.suffix.lower() == ".tsv" else ","
+                    with p.open("r", encoding="utf-8-sig", newline="") as fh:
+                        reader = csv.DictReader(fh, delimiter=delim)
+                        first = next(reader, None)
+                        if first is not None and first.get(seed_col) not in (None, ""):
+                            seed_val = _parse_seed(first[seed_col], column=seed_col, row=2)
+                else:
+                    pq = _require_extra("pyarrow.parquet", "logs", "Parquet tabular files")
+                    table = pq.read_table(str(p), columns=[seed_col])
+                    if table.num_rows > 0:
+                        val = table.column(seed_col)[0].as_py()
+                        if val is not None:
+                            seed_val = _parse_seed(val, column=seed_col, row=1)
+            return [
+                EpisodeRef(
+                    id=0,
+                    task=p.stem,
+                    seed=seed_val,
+                    source="Hardware",
+                    meta={"episode_index": 0, "episode": None, "schema": inferred},
+                )
+            ]
+
+        seen: dict[str, int | None] = {}
+        cols_to_read = [ep_col] + ([seed_col] if seed_col is not None else [])
+        if p.suffix.lower() in (".csv", ".tsv"):
+            delim = "\t" if p.suffix.lower() == ".tsv" else ","
+            with p.open("r", encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh, delimiter=delim)
+                for row_num, row in enumerate(reader, start=2):
+                    if not row:
+                        continue
+                    ep_id = _parse_episode_id(row[ep_col], column=ep_col, row=row_num)
+                    if ep_id not in seen:
+                        s_val = None
+                        if seed_col is not None and row.get(seed_col) not in (None, ""):
+                            s_val = _parse_seed(row[seed_col], column=seed_col, row=row_num)
+                        seen[ep_id] = s_val
+        else:
+            pq = _require_extra("pyarrow.parquet", "logs", "Parquet tabular files")
+            table = pq.read_table(str(p), columns=cols_to_read)
+            ep_vals = table.column(ep_col).to_pylist()
+            s_vals = table.column(seed_col).to_pylist() if seed_col is not None else [None] * len(ep_vals)
+            for row_idx, (ep_raw, s_raw) in enumerate(zip(ep_vals, s_vals)):
+                ep_id = _parse_episode_id(ep_raw, column=ep_col, row=row_idx + 1)
+                if ep_id not in seen:
+                    s_val = (
+                        _parse_seed(s_raw, column=seed_col, row=row_idx + 1)
+                        if s_raw is not None
+                        else None
+                    )
+                    seen[ep_id] = s_val
+
+        refs: list[EpisodeRef] = []
+        for idx, (ep_id, s_val) in enumerate(seen.items()):
+            if s_val is None:
+                try:
+                    s_val = _parse_seed(ep_id, column=ep_col, row=1)
+                except ValueError:
+                    s_val = idx
+            refs.append(
+                EpisodeRef(
+                    id=ep_id,
+                    task=p.stem,
+                    seed=s_val,
+                    source="Hardware",
+                    meta={"episode_index": idx, "episode": ep_id, "schema": inferred},
+                )
+            )
+        return refs
+
+    def load(
+        self,
+        path: str | Path,
+        ref: EpisodeRef,
+        mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+    ) -> tuple[Run, float]:
+        p = Path(path)
+        field_mapping = load_mapping(mapping)
+        headers, _ = _read_tabular_headers_and_rows(p)
+        inferred = _infer_tabular_schema(headers)
+        time_col = ref.meta.get("time_col") or inferred["time"]
+        if time_col is None:
+            raise ValueError(
+                f"Could not infer timestamp column in {p} (available: {', '.join(headers)}). "
+                "Use `policydiff tabular --time COL --state ... --action ...` for custom schemas."
+            )
+        state_cols = (
+            field_mapping.state
+            if field_mapping is not None and field_mapping.state is not None
+            else inferred["state"]
+        )
+        action_cols = (
+            field_mapping.action
+            if field_mapping is not None and field_mapping.action is not None
+            else inferred["action"]
+        )
+        if not state_cols or not action_cols:
+            raise ValueError(
+                f"Could not infer state/action columns in {p} (available: {', '.join(headers)}). "
+                "Pass --map mapping.yaml with 'state' and 'action' column lists, or use `policydiff tabular`."
+            )
+        ep_col = ref.meta.get("episode_col", inferred["episode"])
+        seed_col = ref.meta.get("seed_col", inferred["seed"])
+        reward_col = ref.meta.get("reward_col", inferred["reward"])
+        result = tabular(
+            p,
+            time=time_col,
+            state=state_cols,
+            action=action_cols,
+            reward=reward_col,
+            episode=ep_col,
+            seed=seed_col,
+            name=ref.name or p.stem,
+            source=ref.source or "Hardware",
+            dt=ref.meta.get("dt"),
+            resample_irregular=bool(ref.meta.get("resample_irregular", False)),
+        )
+        if ep_col is not None:
+            target_ep = ref.meta.get("episode")
+            if target_ep is None:
+                target_ep = str(ref.id)
+            else:
+                target_ep = str(target_ep)
+            chosen = next((item for item in result if item[0].episode == target_ep), None)
+            if chosen is None:
+                if isinstance(ref.id, int) and 0 <= ref.id < len(result):
+                    chosen = result[ref.id]
+                else:
+                    available = ", ".join(str(item[0].episode) for item in result)
+                    raise ValueError(
+                        f"Episode {target_ep!r} not found in {p}. Available: {available}"
+                    )
+            run, dt = chosen
+        else:
+            run, dt = result
+        if field_mapping is not None and (field_mapping.renames or field_mapping.units):
+            run = _apply_mapping_to_run(run, field_mapping)
+        return run, dt
 
 
 register_adapter(NativeAdapter())
 register_adapter(LeRobotAdapter())
 register_adapter(Ros2McapAdapter())
+register_adapter(RosbagAdapter())
+register_adapter(Hdf5Adapter())
+register_adapter(TabularAdapter())
 
 
 def isaac_sample(run, env, actions, index=0, reward=0, robot="robot"):
@@ -1594,13 +2953,100 @@ def isaac_batch_sample(
     return recorder
 
 
-def lerobot(path, episode, name, source="Hardware", *, mapping=None):
-    """Read one episode from a LeRobot parquet shard or v2/v3 dataset directory."""
+def lerobot(
+    path,
+    episode,
+    name,
+    source="Hardware",
+    *,
+    mapping=None,
+    dt=None,
+    resample_irregular=False,
+    fps=None,
+    dt_tol=None,
+    method="linear",
+    action_method="zoh",
+    revision=None,
+    cache_dir=None,
+    decode_video=False,
+    camera=None,
+    image_size=224,
+):
+    """Read one episode from a LeRobot parquet shard, v2/v3 directory, or HF Hub repo ID."""
     return get_adapter("lerobot").load(
         path,
         EpisodeRef(id=episode, name=name, source=source),
         mapping=mapping,
+        dt=dt,
+        resample_irregular=resample_irregular,
+        fps=fps,
+        dt_tol=dt_tol,
+        method=method,
+        action_method=action_method,
+        revision=revision,
+        cache_dir=cache_dir,
+        decode_video=decode_video,
+        camera=camera,
+        image_size=image_size,
     )
+
+
+def pair_lerobot(
+    path_a,
+    path_b,
+    episode_index,
+    names=("A", "B"),
+    *,
+    source="Hardware",
+    task=None,
+    mapping=None,
+    revision=None,
+    cache_dir=None,
+    decode_video=False,
+    camera=None,
+    image_size=224,
+) -> dict[str, Any]:
+    """Load the same ``episode_index`` from two LeRobot datasets and pair them by seed."""
+    if not isinstance(names, (tuple, list)) or len(names) != 2:
+        raise ValueError("names must be a 2-tuple of run names")
+    ep_id = _episode_id(episode_index)
+    run_a, dt_a = lerobot(
+        path_a,
+        ep_id,
+        names[0],
+        source=source,
+        mapping=mapping,
+        revision=revision,
+        cache_dir=cache_dir,
+        decode_video=decode_video,
+        camera=camera,
+        image_size=image_size,
+    )
+    run_b, dt_b = lerobot(
+        path_b,
+        ep_id,
+        names[1],
+        source=source,
+        mapping=mapping,
+        revision=revision,
+        cache_dir=cache_dir,
+        decode_video=decode_video,
+        camera=camera,
+        image_size=image_size,
+    )
+    if not math.isclose(dt_a, dt_b, rel_tol=1e-4, abs_tol=1e-9):
+        raise ValueError(
+            f"Sampling interval mismatch for episode {ep_id}: {dt_a} vs {dt_b}"
+        )
+    if task is None:
+        task = (
+            str(path_a).rstrip("/").split("/")[-1]
+            if _is_hf_repo_id(path_a)
+            else Path(path_a).name
+        )
+    ep = _build_episode(run_a, run_b, dt=dt_a, seed=ep_id, task=task)
+    validate(ep)
+    return ep
 
 
 def _ros2_mcap(
@@ -1614,6 +3060,16 @@ def _ros2_mcap(
     action=None,
     rate_hz=None,
     clock_topic=None,
+    dt=None,
+    resample_irregular=False,
+    fps=None,
+    dt_tol=None,
+    method="linear",
+    action_method="zoh",
+    nan_policy=None,
+    drop_nan=False,
+    ffill_nan=False,
+    warnings_out=None,
 ):
     """Implementation of :func:`ros2_mcap` (which wraps MCAP format errors)."""
     if clock_topic is not None and rate_hz is not None:
@@ -1634,11 +3090,28 @@ def _ros2_mcap(
             source=source,
             rate_hz=rate_hz,
             clock_topic=clock_topic,
+            dt=dt,
+            resample_irregular=resample_irregular,
+            fps=fps,
+            dt_tol=dt_tol,
+            method=method,
+            action_method=action_method,
+            nan_policy=nan_policy,
+            drop_nan=drop_nan,
+            ffill_nan=ffill_nan,
+            warnings_out=warnings_out,
         )
-    if rate_hz is not None or clock_topic is not None:
+    if (
+        rate_hz is not None
+        or clock_topic is not None
+        or nan_policy is not None
+        or drop_nan
+        or ffill_nan
+        or warnings_out is not None
+    ):
         if mapping is not None:
             raise ValueError(
-                "Pass 'state' and 'action' when using rate_hz or clock_topic"
+                "Pass 'state' and 'action' when using rate_hz, clock_topic, or NaN handling options"
             )
         return ros2_mcap_topics(
             path,
@@ -1648,11 +3121,27 @@ def _ros2_mcap(
             source=source,
             rate_hz=rate_hz,
             clock_topic=clock_topic,
+            dt=dt,
+            resample_irregular=resample_irregular,
+            fps=fps,
+            dt_tol=dt_tol,
+            method=method,
+            action_method=action_method,
+            nan_policy=nan_policy,
+            drop_nan=drop_nan,
+            ffill_nan=ffill_nan,
+            warnings_out=warnings_out,
         )
     return get_adapter("ros2_mcap").load(
         path,
         EpisodeRef(id=topic, name=name, source=source, meta={"topic": topic}),
         mapping=mapping,
+        dt=dt,
+        resample_irregular=resample_irregular,
+        fps=fps,
+        dt_tol=dt_tol,
+        method=method,
+        action_method=action_method,
     )
 
 
@@ -1667,6 +3156,16 @@ def ros2_mcap(
     action=None,
     rate_hz=None,
     clock_topic=None,
+    dt=None,
+    resample_irregular=False,
+    fps=None,
+    dt_tol=None,
+    method="linear",
+    action_method="zoh",
+    nan_policy=None,
+    drop_nan=False,
+    ffill_nan=False,
+    warnings_out=None,
 ):
     """Read ROS 2 MCAP logs using MCAP log time.
 
@@ -1687,6 +3186,16 @@ def ros2_mcap(
             action=action,
             rate_hz=rate_hz,
             clock_topic=clock_topic,
+            dt=dt,
+            resample_irregular=resample_irregular,
+            fps=fps,
+            dt_tol=dt_tol,
+            method=method,
+            action_method=action_method,
+            nan_policy=nan_policy,
+            drop_nan=drop_nan,
+            ffill_nan=ffill_nan,
+            warnings_out=warnings_out,
         )
     except Exception as exc:
         try:
@@ -1848,4 +3357,10 @@ def torchscript_runner(path, *, allow_torchscript=False, dtype=None):
     return TorchScriptRunner(path, allow_torchscript=allow_torchscript, dtype=dtype)
 
 
+from .maniskill import (  # noqa: E402, F401
+    maniskill_attach_model,
+    maniskill_sample,
+    record_maniskill,
+    record_maniskill_batch,
+)
 from .tabular import csv_log, parquet_log, resample_samples, tabular  # noqa: E402, F401

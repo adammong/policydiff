@@ -1,0 +1,247 @@
+#usda 1.0
+(
+    doc = "Articulated 4-DOF robot arm fixture for PolicyDiff USD description tests"
+    defaultPrim = "Arm"
+    metersPerUnit = 1
+    upAxis = "Z"
+)
+
+def Xform "Arm" (
+    prepend apiSchemas = ["PhysicsArticulationRootAPI"]
+)
+{
+    def Xform "base_link" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+    )
+    {
+        double3 xformOp:translate = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Cylinder "base_plate"
+        {
+            token axis = "Z"
+            double height = 0.06
+            double radius = 0.18
+            double3 xformOp:translate = (0, 0, 0.03)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.18, 0.21, 0.26)]
+        }
+
+        def Cube "base_plinth"
+        {
+            double size = 1
+            double3 xformOp:translate = (0, 0, 0.11)
+            float3 xformOp:scale = (0.20, 0.20, 0.10)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            color3f[] primvars:displayColor = [(0.24, 0.28, 0.34)]
+        }
+    }
+
+    def Xform "shoulder_link" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+    )
+    {
+        double3 xformOp:translate = (0, 0, 0.16)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Cylinder "turret"
+        {
+            token axis = "Z"
+            double height = 0.14
+            double radius = 0.10
+            double3 xformOp:translate = (0, 0, 0.07)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.76, 0.80, 0.86)]
+        }
+
+        def Cylinder "shoulder_hub"
+        {
+            token axis = "Y"
+            double height = 0.16
+            double radius = 0.075
+            double3 xformOp:translate = (0, 0, 0.14)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.95, 0.52, 0.14)]
+        }
+    }
+
+    def Xform "upper_arm_link" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+    )
+    {
+        double3 xformOp:translate = (0, 0, 0.30)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Capsule "upper_beam"
+        {
+            token axis = "Z"
+            double height = 0.36
+            double radius = 0.055
+            double3 xformOp:translate = (0, 0, 0.18)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.20, 0.50, 0.90)]
+        }
+
+        def Cylinder "elbow_hub"
+        {
+            token axis = "Y"
+            double height = 0.14
+            double radius = 0.062
+            double3 xformOp:translate = (0, 0, 0.36)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.95, 0.52, 0.14)]
+        }
+    }
+
+    def Xform "forearm_link" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+    )
+    {
+        double3 xformOp:translate = (0, 0, 0.66)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Cylinder "forearm_tube"
+        {
+            token axis = "Z"
+            double height = 0.30
+            double radius = 0.045
+            double3 xformOp:translate = (0, 0, 0.15)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.86, 0.89, 0.93)]
+        }
+
+        def Mesh "forearm_fairing"
+        {
+            point3f[] points = [
+                (-0.075, -0.028, 0.05),
+                (0.075, -0.028, 0.05),
+                (0.075, 0.028, 0.05),
+                (-0.075, 0.028, 0.05),
+                (-0.055, -0.020, 0.24),
+                (0.055, -0.020, 0.24),
+                (0.055, 0.020, 0.24),
+                (-0.055, 0.020, 0.24),
+                (0.0, 0.0, 0.28)
+            ]
+            int[] faceVertexCounts = [4, 4, 4, 4, 4, 3, 3, 3, 3]
+            int[] faceVertexIndices = [
+                0, 3, 2, 1,
+                0, 1, 5, 4,
+                1, 2, 6, 5,
+                2, 3, 7, 6,
+                3, 0, 4, 7,
+                4, 5, 8,
+                5, 6, 8,
+                6, 7, 8,
+                7, 4, 8
+            ]
+            color3f[] primvars:displayColor = [(0.15, 0.72, 0.82)]
+        }
+
+        def Sphere "wrist_hub"
+        {
+            double radius = 0.052
+            double3 xformOp:translate = (0, 0, 0.30)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.95, 0.52, 0.14)]
+        }
+    }
+
+    def Xform "wrist_link" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI"]
+    )
+    {
+        double3 xformOp:translate = (0, 0, 0.96)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+
+        def Cube "palm"
+        {
+            double size = 1
+            double3 xformOp:translate = (0, 0, 0.04)
+            float3 xformOp:scale = (0.08, 0.14, 0.05)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            color3f[] primvars:displayColor = [(0.20, 0.23, 0.28)]
+        }
+
+        def Cube "finger_left"
+        {
+            double size = 1
+            double3 xformOp:translate = (0, 0.05, 0.11)
+            float3 xformOp:scale = (0.025, 0.022, 0.12)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            color3f[] primvars:displayColor = [(0.18, 0.80, 0.72)]
+        }
+
+        def Cube "finger_right"
+        {
+            double size = 1
+            double3 xformOp:translate = (0, -0.05, 0.11)
+            float3 xformOp:scale = (0.025, 0.022, 0.12)
+            uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            color3f[] primvars:displayColor = [(0.18, 0.80, 0.72)]
+        }
+
+        def Sphere "tcp_beacon"
+        {
+            double radius = 0.022
+            double3 xformOp:translate = (0, 0, 0.11)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+            color3f[] primvars:displayColor = [(0.98, 0.36, 0.32)]
+        }
+    }
+
+    def Scope "joints"
+    {
+        def PhysicsRevoluteJoint "shoulder_yaw"
+        {
+            rel physics:body0 = </Arm/base_link>
+            rel physics:body1 = </Arm/shoulder_link>
+            token physics:axis = "Z"
+            point3f physics:localPos0 = (0, 0, 0.16)
+            point3f physics:localPos1 = (0, 0, 0)
+            quatf physics:localRot0 = (1, 0, 0, 0)
+            quatf physics:localRot1 = (1, 0, 0, 0)
+            float physics:lowerLimit = -180
+            float physics:upperLimit = 180
+        }
+
+        def PhysicsRevoluteJoint "shoulder_pitch"
+        {
+            rel physics:body0 = </Arm/shoulder_link>
+            rel physics:body1 = </Arm/upper_arm_link>
+            token physics:axis = "Y"
+            point3f physics:localPos0 = (0, 0, 0.14)
+            point3f physics:localPos1 = (0, 0, 0)
+            quatf physics:localRot0 = (1, 0, 0, 0)
+            quatf physics:localRot1 = (1, 0, 0, 0)
+            float physics:lowerLimit = -110
+            float physics:upperLimit = 110
+        }
+
+        def PhysicsRevoluteJoint "elbow_pitch"
+        {
+            rel physics:body0 = </Arm/upper_arm_link>
+            rel physics:body1 = </Arm/forearm_link>
+            token physics:axis = "Y"
+            point3f physics:localPos0 = (0, 0, 0.36)
+            point3f physics:localPos1 = (0, 0, 0)
+            quatf physics:localRot0 = (1, 0, 0, 0)
+            quatf physics:localRot1 = (1, 0, 0, 0)
+            float physics:lowerLimit = -135
+            float physics:upperLimit = 135
+        }
+
+        def PhysicsRevoluteJoint "wrist_roll"
+        {
+            rel physics:body0 = </Arm/forearm_link>
+            rel physics:body1 = </Arm/wrist_link>
+            token physics:axis = "Z"
+            point3f physics:localPos0 = (0, 0, 0.30)
+            point3f physics:localPos1 = (0, 0, 0)
+            quatf physics:localRot0 = (1, 0, 0, 0)
+            quatf physics:localRot1 = (1, 0, 0, 0)
+            float physics:lowerLimit = -180
+            float physics:upperLimit = 180
+        }
+    }
+}
