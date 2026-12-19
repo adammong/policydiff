@@ -63,6 +63,7 @@ Generic episodes are identified by the presence of the `signals` key.
 | `runs` | `Run[]` | Yes | Array of `1` (single-run) or `2` (paired `[A, B]`) Run objects. |
 | `same_input` | `(number[] \| null)[]` | Optional | Canonical episode-level counterfactual action predictions from policy B evaluated on run A's observations. Length MUST equal `len(runs[0].frames)`. Each element is either an array of `len(signals[1])` finite numbers matching `signals[1]` in order, or `null` if unavailable for that frame. Written by `evaluate_runners(..., same_input=True)`. |
 | `timestamps` | `number[]` | Optional | Per-frame strictly increasing finite timestamps in seconds matching frame count and `dt`. |
+| `clock_alignment` | `ClockAlignment` | Optional | Explicit alignment metadata recording `mode` (`"relative"` or `"shared"`), original start times (`origin_a`, `origin_b`), `offset_seconds` (`origin_b - origin_a`), and optional overlap bounds (`overlap_start`, `overlap_end` when aligned onto a shared absolute time window). |
 | `model` | `Model` | Optional | Shared compiled 3D robot geometry for WebGL playback and joint heatmaps. When present, every run in `runs` MUST include `motion`. |
 
 ---
@@ -81,6 +82,7 @@ Each entry in `episode.runs` describes one policy rollout.
 | `frames` | `Frame[]` | Yes | At least `2` frame rows (`len(frames) >= 2`). Runs A and B may have different lengths; comparisons and heatmaps operate over the shared prefix `min(len(A), len(B))`. |
 | `alt_actions` | `(number[] \| null)[]` | Optional | Per-run counterfactual / same-input action predictions from the paired policy evaluated on this run's observations. Length MUST equal `len(frames)`. Each element is either an array of `len(signals[1])` finite numbers matching `signals[1]` in order, or `null` if unavailable for that frame. When `episode.same_input` is omitted, readers use `runs[0].alt_actions` for **Same input** mode. |
 | `timestamps` | `number[]` | Optional | Per-frame strictly increasing finite timestamps in seconds matching `len(frames)` and `dt`. |
+| `time_origin` | `number` | Optional | Original first timestamp of the run in seconds (finite number). Preserved even on uniform grids so differing start times remain visible after relative-to-start pairing. |
 | `motion` | `Motion` | Optional (required if `episode.model` is present) | Per-frame 3D body poses and generalized coordinates for `model` playback. |
 | `skeleton` | `Skeleton` | Optional | Lightweight 3D stick-figure rig (`parents` + body-origin `poses`) used by the viewer when `episode.model` is absent. |
 | `model` | `Model` | Optional | Same `Model` schema as `episode.model`. In Python, `attach_model()` assigns `run.model` on each `Run` instance, and `episode()` / `save_run()` hoist the shared model to `episode.model` on disk so mesh data is not duplicated across runs A and B. |
@@ -179,6 +181,21 @@ Resolution and pairing rules:
 - Readers (`policydiff diff --same-input`, `policydiff test`, and the browser viewer's **Same input** mode) use `episode.same_input` when present and fall back to `runs[0].alt_actions`, comparing only non-null frames (and requiring at least one non-null frame).
 - When `policydiff.artifacts.paired()` combines two independent single-run generic files, any `same_input` and per-run `alt_actions` fields are stripped because predictions from separate files cannot be verified as belonging to the paired policy.
 
+### 6.5 `clock_alignment` and `time_origin` (Time Origin Tracking)
+
+When runs are imported from timestamped logs (such as `policydiff tabular`), each run stores its original first timestamp in seconds as `run.time_origin` (omitted when `None` for backward compatibility).
+
+When two runs are paired, `episode.clock_alignment` records how their clocks were aligned:
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `mode` | `"relative" \| "shared"` | Yes | `"relative"` pairs runs starting from each run's first sample; `"shared"` resamples both runs onto their overlapping absolute time window. |
+| `origin_a` | `number` | Yes | Original start timestamp of run A, in seconds (finite). |
+| `origin_b` | `number` | Yes | Original start timestamp of run B, in seconds (finite). |
+| `offset_seconds` | `number` | Yes | `origin_b - origin_a` in seconds (finite). |
+| `overlap_start` | `number` | Optional (pair with `overlap_end`) | Start of the overlapping absolute time window `[max(t0_a, t0_b), min(t1_a, t1_b)]` in seconds. |
+| `overlap_end` | `number` | Optional (pair with `overlap_start`) | End of the overlapping absolute time window in seconds (`>= overlap_start`). |
+
 ---
 
 ## 7. Units, Coordinate, and Naming Conventions
@@ -198,8 +215,8 @@ Resolution and pairing rules:
 
 The bundled Hopper demo ([`policydiff/episodes.json`](../policydiff/episodes.json)) and `policydiff evaluate` use a specialized Hopper-v4 format identified by the **absence** of the `signals` key on the episode object.
 
-- Episode object fields: `seed` (integer), `dt` (number, `0.008` in Hopper-v4), `runs` (array of 1 or 2 runs), optional `format` (`1`), optional `task` (omitted in bundled data; defaults to `"Hopper"` in display/diff output), optional `timestamps` (`number[]`).
-- Run object fields: `name`, `source`, `outcome`, `score`, `frames`, optional `has_rewards` (`boolean`), optional `timestamps` (`number[]`).
+- Episode object fields: `seed` (integer), `dt` (number, `0.008` in Hopper-v4), `runs` (array of 1 or 2 runs), optional `format` (`1`), optional `task` (omitted in bundled data; defaults to `"Hopper"` in display/diff output), optional `timestamps` (`number[]`), optional `clock_alignment` (`ClockAlignment`).
+- Run object fields: `name`, `source`, `outcome`, `score`, `frames`, optional `has_rewards` (`boolean`), optional `timestamps` (`number[]`), optional `time_origin` (`number`).
 - Each frame row has **exact length 35**:
 
 | Columns | Count | Type | Meaning |
@@ -275,6 +292,7 @@ New integrations should always emit the **generic format** rather than the legac
 - Exact length and tree ordering for `skeleton` (`-1 <= parents[i] < i`, `len(poses) == len(frames)`, `len(poses[t]) == len(parents)`).
 - Exact length, action width, finiteness, and mutual agreement for `same_input` and `alt_actions` (`len == len(frames)` and each non-null entry has length `len(signals[1])`).
 - Exact length, monotonicity, uniformity, and `dt` consistency for `timestamps`.
+- Finite numeric validation for `time_origin` and `clock_alignment` (rejecting booleans, non-finite values, invalid `mode`, partial overlap bounds, or `overlap_end < overlap_start`).
 
 ### Validating your recordings
 
