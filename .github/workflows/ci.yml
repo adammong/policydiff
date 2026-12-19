@@ -138,15 +138,21 @@ jobs:
           fi
           mkdir -p /tmp/ros2_ws/src
           ln -s "$GITHUB_WORKSPACE/sdk/ros2/policydiff_ros" /tmp/ros2_ws/src/policydiff_ros
+          # ROS setup scripts read unset variables, so relax -u while sourcing.
+          set +u
           source /opt/ros/jazzy/setup.bash
+          set -u
           cd /tmp/ros2_ws
           colcon build --packages-select policydiff_ros
       - name: Run ROS 2 launch and recording smoke test
         shell: bash
         run: |
           set -euo pipefail
+          # ROS setup scripts read unset variables, so relax -u while sourcing.
+          set +u
           source /opt/ros/jazzy/setup.bash
           source /tmp/ros2_ws/install/setup.bash
+          set -u
           python3 - <<'PY' &
           import math, time
           import rclpy
