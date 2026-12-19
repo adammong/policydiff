@@ -443,6 +443,7 @@ def record_pybullet(
     seed: int = 0,
     *,
     steps: int = 200,
+    obs_fn: Any = None,
     model_path: Any = None,
     joint_indices: Any = None,
     include_velocities: bool = True,
@@ -459,6 +460,11 @@ def record_pybullet(
     unless overridden explicitly. ``step_fn(action)`` may return a Gymnasium
     5-tuple ``(obs, reward, terminated, truncated, info)`` or a classic
     ``(obs, reward, done[, info])`` tuple.
+
+    Each step, ``predict`` receives ``obs_fn(client, body_id)`` when given,
+    otherwise the recorded joint state values in signal order, matching
+    ``record_genesis``. The observation returned by ``step_fn`` is ignored so
+    the policy sees the same kind of input on every step.
     """
     if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
         raise ValueError(f"steps must be a non-negative integer, got {steps!r}")
@@ -471,7 +477,6 @@ def record_pybullet(
     run.dt = step_dt
     qpos_rows: list[list[float]] = []
 
-    obs: Any = None
     outcome = "Time limit"
     for _ in range(steps):
         state, qpos = _read_pybullet_snapshot(
@@ -481,13 +486,12 @@ def record_pybullet(
             include_velocities=include_velocities,
             include_base=include_base,
         )
-        if obs is None:
-            obs = list(state.values())
+        obs = obs_fn(client, body_id) if obs_fn is not None else list(state.values())
         frame = _capture_pybullet_camera(client, camera)
         jpeg = _encode_jpeg(frame, image_size)
         action = predict(obs)
         act = _action_dict(action)
-        nxt, reward, terminated, truncated = _unpack_step_result(step_fn(action))
+        _, reward, terminated, truncated = _unpack_step_result(step_fn(action))
         run.log(state, act, reward=reward, jpeg=jpeg)
         qpos_rows.append(qpos)
         if terminated:
@@ -496,7 +500,6 @@ def record_pybullet(
         if truncated:
             outcome = "Time limit"
             break
-        obs = nxt
 
     run.outcome = outcome
     if attach_model and run.frames:

@@ -337,6 +337,32 @@ class PyBulletAdapterTests(unittest.TestCase):
         self.assertAlmostEqual(run.frames[0][1], 0.1)
         self.assertAlmostEqual(run.frames[1][1], 0.12)
 
+    def test_record_pybullet_predict_sees_consistent_observations(self):
+        client = FakePyBulletClient(dt=0.02)
+        seen = []
+
+        def step_fn(action):
+            client.advance(action)
+            return ({"env": "obs"}, 0.0, False, False, {})
+
+        def predict(obs):
+            seen.append(obs)
+            return [1.0, -1.0]
+
+        run = record_pybullet(client, 1, step_fn, predict, "State", steps=3)
+        self.assertEqual(len(seen), 3)
+        state_width = len(run.schema[0])
+        for obs, frame in zip(seen, run.frames):
+            self.assertIsInstance(obs, list)
+            self.assertEqual(obs, frame[1 : 1 + state_width])
+
+        seen.clear()
+        record_pybullet(
+            client, 1, step_fn, predict, "Custom", steps=2,
+            obs_fn=lambda c, body: ["custom", body],
+        )
+        self.assertEqual(seen, [["custom", 1], ["custom", 1]])
+
     def test_invalid_dt_and_missing_model_path_rejected(self):
         for bad_dt in (0.0, -0.01, float("nan"), float("inf"), None, "bad"):
             client = FakePyBulletClient(dt=bad_dt)
