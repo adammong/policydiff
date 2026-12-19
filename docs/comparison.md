@@ -122,7 +122,7 @@ policydiff test examples/suite.json
 policydiff test examples/suite.json pair.json --json
 ```
 
-The sample suite intentionally fails five of 18 checks on the bundled data. The example 0.5 m height threshold is exceeded on five seeds. Define a JSON or YAML tests list with inclusive min and/or max bounds. Episode metrics include B's return, duration in seconds and return_delta (B minus A). Signal metrics combine actions, observations or same_input with mae, rmse or peak using a dot, plus a signal name. Use the exact names shown by diff. Exit codes are 0 for pass, 1 for failed checks and 2 for invalid suites or inputs.
+The sample suite intentionally fails five of 18 checks on the bundled data. The example 0.5 m height threshold is exceeded on five seeds. Define a JSON or YAML tests list with inclusive min and/or max bounds. Episode metrics include B's return, duration in seconds and return_delta (B minus A). Signal metrics combine actions, observations or same_input with mae, rmse or peak using a dot, plus a signal name. Use the exact names shown by diff. Exit codes are 0 for pass, 1 for failed checks and 2 for invalid suites or inputs. Return and return_delta checks on episodes recorded without rewards are reported as UNSCORED rather than passing, and exit 2 when nothing else failed.
 
 ## Track regressions across revisions
 

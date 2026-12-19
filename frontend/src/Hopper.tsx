@@ -2,7 +2,12 @@ import { useLayoutEffect, useRef, useState } from "react";
 import * as T from "three";
 import type { Frame } from "./data";
 
-type Pose = { frames: Frame[]; overlay: boolean; reset: number };
+type Pose = {
+  frames: Frame[];
+  ended?: boolean[];
+  overlay: boolean;
+  reset: number;
+};
 function createStage(canvas: HTMLCanvasElement) {
   const scene = canvas.parentElement!;
   const renderer = new T.WebGLRenderer({ canvas, antialias: true });
@@ -101,14 +106,21 @@ function createStage(canvas: HTMLCanvasElement) {
         dist * Math.cos(yaw) * Math.cos(tilt),
       );
       camera.lookAt(0, 0.78, 0);
-      rigs.forEach((rig, k) =>
+      rigs.forEach((rig, k) => {
+        const mat = rig[0].material as T.MeshStandardMaterial;
+        const isEnded = Boolean(pose!.ended?.[k]);
+        if (mat.transparent !== isEnded) {
+          mat.transparent = isEnded;
+          mat.opacity = isEnded ? 0.35 : 1;
+          mat.needsUpdate = true;
+        }
         rig.forEach((mesh, l) => {
           mesh.visible = overlay || j === k;
           let [x, y, u, v] = fs[k].slice(18 + l * 4, 22 + l * 4);
           mesh.position.set((x + u) / 2 - origin, (y + v) / 2, 0);
           mesh.rotation.z = Math.atan2(x - u, v - y);
-        }),
-      );
+        });
+      });
       renderer.setViewport((j * w) / count, 0, w / count, h);
       renderer.setScissor((j * w) / count, 0, w / count, h);
       renderer.render(stage, camera);

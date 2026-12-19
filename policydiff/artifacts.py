@@ -14,7 +14,7 @@ from math import isfinite
 from pathlib import Path
 
 from .jax_checkpoints import is_orbax, is_pickle
-from .recorder import FORMAT_VERSION
+from .recorder import FORMAT_VERSION, is_jsonl_path, read_jsonl
 
 WEIGHTS = {".pt", ".pth", ".safetensors", ".npz", ".zip", ".onnx", ".msgpack"}
 DEMO = Path(__file__).with_name("episodes.json")
@@ -78,6 +78,9 @@ def _first_timestamp(ep):
         ts = runs[0].get("timestamps")
         if isinstance(ts, list) and ts and _is_number(ts[0]) and isfinite(ts[0]):
             return ts[0]
+        origin = runs[0].get("time_origin")
+        if _is_number(origin) and isfinite(origin):
+            return origin
     return None
 
 
@@ -204,6 +207,8 @@ def check_timestamps(timestamps, *, dt=None, expected_len=None, location="timest
 
 
 def read_json(path):
+    if is_jsonl_path(path):
+        return read_jsonl(path)
     raw = Path(path).read_bytes()
     if raw.startswith(b"\x1f\x8b"):
         try:
@@ -308,7 +313,13 @@ def discover(source, wanted):
                 "episodes.json",
                 "trace.json",
                 "results.json",
-            ):
+                "episodes.jsonl",
+                "trace.jsonl",
+                "results.jsonl",
+                "episodes.pdrec.jsonl",
+                "trace.pdrec.jsonl",
+                "results.pdrec.jsonl",
+            ) or item.name.lower().removesuffix(".gz").endswith(".pdrec.jsonl"):
                 kind = "trace"
             else:
                 continue
@@ -329,6 +340,8 @@ def discover(source, wanted):
         kind = "weights"
     elif ext in (".yaml", ".yml"):
         kind = "config"
+    elif is_jsonl_path(path):
+        kind = "trace"
     elif _is_json_name(path):
         obj = read_json(path)
         kind = (
@@ -354,6 +367,209 @@ def check_format(ep):
             raise ValueError(
                 f"Unsupported recording format version {fmt!r}; expected {FORMAT_VERSION}"
             )
+
+
+def _check_clock_alignment(ca, location):
+    issues = []
+    if not isinstance(ca, dict):
+        return [
+            Issue(
+                "invalid_clock_alignment",
+                "error",
+                location,
+                "clock_alignment must be a mapping",
+                None,
+            )
+        ]
+    required = ("mode", "origin_a", "origin_b", "offset_seconds")
+    allowed = set(required) | {"overlap_start", "overlap_end"}
+    for key in sorted(set(ca.keys()) - allowed):
+        issues.append(
+            Issue(
+                "invalid_clock_alignment",
+                "error",
+                f"{location}.{key}",
+                f"Unexpected clock_alignment field {key!r}",
+                None,
+            )
+        )
+    mode = ca.get("mode")
+    if not isinstance(mode, str) or mode not in ("relative", "shared"):
+        issues.append(
+            Issue(
+                "invalid_clock_alignment",
+                "error",
+                f"{location}.mode",
+                f"Expected clock_alignment mode 'relative' or 'shared', got {mode!r}",
+                None,
+            )
+        )
+    for key in ("origin_a", "origin_b", "offset_seconds"):
+        if key not in ca:
+            issues.append(
+                Issue(
+                    "invalid_clock_alignment",
+                    "error",
+                    f"{location}.{key}",
+                    f"Missing required clock_alignment field {key!r}",
+                    None,
+                )
+            )
+        elif not _is_number(ca[key]) or not isfinite(ca[key]):
+            issues.append(
+                Issue(
+                    "invalid_clock_alignment",
+                    "error",
+                    f"{location}.{key}",
+                    f"Expected finite number for clock_alignment.{key}, got {ca[key]!r}",
+                    None,
+                )
+            )
+    has_start = "overlap_start" in ca
+    has_end = "overlap_end" in ca
+    if has_start != has_end:
+        issues.append(
+            Issue(
+                "invalid_clock_alignment",
+                "error",
+                location,
+                "clock_alignment.overlap_start and overlap_end must be provided together",
+                None,
+            )
+        )
+    elif has_start:
+        valid_bounds = True
+        for key in ("overlap_start", "overlap_end"):
+            if not _is_number(ca[key]) or not isfinite(ca[key]):
+                valid_bounds = False
+                issues.append(
+                    Issue(
+                        "invalid_clock_alignment",
+                        "error",
+                        f"{location}.{key}",
+                        f"Expected finite number for clock_alignment.{key}, got {ca[key]!r}",
+                        None,
+                    )
+                )
+        if valid_bounds and ca["overlap_end"] < ca["overlap_start"]:
+            issues.append(
+                Issue(
+                    "invalid_clock_alignment",
+                    "error",
+                    location,
+                    f"clock_alignment.overlap_end ({ca['overlap_end']:g}) must be >= overlap_start ({ca['overlap_start']:g})",
+                    None,
+                )
+            )
+    return issues
+
+
+_RESAMPLING_KEYS = frozenset(
+    {
+        "method",
+        "action_method",
+        "target_dt",
+        "source_samples",
+        "output_samples",
+        "source_irregular",
+    }
+)
+_RESAMPLING_METHODS = frozenset({"linear", "zoh"})
+
+
+def _check_resampling(meta, *, expected_len=None, location="resampling"):
+    """Validate optional per-run resampling metadata."""
+    issues = []
+    if not isinstance(meta, dict):
+        return [
+            Issue(
+                "invalid_resampling",
+                "error",
+                location,
+                "Resampling metadata must be a mapping",
+                None,
+            )
+        ]
+    missing = sorted(_RESAMPLING_KEYS - meta.keys())
+    if missing:
+        issues.append(
+            Issue(
+                "invalid_resampling",
+                "error",
+                location,
+                f"Resampling metadata missing required field(s): {', '.join(missing)}",
+                None,
+            )
+        )
+    extra = sorted(meta.keys() - _RESAMPLING_KEYS)
+    if extra:
+        issues.append(
+            Issue(
+                "invalid_resampling",
+                "error",
+                location,
+                f"Resampling metadata has unknown field(s): {', '.join(extra)}",
+                None,
+            )
+        )
+    for key in ("method", "action_method"):
+        if key in meta and meta[key] not in _RESAMPLING_METHODS:
+            issues.append(
+                Issue(
+                    "invalid_resampling",
+                    "error",
+                    f"{location}.{key}",
+                    f"Expected 'linear' or 'zoh' for resampling.{key}, got {meta[key]!r}",
+                    None,
+                )
+            )
+    if "target_dt" in meta and not _is_valid_dt(meta["target_dt"]):
+        issues.append(
+            Issue(
+                "invalid_resampling",
+                "error",
+                f"{location}.target_dt",
+                f"Expected target_dt in [1e-5, 60], got {meta['target_dt']!r}",
+                None,
+            )
+        )
+    for key in ("source_samples", "output_samples"):
+        if key in meta and (not _is_int(meta[key]) or meta[key] < 2):
+            issues.append(
+                Issue(
+                    "invalid_resampling",
+                    "error",
+                    f"{location}.{key}",
+                    f"Expected integer >= 2 for resampling.{key}, got {meta[key]!r}",
+                    None,
+                )
+            )
+    if (
+        expected_len is not None
+        and "output_samples" in meta
+        and _is_int(meta["output_samples"])
+        and meta["output_samples"] != expected_len
+    ):
+        issues.append(
+            Issue(
+                "invalid_resampling",
+                "error",
+                f"{location}.output_samples",
+                f"Resampling output_samples {meta['output_samples']} differs from frame count {expected_len}",
+                None,
+            )
+        )
+    if "source_irregular" in meta and not isinstance(meta["source_irregular"], bool):
+        issues.append(
+            Issue(
+                "invalid_resampling",
+                "error",
+                f"{location}.source_irregular",
+                f"Expected boolean for resampling.source_irregular, got {meta['source_irregular']!r}",
+                None,
+            )
+        )
+    return issues
 
 
 def _valid_skeleton(skel, frames):
@@ -558,6 +774,16 @@ def _check_episode(ep, prefix=""):
                         None,
                     )
                 )
+            if "has_rewards" in run and not isinstance(run["has_rewards"], bool):
+                issues.append(
+                    Issue(
+                        "invalid_has_rewards",
+                        "error",
+                        f"{rloc}.has_rewards",
+                        f"Expected boolean has_rewards, got {run['has_rewards']!r}",
+                        None,
+                    )
+                )
             frames = run.get("frames")
             if not isinstance(frames, list):
                 issues.append(
@@ -649,6 +875,27 @@ def _check_episode(ep, prefix=""):
                             location=f"{rloc}.timestamps",
                         )
                     )
+                if "resampling" in run and run["resampling"] is not None:
+                    issues.extend(
+                        _check_resampling(
+                            run["resampling"],
+                            expected_len=len(frames),
+                            location=f"{rloc}.resampling",
+                        )
+                    )
+            if "time_origin" in run:
+                t0 = run["time_origin"]
+                if not _is_number(t0) or not isfinite(t0):
+                    issues.append(
+                        Issue(
+                            "invalid_time_origin",
+                            "error",
+                            f"{rloc}.time_origin",
+                            f"Expected finite number for time_origin, got {t0!r}",
+                            None,
+                        )
+                    )
+            if isinstance(frames, list):
                 if run.get("skeleton") is not None and not _valid_skeleton(run["skeleton"], frames):
                     issues.append(Issue("invalid_skeleton", "error", f"{rloc}.skeleton", "Invalid skeleton", None))
                 if "alt_actions" in run and run["alt_actions"] is not None:
@@ -721,6 +968,8 @@ def _check_episode(ep, prefix=""):
                                     )
         if len(runs) == 2 and all(isinstance(r, dict) for r in runs):
             ts_a, ts_b = runs[0].get("timestamps"), runs[1].get("timestamps")
+            ca = ep.get("clock_alignment")
+            ca_mode = ca.get("mode") if isinstance(ca, dict) else None
             if (
                 isinstance(ts_a, list)
                 and ts_a
@@ -742,6 +991,25 @@ def _check_episode(ep, prefix=""):
                             {"op": "align_lag"},
                         )
                     )
+            elif ca_mode != "shared":
+                t0_a, t0_b = runs[0].get("time_origin"), runs[1].get("time_origin")
+                if (
+                    _is_number(t0_a)
+                    and isfinite(t0_a)
+                    and _is_number(t0_b)
+                    and isfinite(t0_b)
+                ):
+                    tol = max(1e-9, 4.0 * math.ulp(max(1.0, abs(t0_a), abs(t0_b))))
+                    if abs(t0_a - t0_b) > tol:
+                        issues.append(
+                            Issue(
+                                "time_origin_mismatch",
+                                "warning",
+                                loc("runs"),
+                                f"Run time origins differ ({t0_a:g}s vs {t0_b:g}s, offset {t0_b - t0_a:+g}s)",
+                                {"op": "align_lag"},
+                            )
+                        )
 
     if "same_input" in ep:
         alt = ep["same_input"]
@@ -833,6 +1101,9 @@ def _check_episode(ep, prefix=""):
                 location=loc("timestamps"),
             )
         )
+
+    if "clock_alignment" in ep:
+        issues.extend(_check_clock_alignment(ep["clock_alignment"], loc("clock_alignment")))
 
     issues.extend(_prefix_issues(geometry_issues(ep), prefix))
     return issues
@@ -1157,6 +1428,17 @@ def check_pair(a, b):
         issues.extend(_check_pair_compat(a, b, prefix=""))
         return issues
     return _check_pair_lists(a, b, check_items=True)
+
+
+def episode_has_rewards(ep):
+    """Return False if any run in the episode marks rewards as unavailable."""
+    runs = ep.get("runs") if isinstance(ep, dict) else None
+    if not isinstance(runs, list):
+        return True
+    return all(
+        not (isinstance(run, dict) and run.get("has_rewards") is False)
+        for run in runs
+    )
 
 
 def validate(ep):
