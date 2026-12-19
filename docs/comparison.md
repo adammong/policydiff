@@ -123,3 +123,34 @@ policydiff test examples/suite.json pair.json --json
 ```
 
 The sample suite intentionally fails five of 18 checks on the bundled data. The example 0.5 m height threshold is exceeded on five seeds. Define a JSON or YAML tests list with inclusive min and/or max bounds. Episode metrics include B's return, duration in seconds and return_delta (B minus A). Signal metrics combine actions, observations or same_input with mae, rmse or peak using a dot, plus a signal name. Use the exact names shown by diff. Exit codes are 0 for pass, 1 for failed checks and 2 for invalid suites or inputs. Return and return_delta checks on episodes recorded without rewards are reported as UNSCORED rather than passing, and exit 2 when nothing else failed.
+
+## Track regressions across revisions
+
+Record single-run or paired evaluations (`.json` or `.json.gz`) against a commit SHA, checkpoint ID, or run label in a persistent JSON history store:
+
+```bash
+policydiff track add eval_000.json --store history.json --revision ckpt-000 --kind checkpoint --label "Initial policy"
+policydiff track add eval_010.json --store history.json --revision ckpt-010 --kind checkpoint --meta step=10000
+policydiff track report --store history.json --return-drop 5 --duration-drop 0.5 --signal-gap 0.25
+policydiff track report --store history.json --baseline ckpt-000 --return-drop 5 --html timeline.html --replay-dir replays/
+policydiff track report --store history.json --return-drop 5 --json --fail-on-breach --fail-on-missing
+```
+
+- **Matched coverage**: Episodes are matched by `(task, seed)` chronologically against the earliest revision (or `--baseline ID`). Dropped baseline episodes are flagged as `missing_seeds` with per-revision coverage ratios, and new episodes introduced later are listed under `added_seeds`.
+- **First observed breach**: Threshold checks (`--return-drop`, `--duration-drop`, `--signal-gap`, optionally narrowed with `--signals`) report the *first* revision that breaches each `(task, seed)` episode rather than only the latest. Recordings marked with `has_rewards: false` are shown as unscored and never trigger fake zero-return breaches.
+- **Replays**: Each breach includes a runnable `policydiff compare ...` command. When `--html` is set, standalone Compare HTML replays are generated in `--replay-dir` (or `<report_stem>_replays/`) and linked directly from `timeline.html`.
+- **Exit codes**: `0` on success, `1` when `--fail-on-breach` sees a breach or `--fail-on-missing` sees missing coverage, and `2` on invalid inputs or duplicate revision IDs.
+
+In Python, use `RevisionTracker` and `compare_revisions`:
+
+```python
+from policydiff import RevisionTracker, compare_revisions
+
+tracker = RevisionTracker("history.json")
+tracker.add("eval_000.json", "ckpt-000", kind="checkpoint", label="Baseline")
+tracker.add("eval_010.json", "ckpt-010", kind="checkpoint", metadata={"step": 10000})
+
+report = tracker.report(return_drop=5.0, duration_drop=0.5, signal_gap=0.25)
+# Or compare an explicit list of revision records directly:
+report = compare_revisions(tracker.load(), baseline="ckpt-000", return_drop=5.0)
+```

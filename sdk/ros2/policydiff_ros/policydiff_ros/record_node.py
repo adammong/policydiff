@@ -139,6 +139,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Subscription QoS queue depth (default: 10).",
     )
     parser.add_argument(
+        "--qos-reliability",
+        choices=["best_effort", "reliable"],
+        default="best_effort",
+        help=(
+            "Subscription reliability (default: best_effort). A best-effort "
+            "subscription receives from both reliable and best-effort publishers; "
+            "'reliable' never connects to best-effort publishers such as many "
+            "camera and IMU drivers."
+        ),
+    )
+    parser.add_argument(
         "--topic-type",
         action="append",
         default=[],
@@ -185,6 +196,7 @@ def build_recorder(args: argparse.Namespace) -> TopicRecorder:
 def _create_ros_node(args: argparse.Namespace) -> Any:
     """Instantiate the rclpy Node wrapping ``TopicRecorder``."""
     from rclpy.node import Node
+    from rclpy.qos import QoSProfile, ReliabilityPolicy
     from rosidl_runtime_py.utilities import get_message
     from std_srvs.srv import Trigger
 
@@ -194,7 +206,14 @@ def _create_ros_node(args: argparse.Namespace) -> Any:
             self.recorder = build_recorder(args)
             self._topic_types: dict[str, str] = dict(args.topic_types)
             self._subscriptions_by_topic: dict[str, Any] = {}
-            self._qos_depth: int = args.qos_depth
+            self._qos = QoSProfile(
+                depth=args.qos_depth,
+                reliability=(
+                    ReliabilityPolicy.RELIABLE
+                    if getattr(args, "qos_reliability", "best_effort") == "reliable"
+                    else ReliabilityPolicy.BEST_EFFORT
+                ),
+            )
             self._max_frames: int | None = args.max_frames
             self._should_exit = False
             self._shutdown_done = False
@@ -244,7 +263,7 @@ def _create_ros_node(args: argparse.Namespace) -> Any:
                         f"Skipping message on {_topic!r} ({_type}): {exc}"
                     )
 
-            sub = self.create_subscription(msg_cls, topic, _callback, self._qos_depth)
+            sub = self.create_subscription(msg_cls, topic, _callback, self._qos)
             self._subscriptions_by_topic[topic] = sub
             self._topic_types[topic] = canonical
             self.get_logger().info(f"Subscribed to {topic} [{canonical}]")

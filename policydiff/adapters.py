@@ -14,6 +14,7 @@ import pickle
 import zipfile
 import operator
 import re
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any, Protocol, runtime_checkable
@@ -29,6 +30,11 @@ from .recorder import (
     pair_runs,
     record_gym,
     record_vector_gym,
+)
+from .robosuite_adapter import (
+    record_robosuite,
+    robosuite_attach_model,
+    robosuite_sample,
 )
 from .tabular import (
     DEFAULT_DT_ABS_TOL,
@@ -1762,6 +1768,20 @@ def _decode_video_frames(
         ):
             jpegs = jpegs[:expected_count]
 
+    if (
+        expected_count is not None
+        and jpegs
+        and abs(len(jpegs) - expected_count) == 1
+    ):
+        # Encoders often drop or add one frame at an episode boundary; trim or
+        # hold the last frame instead of rejecting the whole episode.
+        ep_label = f" for episode {episode}" if episode is not None else ""
+        warnings.warn(
+            f"Decoded {len(jpegs)} video frames{ep_label} from {video_path}, expected "
+            f"{expected_count}; {'trimmed the extra frame' if len(jpegs) > expected_count else 'repeated the last frame'}",
+            stacklevel=2,
+        )
+        jpegs = jpegs[:expected_count] if len(jpegs) > expected_count else [*jpegs, jpegs[-1]]
     if expected_count is not None and len(jpegs) != expected_count:
         ep_label = f" for episode {episode}" if episode is not None else ""
         raise ValueError(
@@ -3352,6 +3372,7 @@ def torchscript_runner(path, *, allow_torchscript=False, dtype=None):
     return TorchScriptRunner(path, allow_torchscript=allow_torchscript, dtype=dtype)
 
 
+from .rlds import RldsAdapter, rlds, rlds_episodes, rlds_from_steps  # noqa: E402, F401
 from .maniskill import (  # noqa: E402, F401
     maniskill_attach_model,
     maniskill_sample,
@@ -3368,3 +3389,5 @@ from .simulators import (  # noqa: E402, F401
     record_genesis_batch,
     record_pybullet,
 )
+
+register_adapter(RldsAdapter())
