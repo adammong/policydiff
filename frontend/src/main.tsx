@@ -2,13 +2,12 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
   AlertTriangle,
-  ArrowRight,
+  SquareSplitHorizontal,
   Bookmark as BookmarkIcon,
   Check,
-  GitCompare,
+  PanelLeft,
   Layers,
   Link2,
-  PanelRight,
   Play,
   Pause,
   SkipBack,
@@ -42,12 +41,22 @@ import {
 } from "./data";
 import {
   computeWarp,
+  eventWarp,
+  type MilestoneInfo,
   milestonePairs,
   tlIndex,
   type SyncMode,
   type Warp,
 } from "./sync";
 import { Hopper } from "./Hopper";
+import {
+  Header,
+  Recordings,
+  Inspector,
+  WipeHandle,
+  EventStrip,
+  type View,
+} from "./Review";
 import "./style.css";
 
 const episodes: Episode[] = JSON.parse(
@@ -129,10 +138,16 @@ function Chart({
   frame,
   seek,
   label,
+  highlight,
   loopRange,
   loopActive,
-}: ChartProps & { data: ReturnType<typeof series>; label: string }) {
+}: ChartProps & {
+  data: ReturnType<typeof series>;
+  label: string;
+  highlight?: [number, number];
+}) {
   const { end, sharedEnd, lines, area } = data;
+  const [hover, setHover] = useState<number | null>(null);
   const pct = (i: number) => (end > 0 ? (i / end) * 100 : 0) + "%";
   const loopBand =
     loopRange && end > 0
@@ -168,11 +183,22 @@ function Chart({
             points={p}
             fill="none"
             stroke={colors[i]}
+            strokeDasharray={i ? "6 2" : undefined}
             strokeWidth="1.65"
             vectorEffect="non-scaling-stroke"
           />
         ))}
       </svg>
+      {highlight && (
+        <div
+          aria-hidden="true"
+          className="event-band"
+          style={{
+            left: pct(Math.min(...highlight)),
+            width: pct(Math.abs(highlight[0] - highlight[1])),
+          }}
+        />
+      )}
       {loopBand && (
         <div
           className={"loop-band" + (loopActive ? " active" : "")}
@@ -184,10 +210,28 @@ function Chart({
         />
       )}
       <div
-        className="absolute inset-y-0 w-px bg-gray-300"
+        className="playhead absolute inset-y-0 w-px bg-gray-300"
         style={{ left: pct(frame) }}
       />
+      {hover !== null && (
+        <div
+          className="hover-time"
+          style={{ left: "clamp(35px," + pct(hover) + ",100% - 35px)" }}
+        >
+          Frame {hover}
+        </div>
+      )}
       <input
+        onPointerMove={(e) => {
+          const box = e.currentTarget.getBoundingClientRect();
+          setHover(
+            Math.round(
+              end *
+                Math.max(0, Math.min(1, (e.clientX - box.left) / box.width)),
+            ),
+          );
+        }}
+        onPointerLeave={() => setHover(null)}
         type="range"
         className="absolute inset-0 size-full opacity-0 cursor-ew-resize"
         aria-label={label}
@@ -366,7 +410,10 @@ function Bookmarks({
         Bookmarks{bookmarks.length > 0 ? ` (${bookmarks.length})` : ""}
       </summary>
       <div className="mt-2">
-        <form className="bookmark-form flex flex-wrap items-center gap-2" onSubmit={submit}>
+        <form
+          className="bookmark-form flex flex-wrap items-center gap-2"
+          onSubmit={submit}
+        >
           <input
             aria-label="Bookmark note"
             type="text"
@@ -405,7 +452,10 @@ function Bookmarks({
                 ? label(targetEp)
                 : (b.task ? b.task + " · " : "") + "Seed " + b.seed;
               const stamp = targetEp
-                ? format(Math.min(b.frame, playbackEnd(targetEp)) * targetEp.dt, 2) + " s"
+                ? format(
+                    Math.min(b.frame, playbackEnd(targetEp)) * targetEp.dt,
+                    2,
+                  ) + " s"
                 : `frame ${b.frame}`;
               return (
                 <li key={b.id} className="bookmark-item flex items-start gap-1">
@@ -420,9 +470,13 @@ function Bookmarks({
                       </b>
                       <code className="ml-auto shrink-0">{stamp}</code>
                     </span>
-                    {b.note && <small className="bookmark-note">{b.note}</small>}
+                    {b.note && (
+                      <small className="bookmark-note">{b.note}</small>
+                    )}
                     {!targetEp && (
-                      <small className="bookmark-stale">Episode unavailable</small>
+                      <small className="bookmark-stale">
+                        Episode unavailable
+                      </small>
                     )}
                   </button>
                   <button
@@ -505,7 +559,14 @@ function App() {
   }, [analyses, filterMode, sortMode]);
   const ep = episodes[index];
   const currentAnalysis = analyses[index];
-  const [inspect, setInspect] = useState(() => window.innerWidth > 960);
+  const [view, setView] = useState<View>("compare");
+  const [navigatorOpen, setNavigatorOpen] = useState(true);
+  const [showLoop, setShowLoop] = useState(false);
+  const [wipe, setWipe] = useState(false);
+  const [cut, setCut] = useState(50);
+  const [cameraRatio, setCameraRatio] = useState(4 / 3);
+  const [selectedRow, setSelectedRow] = useState<number | null>(initial.frame);
+  const [aligned, setAligned] = useState(false);
   const [overlay, setOverlay] = useState(false);
   const [reset, setReset] = useState(0);
   const [signal, setSignal] = useState(initial.signal);
@@ -521,14 +582,20 @@ function App() {
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(initial.bookmarks);
   const [notice, setNotice] = useState<string | null>(initial.warning);
   const [sync, setSync] = useState<SyncMode>("time");
-  const msInfo = useMemo(
-    () => (ep.signals ? milestonePairs(ep) : null),
-    [ep],
-  );
+  const msInfo = useMemo(() => (ep.signals ? milestonePairs(ep) : null), [ep]);
   const hasMilestones = !!msInfo?.pairs.length;
+  const selectedPair =
+    msInfo?.pairs.find(([a]) => a.row === selectedRow) ??
+    msInfo?.pairs.find(([a]) => a.label === "Close 1") ??
+    msInfo?.pairs[0];
   const warp = useMemo(
-    () => (ep.signals ? computeWarp(ep, sync) : null),
-    [ep, sync],
+    () =>
+      aligned && selectedPair
+        ? eventWarp(ep, selectedPair)
+        : ep.signals
+          ? computeWarp(ep, sync)
+          : null,
+    [ep, sync, aligned, selectedPair],
   );
   const primary = useMemo(
     () => series(ep, col, warp?.rows ?? null),
@@ -542,6 +609,15 @@ function App() {
   const rowB = warp ? warp.rows[1][frame] : frame;
   const rows: [number, number] = [rowA, rowB];
   const rawFrames = ep.runs.map((r, i) => r.frames[rows[i]]);
+  const cameras = useMemo(
+    () =>
+      !!ep.signals &&
+      ep.runs.every((r) => r.frames.some((f) => typeof f.at(-1) === "string")),
+    [ep],
+  );
+  const canWipe =
+    cameras && rawFrames.every((f) => typeof f?.at(-1) === "string");
+  const wiping = wipe && canWipe;
   const ended = rawFrames.map((f) => f === undefined);
   const hopperFrames = ep.runs.map(
     (r, i) => r.frames[Math.min(rows[i], r.frames.length - 1)],
@@ -600,7 +676,35 @@ function App() {
     play(false);
     setPosition(Math.min(end, Math.max(0, n)));
   }
+  function focusEvent(pair: MilestoneInfo["pairs"][number], align: boolean) {
+    const [a, b] = pair;
+    setSelectedRow(a.row);
+    setAligned(align);
+    setSync("time");
+    selectSignal(msInfo!.signalCol! - 1);
+    setPosition(align ? Math.min(a.row, b.row) : a.row);
+  }
+  function resetReview() {
+    setSelectedRow(null);
+    setAligned(false);
+    setWipe(false);
+    setCut(50);
+    setOverlay(false);
+  }
+  function openRecording(i: number, row: number) {
+    resetReview();
+    setIndex(i);
+    setExtra([]);
+    play(false);
+    setView("compare");
+    setSync("time");
+    clearLoop();
+    setPosition(row);
+    setSelectedRow(row);
+    setSignal(defaultState(episodes[i]).signal);
+  }
   function changeSync(next: SyncMode) {
+    setAligned(false);
     play(false);
     if (next === "milestone" && !hasMilestones) return;
     const nextWarp = ep.signals ? computeWarp(ep, next) : null;
@@ -675,7 +779,7 @@ function App() {
     setSignal(sigIdx);
     setPosition(timelineIndex(target, nextSync, 0, flag.frame));
     play(false);
-    setOverlay(false);
+    resetReview();
   }
   function choose(i: number) {
     const target = episodes[i];
@@ -699,7 +803,7 @@ function App() {
         timelineIndex(target, nextSync, close.run, close.row, close.label),
       );
       play(false);
-      setOverlay(false);
+      resetReview();
       return;
     }
     if (target.signals) {
@@ -717,7 +821,7 @@ function App() {
     setSignal(0);
     setPosition(null);
     play(false);
-    setOverlay(false);
+    resetReview();
   }
   function addBookmark(note: string) {
     const entry: Bookmark = {
@@ -758,13 +862,19 @@ function App() {
       setIndex(targetIdx);
       setSync(nextSync);
       setExtra([]);
-      setOverlay(false);
+      resetReview();
     } else {
       setExtra((prev) => prev.filter((j) => j !== targetSignal));
     }
     setSignal(targetSignal);
-    setPosition(timelineIndex(targetEp, nextSync, 0, targetFrame));
-    setNotice(warnings.length ? `Bookmark adjusted: ${warnings.join(" · ")}.` : null);
+    setPosition(
+      targetIdx === index && warp
+        ? tlIndex(warp.rows[0], targetFrame)
+        : timelineIndex(targetEp, nextSync, 0, targetFrame),
+    );
+    setNotice(
+      warnings.length ? `Bookmark adjusted: ${warnings.join(" · ")}.` : null,
+    );
   }
   function deleteBookmark(id: string) {
     setBookmarks((prev) => prev.filter((b) => b.id !== id));
@@ -781,9 +891,13 @@ function App() {
   }, [ep, signal, extra, rowA, bookmarks]);
   useEffect(() => {
     function onHashChange() {
-      const parsed = parseFragment(window.location.hash, episodes, defaultState);
+      const parsed = parseFragment(
+        window.location.hash,
+        episodes,
+        defaultState,
+      );
       play(false);
-      setOverlay(false);
+      resetReview();
       setSync("time");
       setIndex(parsed.index);
       setSignal(parsed.signal);
@@ -825,9 +939,7 @@ function App() {
         if (cursor >= loopEnd + 1) {
           cursor = loopStart + ((cursor - loopStart) % span);
         }
-        setPosition(
-          Math.min(loopEnd, Math.max(loopStart, Math.floor(cursor))),
-        );
+        setPosition(Math.min(loopEnd, Math.max(loopStart, Math.floor(cursor))));
         id = requestAnimationFrame(advance);
         return;
       }
@@ -840,6 +952,7 @@ function App() {
   }, [playing, speed, ep, end, loopStart, loopEnd]);
   useEffect(() => {
     function press(event: KeyboardEvent) {
+      if (view === "recordings") return;
       if (
         event.target instanceof HTMLElement &&
         event.target.closest("input,button,select")
@@ -863,21 +976,19 @@ function App() {
       );
   return (
     <div className="viewer">
-      <header className="flex items-center gap-3">
-        <GitCompare size={19} />
-        <strong>PolicyDiff</strong>
-        <span>/</span>
-        <b className="truncate">{ep.task || "Hopper"}</b>
-        <div className="ml-auto flex items-center gap-2 min-w-0">
-          <span className="wide">Baseline</span>
-          <b className="truncate">{ep.runs[0].name}</b>
-          <ArrowRight />
-          <span className="wide">Candidate</span>
-          <b className="truncate">{ep.runs[1].name}</b>
-        </div>
-      </header>
-      <div className="flex flex-1 min-w-0">
-        {episodes.length > 1 && (
+      <Header
+        ep={ep}
+        view={view}
+        setView={(next) => {
+          if (next === "recordings") play(false);
+          setView(next);
+        }}
+      />
+      {view === "recordings" && (
+        <Recordings episodes={episodes} open={openRecording} />
+      )}
+      <div className="flex flex-1 min-w-0" hidden={view === "recordings"}>
+        {episodes.length > 1 && navigatorOpen && (
           <aside>
             <div className="flex justify-between items-center px-2 mb-2">
               <b>Failure navigator</b>
@@ -987,7 +1098,18 @@ function App() {
         )}
         <div className="flex-1 min-w-0 flex flex-col">
           <nav className="flex items-center gap-2">
-            <b className="desktop">{label(ep)}</b>
+            {episodes.length > 1 && (
+              <button
+                className="desktop"
+                aria-label="Toggle failure navigator"
+                aria-expanded={navigatorOpen}
+                onClick={() => setNavigatorOpen(!navigatorOpen)}
+              >
+                <PanelLeft />
+              </button>
+            )}
+            <h1>{ep.task || "Hopper"}</h1>
+            <span className="desktop">Seed {ep.seed}</span>
             <select
               className="mobile"
               aria-label="Episode"
@@ -1002,7 +1124,9 @@ function App() {
             >
               {!visibleEntries.some((entry) => entry.origIndex === index) && (
                 <option disabled value="">
-                  {visibleEntries.length === 0 ? "No matches" : "Select episode"}
+                  {visibleEntries.length === 0
+                    ? "No matches"
+                    : "Select episode"}
                 </option>
               )}
               {visibleEntries.map(({ ep: e, origIndex: i, analysis }) => (
@@ -1013,9 +1137,7 @@ function App() {
                 </option>
               ))}
             </select>
-            <span className="wide">
-              {ep.signals ? "Recording" : "/　MuJoCo 3D"}
-            </span>
+
             {ep.gripperEvents?.length ? (
               <select
                 className="events"
@@ -1023,8 +1145,20 @@ function App() {
                 value=""
                 onChange={(e) => {
                   const event = ep.gripperEvents![Number(e.target.value)];
+                  const pair = msInfo?.pairs.find(
+                    (p) => p[event.run].row === event.row,
+                  );
+                  setSelectedRow(pair?.[0].row ?? null);
                   selectSignal(event.column - 1);
-                  seek(warp ? tlIndex(warp.rows[event.run], event.row) : event.row);
+                  if (aligned) {
+                    setAligned(false);
+                    setPosition(event.row);
+                  } else
+                    seek(
+                      warp
+                        ? tlIndex(warp.rows[event.run], event.row)
+                        : event.row,
+                    );
                 }}
               >
                 <option disabled value="">
@@ -1042,10 +1176,17 @@ function App() {
               <select
                 className="sync"
                 aria-label="Alignment"
-                title={warp?.description ?? "Compare runs on raw wall-clock time"}
-                value={sync}
+                title={
+                  warp?.description ?? "Compare runs on raw wall-clock time"
+                }
+                value={aligned ? "event" : sync}
                 onChange={(e) => changeSync(e.target.value as SyncMode)}
               >
+                {aligned && (
+                  <option value="event" disabled>
+                    Event aligned
+                  </option>
+                )}
                 <option value="time">Raw time</option>
                 <option value="start">Motion start</option>
                 <option
@@ -1095,14 +1236,22 @@ function App() {
                 </button>
               </>
             )}
-            <button
-              className="box"
-              onClick={() => setInspect(!inspect)}
-              aria-expanded={inspect}
-            >
-              <PanelRight />
-              Inspect
-            </button>
+            {cameras && (
+              <div className="seg">
+                <button aria-pressed={!wiping} onClick={() => setWipe(false)}>
+                  <Columns2 />
+                  Split
+                </button>
+                <button
+                  disabled={!canWipe}
+                  aria-pressed={wiping}
+                  onClick={() => setWipe(true)}
+                >
+                  <SquareSplitHorizontal />
+                  Wipe
+                </button>
+              </div>
+            )}
           </nav>
           {notice && (
             <div className="notice flex items-center gap-2" role="status">
@@ -1199,7 +1348,19 @@ function App() {
           <div className="workspace flex-1">
             <div className="flex flex-col min-w-0 flex-1">
               <div
-                className={"stage relative flex " + (overlay ? "merged" : "")}
+                className={
+                  "stage relative flex " +
+                  (overlay ? "merged" : "") +
+                  (cameras ? " cameras" : "") +
+                  (wiping ? " wiping" : "")
+                }
+                style={
+                  wiping
+                    ? {
+                        gridTemplateColumns: `min(100%, calc(var(--camera-height) * ${cameraRatio}))`,
+                      }
+                    : undefined
+                }
               >
                 {!ep.signals && (
                   <Hopper
@@ -1219,6 +1380,17 @@ function App() {
                   return (
                     <figure
                       key={i}
+                      style={
+                        wiping
+                          ? {
+                              aspectRatio: String(cameraRatio),
+                              clipPath:
+                                i === 1
+                                  ? "inset(0 0 0 " + cut + "%)"
+                                  : undefined,
+                            }
+                          : undefined
+                      }
                       className={
                         "relative flex-1 min-w-0 flex flex-col justify-between pointer-events-none" +
                         (isEnded ? " ended" : "")
@@ -1231,7 +1403,7 @@ function App() {
                           <span className="ended-badge ml-auto">
                             Ended at {endedAt} s
                           </span>
-                        ) : warp ? (
+                        ) : warp || cameras ? (
                           <span className="clock ml-auto font-mono">
                             {format(rows[i] * ep.dt, 2)} s
                           </span>
@@ -1252,6 +1424,18 @@ function App() {
                           <img
                             className="absolute inset-0 size-full object-contain"
                             alt={r.name}
+                            onLoad={
+                              i === 0
+                                ? (e) => {
+                                    const image = e.currentTarget;
+                                    if (image.naturalHeight)
+                                      setCameraRatio(
+                                        image.naturalWidth /
+                                          image.naturalHeight,
+                                      );
+                                  }
+                                : undefined
+                            }
                             src={"data:image/jpeg;base64," + image}
                           />
                         ) : (
@@ -1262,17 +1446,20 @@ function App() {
                             </div>
                           </div>
                         ))}
-                      <code>
-                        {isEnded
-                          ? "—"
-                          : ep.signals
-                            ? format(val!) +
-                              (waitLabel ? ` · Waiting at ${waitLabel}` : "")
-                            : format(row![1]) + " m"}
-                      </code>
+                      {(!cameras || waitLabel || isEnded) && (
+                        <code>
+                          {isEnded
+                            ? "—"
+                            : ep.signals
+                              ? format(val!) +
+                                (waitLabel ? ` · Waiting at ${waitLabel}` : "")
+                              : format(row![1]) + " m"}
+                        </code>
+                      )}
                     </figure>
                   );
                 })}
+                {wiping && <WipeHandle cut={cut} setCut={setCut} />}
               </div>
               <div className="tools flex items-center gap-1">
                 <button
@@ -1303,7 +1490,8 @@ function App() {
                   </code>
                 ) : (
                   <code className="ml-1">
-                    {time(frame)} s<span className="wide"> / {time(end)} s</span>
+                    {time(frame)} s
+                    <span className="wide"> / {time(end)} s</span>
                   </code>
                 )}
                 <select
@@ -1318,12 +1506,23 @@ function App() {
                     </option>
                   ))}
                 </select>
-                <button className="box" onClick={() => seek(peak)}>
+                <button
+                  className="loop-settings"
+                  aria-label="Loop settings"
+                  aria-expanded={showLoop}
+                  title="Loop settings"
+                  onClick={() => setShowLoop(!showLoop)}
+                >
+                  <Repeat />
+                  {loopActive ? "Looping" : null}
+                </button>
+                <button className="peak" onClick={() => seek(peak)}>
                   <LocateFixed />
                   Peak gap
                 </button>
               </div>
               <div
+                hidden={!showLoop}
                 className="loop-bar flex flex-wrap items-center gap-2"
                 role="group"
                 aria-label="Loop interval"
@@ -1428,21 +1627,35 @@ function App() {
                       </option>
                     ))}
                   </select>
-                  <code>
-                    {shared ? (
-                      <>
-                        Δ {signed(values[1]! - values[0]!)} {unit}
-                      </>
-                    ) : (
-                      "Δ — (run ended)"
-                    )}
-                  </code>
+                  <div className="readings">
+                    {values.map((v, k) => (
+                      <span key={k}>
+                        <i style={{ background: colors[k] }} />
+                        <span className="run-name">{ep.runs[k].name}</span>
+                        {v === undefined ? "—" : format(v, 2)}
+                      </span>
+                    ))}
+                    <code>
+                      {shared ? (
+                        <>
+                          Δ {signed(values[1]! - values[0]!)} {unit}
+                        </>
+                      ) : (
+                        "Δ — (run ended)"
+                      )}
+                    </code>
+                  </div>
                 </div>
                 <Chart
                   data={primary}
                   frame={frame}
                   seek={seek}
                   label="Replay frame"
+                  highlight={
+                    !warp && selectedPair && col === msInfo?.signalCol
+                      ? [selectedPair[0].row, selectedPair[1].row]
+                      : undefined
+                  }
                   loopRange={loopRange}
                   loopActive={loopActive}
                 />
@@ -1475,6 +1688,15 @@ function App() {
                     );
                   })}
                 </div>
+                {selectedPair && msInfo && (
+                  <EventStrip
+                    ep={ep}
+                    pairs={msInfo.pairs}
+                    selected={selectedPair}
+                    aligned={aligned}
+                    jump={focusEvent}
+                  />
+                )}
                 <div className="flex flex-wrap items-start justify-between gap-2 mt-3">
                   <select
                     className="box rounded px-2 py-1"
@@ -1514,46 +1736,19 @@ function App() {
                 </div>
               </section>
             </div>
-            {inspect && (
-              <div className="inspector">
-                <b>
-                  {warp
+            {view === "analyze" && (
+              <Inspector
+                ep={ep}
+                fields={fields}
+                frameLabel={
+                  warp
                     ? `Aligned ${frame} · A ${rowA} · B ${rowB}`
-                    : `Frame ${frame}`}
-                </b>
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Signal</th>
-                      {ep.runs.map((r, i) => (
-                        <th key={i} title={r.name} style={{ color: colors[i] }}>
-                          {r.name}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {fields.map((field, i) => (
-                      <tr key={i} className={signal === i ? "selected" : ""}>
-                        <td>
-                          <button
-                            onClick={() => {
-                              selectSignal(i);
-                            }}
-                          >
-                            {field.name}
-                          </button>
-                        </td>
-                        {rawFrames.map((f, k) => (
-                          <td key={k} className={f ? "" : "ended"}>
-                            {f ? format(f[field.col]) : "—"}
-                          </td>
-                        ))}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    : `Frame ${frame}`
+                }
+                signal={signal}
+                rows={rows}
+                selectSignal={selectSignal}
+              />
             )}
           </div>
           <footer>
@@ -1562,20 +1757,21 @@ function App() {
                 <b>{warp.label}. </b>
                 Peak {name.toLowerCase()} gap over {end + 1} matched samples was{" "}
                 {format(gap)}
-                {unit && " " + unit} at A {format(warp.rows[0][peak] * ep.dt, 2)}{" "}
-                s · B {format(warp.rows[1][peak] * ep.dt, 2)} s.
+                {unit && " " + unit} at A{" "}
+                {format(warp.rows[0][peak] * ep.dt, 2)} s · B{" "}
+                {format(warp.rows[1][peak] * ep.dt, 2)} s.
               </>
             ) : (
               <>
-              {shorter && (
-                <b>
-                  {shorter.name} ended at {format(sharedEnd * ep.dt, 2)} s
-                  (shared samples 0–{sharedEnd}).{" "}
-                </b>
-              )}
-              Peak {name.toLowerCase()} gap was {format(gap)}
-              {unit && " " + unit} at {time(peak)} s
-              {shorter ? " (over shared samples)." : "."}
+                {shorter && (
+                  <b>
+                    {shorter.name} ended at {format(sharedEnd * ep.dt, 2)} s
+                    (shared samples 0–{sharedEnd}).{" "}
+                  </b>
+                )}
+                Peak {name.toLowerCase()} gap was {format(gap)}
+                {unit && " " + unit} at {time(peak)} s
+                {shorter ? " (over shared samples)." : "."}
               </>
             )}
           </footer>

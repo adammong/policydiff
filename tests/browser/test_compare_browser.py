@@ -1,4 +1,6 @@
 """Exercise the installed React comparison without a server or Node."""
+import base64
+import io
 import json
 from pathlib import Path
 import re
@@ -6,6 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from PIL import Image
 from playwright.sync_api import expect, sync_playwright
 
 
@@ -51,6 +54,8 @@ def main():
         page.get_by_label("Remove Reward").click()
         expect(page.locator(".chart")).to_have_count(2)
         # Replay loop interval controls and synchronized chart bands.
+        page.get_by_role("button", name="Analyze", exact=True).click()
+        page.get_by_label("Loop settings").click()
         loop_toggle = page.get_by_role("button", name="Loop", exact=True)
         loop_start = page.get_by_label("Loop start", exact=True)
         loop_end = page.get_by_label("Loop end", exact=True)
@@ -296,6 +301,7 @@ def main():
         expect(slider).to_have_value("15")
         expect(page.locator(".ended-badge")).to_have_text("Ended at 1.10 s")
         expect(page.locator("section code").first).to_have_text("Δ — (run ended)")
+        page.get_by_role("button", name="Analyze", exact=True).click()
         expect(page.locator(".inspector td.ended").first).to_have_text("—")
         expect(page.locator("footer")).to_contain_text("Short ended at 1.10 s")
         expect(page.locator("footer")).to_contain_text("shared samples 0–11")
@@ -652,6 +658,59 @@ def main():
         expect(alignment).to_have_value("time")
         expect(alignment.locator('option[value="milestone"]')).to_be_disabled()
 
+        # Two real JPEG streams with opposite lead directions and an unmatched tail.
+        camera = json.loads(pair.read_text())[0]
+        camera["signals"] = [["Gripper"], ["Force"]]
+        camera["dt"] = 0.1
+        for i, run in enumerate(camera["runs"]):
+            image = io.BytesIO()
+            Image.new("RGB", (80, 60), ["red", "blue"][i]).save(image, "JPEG")
+            jpeg = base64.b64encode(image.getvalue()).decode()
+            run["frames"] = [
+                [0, int(not (5 + 3*i <= t < 18 - 2*i)), t, jpeg]
+                for t in range(24 + 4*i)
+            ]
+        recording = root / "camera.json"
+        recording.write_text(json.dumps(camera))
+        open_report("camera.html", recording)
+        expect(page.locator(".stage img")).to_have_count(2)
+        expect(page.locator(".finding")).to_contain_text("leads by 0.30 s")
+        page.get_by_text("Align this event").click()
+        clocks = page.get_by_label("Aligned clocks")
+        expect(clocks).to_contain_text("A: 0.50 s · B: 0.80 s")
+        page.get_by_label("Next frame").click()
+        expect(clocks).to_contain_text("A: 0.60 s · B: 0.90 s")
+        page.get_by_role("button", name=re.compile("^First open")).click()
+        expect(clocks).to_contain_text("A: 1.80 s · B: 1.60 s")
+        expect(slider).to_have_attribute("max", "21")
+        page.get_by_text("Wipe", exact=True).click()
+        divider = page.get_by_label("Reveal baseline")
+        divider.fill("65")
+        expect(page.locator(".wiping figure").last).to_have_css("clip-path", "inset(0px 0px 0px 65%)")
+        page.get_by_text("Restore original timing").click()
+        expect(slider).to_have_value("18")
+        slider.fill("27")
+        expect(divider).to_have_count(0)
+        expect(page.get_by_text("Wipe", exact=True)).to_be_disabled()
+        slider.fill("12")
+        expect(divider).to_have_value("65")
+        page.get_by_text("Split", exact=True).click()
+        page.get_by_text("Analyze", exact=True).click()
+        page.get_by_text("Commands", exact=True).click()
+        expect(page.locator(".inspector tbody tr")).to_have_count(1)
+        page.locator(".inspector tbody button").click()
+        expect(page.get_by_label("Signal", exact=True)).to_have_value("1")
+        page.get_by_text("Measured", exact=True).click()
+        expect(page.locator(".inspector tbody")).to_contain_text("Gripper")
+        page.get_by_text("Recordings", exact=True).click()
+        page.get_by_text("Full comparison", exact=True).click()
+        expect(slider).to_have_value("0")
+        for width in (320, 375, 768, 1024, 1440):
+            page.set_viewport_size({"width": width, "height": 800})
+            page.get_by_text("Wipe", exact=True).click()
+            assert page.evaluate("document.body.scrollWidth <= innerWidth")
+            assert divider.bounding_box()["width"] <= page.locator(".stage").bounding_box()["width"]
+            page.get_by_text("Split", exact=True).click()
         assert not errors, errors
         browser.close()
 

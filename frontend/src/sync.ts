@@ -419,3 +419,27 @@ export function tlIndex(rows: number[], targetRow: number): number {
   const i = rows.findIndex((r) => r >= targetRow);
   return i < 0 ? Math.max(0, rows.length - 1) : i;
 }
+
+// A constant offset preserves playback speed on both sides of a single event.
+// Only samples present in both recordings belong to this aligned timeline.
+export function eventWarp(
+  ep: Episode,
+  [a, b]: MilestoneInfo["pairs"][number],
+): Warp {
+  const lead = Math.min(a.row, b.row);
+  const startA = a.row - lead,
+    startB = b.row - lead;
+  const count = Math.min(
+    ep.runs[0].frames.length - startA,
+    ep.runs[1].frames.length - startB,
+  );
+  return {
+    label: "Aligned at " + a.label,
+    description:
+      "The two recordings play at the same rate from a shared event.",
+    rows: [
+      Array.from({ length: count }, (_, i) => i + startA),
+      Array.from({ length: count }, (_, i) => i + startB),
+    ],
+  };
+}
