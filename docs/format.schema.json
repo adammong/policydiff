@@ -318,6 +318,36 @@
         }
       }
     },
+    "resampling": {
+      "type": "object",
+      "description": "Metadata recorded when a run was resampled onto a uniform time grid.",
+      "required": ["method", "action_method", "target_dt", "source_samples", "output_samples", "source_irregular"],
+      "additionalProperties": false,
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": ["linear", "zoh"]
+        },
+        "action_method": {
+          "type": "string",
+          "enum": ["linear", "zoh"]
+        },
+        "target_dt": {
+          "$ref": "#/$defs/dt"
+        },
+        "source_samples": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "output_samples": {
+          "type": "integer",
+          "minimum": 2
+        },
+        "source_irregular": {
+          "type": "boolean"
+        }
+      }
+    },
     "altActions": {
       "type": "array",
       "minItems": 2,
@@ -398,6 +428,9 @@
         "time_origin": {
           "type": "number",
           "description": "Original start timestamp of the run, in seconds."
+        },
+        "resampling": {
+          "$ref": "#/$defs/resampling"
         },
         "motion": {
           "$ref": "#/$defs/motion"
@@ -554,6 +587,9 @@
         "time_origin": {
           "type": "number",
           "description": "Original start timestamp of the run, in seconds."
+        },
+        "resampling": {
+          "$ref": "#/$defs/resampling"
         }
       }
     },
