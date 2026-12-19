@@ -520,7 +520,39 @@ def main():
     tab.add_argument(
         "--resample-irregular",
         action="store_true",
-        help="Resample irregular timestamps onto a uniform interval",
+        help="Resample irregular timestamps onto a uniform interval (shared A+B median grid when pairing two inputs)",
+    )
+    tab.add_argument(
+        "--time-unit",
+        choices=["s", "ms", "us", "ns"],
+        default="s",
+        help="Timestamp column unit (default: s)",
+    )
+    tab.add_argument(
+        "--fps",
+        type=float,
+        help="Nominal sampling rate in Hz; snaps near-matching dt to 1/fps",
+    )
+    tab.add_argument(
+        "--dt-tol",
+        type=float,
+        help="Relative tolerance for dt matching and 1/fps snapping (default: 1e-5, abs_tol=min(1e-9, dt_tol))",
+    )
+    tab.add_argument(
+        "--nan-policy",
+        choices=["error", "drop", "ffill"],
+        default=None,
+        help="How to handle non-finite values in numeric columns (default: error)",
+    )
+    tab.add_argument(
+        "--drop-nan",
+        action="store_true",
+        help="Shorthand for --nan-policy drop",
+    )
+    tab.add_argument(
+        "--ffill-nan",
+        action="store_true",
+        help="Shorthand for --nan-policy ffill (forward-fill within each episode)",
     )
     tab.add_argument(
         "--clock",
@@ -623,6 +655,7 @@ def main():
                 )
             return 0
         if args.command == "tabular":
+            import warnings as _warnings
             from .tabular import convert_tabular, format_clock_alignment
 
             if args.output is not None:
@@ -635,24 +668,36 @@ def main():
                         "Provide <input> <output> or <input_a> <input_b> <output> (or pass -o/--output)"
                     )
                 sources, out_path = args.paths[:-1], args.paths[-1]
-            episodes = convert_tabular(
-                sources,
-                out_path,
-                time=args.time,
-                state=args.state,
-                action=args.action,
-                reward=args.reward,
-                episode=args.episode,
-                seed=args.seed,
-                dt=args.dt,
-                resample_irregular=args.resample_irregular,
-                format=args.format,
-                delimiter=args.delimiter,
-                task=args.task,
-                names=args.names,
-                source=args.source,
-                clock=args.clock,
-            )
+            ingestion_warnings = []
+            with _warnings.catch_warnings():
+                _warnings.simplefilter("ignore")
+                episodes = convert_tabular(
+                    sources,
+                    out_path,
+                    time=args.time,
+                    state=args.state,
+                    action=args.action,
+                    reward=args.reward,
+                    episode=args.episode,
+                    seed=args.seed,
+                    dt=args.dt,
+                    resample_irregular=args.resample_irregular,
+                    format=args.format,
+                    delimiter=args.delimiter,
+                    task=args.task,
+                    names=args.names,
+                    source=args.source,
+                    time_unit=args.time_unit,
+                    fps=args.fps,
+                    dt_tol=args.dt_tol,
+                    nan_policy=args.nan_policy,
+                    drop_nan=args.drop_nan,
+                    ffill_nan=args.ffill_nan,
+                    warnings_out=ingestion_warnings,
+                    clock=args.clock,
+                )
+            for item in ingestion_warnings:
+                print(f"warning [{item['code']}]: {item['message']}", file=sys.stderr)
             if len(sources) == 2:
                 print(
                     f"Wrote {out_path} ({len(episodes)} paired episode(s)). "

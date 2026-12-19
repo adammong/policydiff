@@ -1,3 +1,4 @@
+from .adapters import align_pair, resample
 from .artifacts import Issue, check, check_pair
 from .description import load_model
 from .geometry import attach_model
@@ -32,6 +33,7 @@ from .runners import (
 __all__ = [
     "Issue",
     "__version__",
+    "align_pair",
     "attach_model",
     "CallableRunner",
     "HopperActorRunner",
@@ -57,6 +59,7 @@ __all__ = [
     "record_vector_gym",
     "render",
     "render_site",
+    "resample",
     "same_input_actions",
     "save",
     "save_episodes",

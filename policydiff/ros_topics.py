@@ -13,6 +13,16 @@ from typing import Any, Iterable
 import warnings
 
 from .recorder import Run
+from .tabular import (
+    _check_dt_range,
+    _emit_warning,
+    _make_resampling_meta,
+    _resolve_nan_policy,
+    _snap_dt_to_fps,
+    _validate_dt_tol,
+    _validate_fps,
+    resample_samples,
+)
 
 SUPPORTED_MSG_TYPES = (
     "sensor_msgs/msg/JointState",
@@ -713,6 +723,7 @@ def extract_message(
     joints: tuple[str, ...] | None = None,
     frames: tuple[str, ...] | None = None,
     point_index: int = 0,
+    allow_nonfinite: bool = False,
 ) -> dict[str, float]:
     """Extract flat ``{signal_name: float}`` signals from a decoded ROS 2 message."""
     canonical = normalize_msg_type(msg_type)
@@ -746,11 +757,14 @@ def extract_message(
         raise ValueError(
             f"Unsupported ROS message type {msg_type!r}; supported types: {supported}"
         )
-    _require_finite_signals(result, topic=topic)
+    if not allow_nonfinite:
+        _require_finite_signals(result, topic=topic)
     return result
 
 
-def extract_spec(msg: Any, msg_type: str, spec: TopicSpec) -> dict[str, float]:
+def extract_spec(
+    msg: Any, msg_type: str, spec: TopicSpec, *, allow_nonfinite: bool = False
+) -> dict[str, float]:
     """Extract flat signals from ``msg`` according to a parsed ``TopicSpec``."""
     return extract_message(
         msg,
@@ -762,28 +776,94 @@ def extract_spec(msg: Any, msg_type: str, spec: TopicSpec) -> dict[str, float]:
         joints=spec.joints,
         frames=spec.frames,
         point_index=spec.point_index,
+        allow_nonfinite=allow_nonfinite,
     )
 
 
-def _regular_interval(times: list[int]) -> float:
+def _regular_interval(
+    times: list[int],
+    *,
+    tol: float = 0.1,
+    fps: float | None = None,
+    dt_tol: float | None = None,
+) -> float:
     if len(times) < 2:
         raise ValueError("Need at least two samples")
     dt = (times[-1] - times[0]) / (len(times) - 1)
-    if dt <= 0 or any(abs(t - times[0] - i * dt) > dt * 0.1 for i, t in enumerate(times)):
+    if dt <= 0 or any(abs(t - times[0] - i * dt) > dt * tol for i, t in enumerate(times)):
         raise ValueError(
-            "Resample irregular timestamps before comparison (or pass rate_hz=...)"
+            "Resample irregular timestamps before comparison (or pass rate_hz=... / resample_irregular=True)"
         )
+    dt_s = dt * 1e-9
+    if fps is not None:
+        return _snap_dt_to_fps(dt_s, fps, dt_tol=dt_tol) * 1e9
     return dt
 
 
 class _SpecTracker:
     """Tracks latest-value-hold state for one TopicSpec during stream merging."""
 
-    def __init__(self, spec: TopicSpec, tf_required_frames: tuple[str, ...] | None = None):
+    def __init__(
+        self,
+        spec: TopicSpec,
+        tf_required_frames: tuple[str, ...] | None = None,
+        *,
+        nan_policy: str = "error",
+        stats: dict[str, Any] | None = None,
+    ):
         self.spec = spec
         self.tf_required_frames = tf_required_frames
         self.tf_frames: dict[str, dict[str, float]] = {}
         self.latest: dict[str, float] | None = None
+        self.nan_policy = nan_policy
+        self.stats = stats
+
+    def _record_stat(self, bucket: str, key: str, count: int = 1) -> None:
+        if self.stats is None:
+            return
+        entry = self.stats.setdefault(
+            bucket, {"count": 0, "signals": set(), "topics": set()}
+        )
+        entry["count"] += count
+        entry["signals"].add(key)
+        entry["topics"].add(self.spec.topic)
+
+    def _sanitize_signals(
+        self,
+        signals: dict[str, float],
+        prev: dict[str, float] | None,
+        *,
+        frame: str | None = None,
+    ) -> dict[str, float] | None:
+        if self.nan_policy == "error":
+            _require_finite_signals(signals, topic=self.spec.topic, frame=frame)
+            return signals
+        nonfinite = [k for k, v in signals.items() if not math.isfinite(v)]
+        if not nonfinite:
+            return signals
+        if self.nan_policy == "drop":
+            for k in nonfinite:
+                self._record_stat("nan_dropped", k)
+            return None
+        # nan_policy == "ffill"
+        cleaned: dict[str, float] = {}
+        missing_leading: list[str] = []
+        filled: list[str] = []
+        for k, v in signals.items():
+            if math.isfinite(v):
+                cleaned[k] = v
+            elif prev is not None and k in prev and math.isfinite(prev[k]):
+                cleaned[k] = prev[k]
+                filled.append(k)
+            else:
+                missing_leading.append(k)
+        if missing_leading:
+            for k in missing_leading:
+                self._record_stat("leading_nan_dropped", k)
+            return None
+        for k in filled:
+            self._record_stat("nan_filled", k)
+        return cleaned
 
     @property
     def is_ready(self) -> bool:
@@ -791,7 +871,7 @@ class _SpecTracker:
             return all(f in self.tf_frames for f in self.tf_required_frames)
         return self.latest is not None
 
-    def update(self, msg: Any, msg_type: str) -> None:
+    def update(self, msg: Any, msg_type: str) -> bool:
         canonical = normalize_msg_type(msg_type)
         if canonical == "tf2_msgs/msg/TFMessage":
             per_frame = _extract_tf_frames(
@@ -800,15 +880,28 @@ class _SpecTracker:
                 prefix=self.spec.prefix,
                 frames=self.spec.frames,
             )
+            accepted = True
             for frame, signals in per_frame.items():
-                _require_finite_signals(signals, topic=self.spec.topic, frame=frame)
-            self.tf_frames.update(per_frame)
-            if self.tf_required_frames is None and per_frame:
+                cleaned = self._sanitize_signals(
+                    signals, self.tf_frames.get(frame), frame=frame
+                )
+                if cleaned is not None:
+                    self.tf_frames[frame] = cleaned
+                else:
+                    accepted = False
+            if self.tf_required_frames is None and self.tf_frames:
                 self.latest = {}
                 for signals in self.tf_frames.values():
                     self.latest.update(signals)
-            return
-        self.latest = extract_spec(msg, canonical, self.spec)
+            return accepted
+        extracted = extract_spec(
+            msg, canonical, self.spec, allow_nonfinite=self.nan_policy != "error"
+        )
+        cleaned = self._sanitize_signals(extracted, self.latest)
+        if cleaned is not None:
+            self.latest = cleaned
+            return True
+        return False
 
     def values(self) -> dict[str, float]:
         if self.tf_required_frames is not None:
@@ -897,10 +990,13 @@ def _first_ready_time(
     for tracker in trackers:
         by_topic.setdefault(tracker.spec.topic, []).append(tracker)
 
-    def apply_event(ev: tuple[int, str, str, Any]) -> None:
+    def apply_event(ev: tuple[int, str, str, Any]) -> bool:
         _, topic, msg_type, msg = ev
+        accepted = True
         for tracker in by_topic.get(topic, ()):
-            tracker.update(msg, msg_type)
+            if not tracker.update(msg, msg_type):
+                accepted = False
+        return accepted
 
     n = len(events)
     p = 0
@@ -960,6 +1056,16 @@ def merge_topic_streams(
     source: str = "Hardware",
     rate_hz: float | None = None,
     clock_topic: str | None = None,
+    dt: float | None = None,
+    resample_irregular: bool = False,
+    fps: float | None = None,
+    dt_tol: float | None = None,
+    method: str = "linear",
+    action_method: str = "zoh",
+    nan_policy: str | None = None,
+    drop_nan: bool = False,
+    ffill_nan: bool = False,
+    warnings_out: list[dict[str, Any]] | None = None,
 ) -> tuple[Run, float]:
     """Merge multi-topic ROS 2 message streams onto a synchronized clock.
 
@@ -968,9 +1074,10 @@ def merge_topic_streams(
 
     When ``rate_hz`` is None, samples are emitted on ``clock_topic`` (defaulting
     to the first state topic) using latest-value hold for all other topics, and
-    the resulting timestamps must form a regular interval. When ``rate_hz`` is
-    provided, signals are sampled onto a fixed ``1 / rate_hz`` grid from the
-    first timestamp at which every mapped spec has data through the final event
+    the resulting timestamps must form a regular interval (unless ``dt`` or
+    ``resample_irregular=True`` is supplied). When ``rate_hz`` is provided,
+    signals are sampled onto a fixed ``1 / rate_hz`` grid from the first
+    timestamp at which every mapped spec has data through the final event
     timestamp using latest-value hold.
     """
     if clock_topic is not None and rate_hz is not None:
@@ -978,6 +1085,11 @@ def merge_topic_streams(
             "Pass either 'rate_hz' or 'clock_topic', not both; "
             "rate_hz samples a fixed grid while clock_topic uses message timestamps"
         )
+    policy = _resolve_nan_policy(nan_policy, drop_nan, ffill_nan)
+    fps = _validate_fps(fps)
+    dt_tol = _validate_dt_tol(dt_tol)
+    if dt is not None:
+        dt = _check_dt_range(dt)
     state_specs = parse_mapping(state)
     action_specs = parse_mapping(action)
     if rate_hz is not None:
@@ -1007,8 +1119,14 @@ def merge_topic_streams(
     elif rate_hz is None:
         clock_topic = state_specs[0].topic
 
+    nan_stats: dict[str, Any] = {}
     trackers = [
-        _SpecTracker(spec, _discover_tf_frames(spec, sorted_events))
+        _SpecTracker(
+            spec,
+            _discover_tf_frames(spec, sorted_events),
+            nan_policy=policy,
+            stats=nan_stats,
+        )
         for spec in all_specs
     ]
     auto_tf_frames: dict[int, dict[str, int]] = {}
@@ -1021,6 +1139,7 @@ def merge_topic_streams(
             _SpecTracker(
                 spec,
                 None if idx in auto_tf_frames else trackers[idx].tf_required_frames,
+                nan_policy=policy,
             )
             for idx, spec in enumerate(all_specs)
         ]
@@ -1054,12 +1173,21 @@ def merge_topic_streams(
                     f"{frame!r} (first seen at {t_ns / 1e9:.6g}s)"
                     for frame, t_ns in sorted(late.items(), key=lambda item: item[1])
                 )
-                warnings.warn(
+                msg = (
                     f"TF topic {all_specs[idx].topic!r} has late-joining "
                     f"child_frame_id(s) {details}; excluding them so the recording "
                     "is not truncated. Pass frames="
-                    f"{sorted(first_seen)!r} to select frames explicitly.",
-                    stacklevel=2,
+                    f"{sorted(first_seen)!r} to select frames explicitly."
+                )
+                _emit_warning(
+                    {
+                        "code": "late_tf_frame_excluded",
+                        "source": all_specs[idx].topic,
+                        "frames": sorted(late),
+                        "count": len(late),
+                        "message": msg,
+                    },
+                    warnings_out,
                 )
     by_topic: dict[str, list[_SpecTracker]] = {}
     for tracker in trackers:
@@ -1068,10 +1196,13 @@ def merge_topic_streams(
     state_indices = list(range(len(state_specs)))
     action_indices = list(range(len(state_specs), len(all_specs)))
 
-    def apply_event(ev: tuple[int, str, str, Any]) -> None:
+    def apply_event(ev: tuple[int, str, str, Any]) -> bool:
         _, topic, msg_type, msg = ev
+        accepted = True
         for tracker in by_topic.get(topic, ()):
-            tracker.update(msg, msg_type)
+            if not tracker.update(msg, msg_type):
+                accepted = False
+        return accepted
 
     def check_all_ready() -> None:
         for tracker in trackers:
@@ -1081,25 +1212,126 @@ def merge_topic_streams(
                     f"(field={tracker.spec.field!r})"
                 )
 
+    def emit_nan_summaries() -> None:
+        for code in ("leading_nan_dropped", "nan_dropped", "nan_filled"):
+            info = nan_stats.get(code)
+            if not info:
+                continue
+            cols = sorted(info["signals"])
+            topics = sorted(info["topics"])
+            verb = {
+                "nan_dropped": "Dropped",
+                "leading_nan_dropped": "Dropped",
+                "nan_filled": "Forward-filled",
+            }[code]
+            qualifier = (
+                "leading non-finite"
+                if code == "leading_nan_dropped"
+                else "non-finite"
+            )
+            _emit_warning(
+                {
+                    "code": code,
+                    "source": ", ".join(topics),
+                    "policy": policy,
+                    "count": info["count"],
+                    "columns": cols,
+                    "message": (
+                        f"{verb} {info['count']} {qualifier} value(s) in "
+                        f"{', '.join(cols)} on ROS topic(s) {', '.join(topics)}"
+                    ),
+                },
+                warnings_out,
+            )
+
     run = Run(name, source)
 
     if rate_hz is None:
+        from statistics import median
+
         tick_times = [ev[0] for ev in sorted_events if ev[1] == clock_topic]
         emitted_times: list[int] = []
+        state_rows: list[dict[str, float]] = []
+        action_rows: list[dict[str, float]] = []
         p = 0
         n = len(sorted_events)
         for t_ns in tick_times:
+            clock_dropped = False
             while p < n and sorted_events[p][0] <= t_ns:
-                apply_event(sorted_events[p])
+                ev = sorted_events[p]
+                ok = apply_event(ev)
+                if not ok and ev[1] == clock_topic and ev[0] == t_ns and policy == "drop":
+                    clock_dropped = True
                 p += 1
-            if all(t.is_ready for t in trackers):
-                run.log(
-                    _merge_row(trackers, state_indices),
-                    _merge_row(trackers, action_indices),
-                )
+            if not clock_dropped and all(t.is_ready for t in trackers):
+                state_rows.append(_merge_row(trackers, state_indices))
+                action_rows.append(_merge_row(trackers, action_indices))
                 emitted_times.append(t_ns)
         check_all_ready()
-        return run, _regular_interval(emitted_times) * 1e-9
+        emit_nan_summaries()
+        if len(emitted_times) < 2:
+            raise ValueError("Need at least two samples")
+        t0_ns = emitted_times[0]
+        rel_times = [(t - t0_ns) * 1e-9 for t in emitted_times]
+        if dt is not None:
+            try:
+                _regular_interval(emitted_times, fps=fps, dt_tol=dt_tol)
+                source_irregular = False
+            except ValueError:
+                source_irregular = True
+            _, out_states, out_actions, _ = resample_samples(
+                rel_times,
+                state_rows,
+                action_rows,
+                dt=dt,
+                method=method,
+                action_method=action_method,
+            )
+            for s_row, a_row in zip(out_states, out_actions):
+                run.log(s_row, a_row)
+            run.resampled = True
+            run.resampling = _make_resampling_meta(
+                method=method,
+                action_method=action_method,
+                target_dt=dt,
+                source_samples=len(state_rows),
+                output_samples=len(out_states),
+                source_irregular=source_irregular,
+            )
+            return run, dt
+        try:
+            out_dt = _regular_interval(emitted_times, fps=fps, dt_tol=dt_tol) * 1e-9
+            for s_row, a_row in zip(state_rows, action_rows):
+                run.log(s_row, a_row)
+            return run, out_dt
+        except ValueError:
+            if not resample_irregular:
+                raise
+            deltas = [rel_times[i + 1] - rel_times[i] for i in range(len(rel_times) - 1)]
+            target_dt = float(median(deltas))
+            if fps is not None:
+                target_dt = _snap_dt_to_fps(target_dt, fps, dt_tol=dt_tol)
+            target_dt = _check_dt_range(target_dt)
+            _, out_states, out_actions, _ = resample_samples(
+                rel_times,
+                state_rows,
+                action_rows,
+                dt=target_dt,
+                method=method,
+                action_method=action_method,
+            )
+            for s_row, a_row in zip(out_states, out_actions):
+                run.log(s_row, a_row)
+            run.resampled = True
+            run.resampling = _make_resampling_meta(
+                method=method,
+                action_method=action_method,
+                target_dt=target_dt,
+                source_samples=len(state_rows),
+                output_samples=len(out_states),
+                source_irregular=True,
+            )
+            return run, target_dt
 
     p = 0
     n = len(sorted_events)
@@ -1129,6 +1361,7 @@ def merge_topic_streams(
         )
         k += 1
 
+    emit_nan_summaries()
     if len(run.frames) < 2:
         raise ValueError("Need at least two samples")
     return run, 1.0 / rate_hz
@@ -1143,6 +1376,16 @@ def ros2_mcap_topics(
     source: str = "Hardware",
     rate_hz: float | None = None,
     clock_topic: str | None = None,
+    dt: float | None = None,
+    resample_irregular: bool = False,
+    fps: float | None = None,
+    dt_tol: float | None = None,
+    method: str = "linear",
+    action_method: str = "zoh",
+    nan_policy: str | None = None,
+    drop_nan: bool = False,
+    ffill_nan: bool = False,
+    warnings_out: list[dict[str, Any]] | None = None,
 ) -> tuple[Run, float]:
     """Read one or more ROS 2 topics from an MCAP file into a synchronized Run."""
     if clock_topic is not None and rate_hz is not None:
@@ -1183,4 +1426,14 @@ def ros2_mcap_topics(
         source=source,
         rate_hz=rate_hz,
         clock_topic=clock_topic,
+        dt=dt,
+        resample_irregular=resample_irregular,
+        fps=fps,
+        dt_tol=dt_tol,
+        method=method,
+        action_method=action_method,
+        nan_policy=nan_policy,
+        drop_nan=drop_nan,
+        ffill_nan=ffill_nan,
+        warnings_out=warnings_out,
     )

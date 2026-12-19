@@ -87,6 +87,7 @@ Each entry in `episode.runs` describes one policy rollout.
 | `alt_actions` | `(number[] \| null)[]` | Optional | Per-run counterfactual / same-input action predictions from the paired policy evaluated on this run's observations. Length MUST equal `len(frames)`. Each element is either an array of `len(signals[1])` finite numbers matching `signals[1]` in order, or `null` if unavailable for that frame. When `episode.same_input` is omitted, readers use `runs[0].alt_actions` for **Same input** mode. |
 | `timestamps` | `number[]` | Optional | Per-frame strictly increasing finite timestamps in seconds matching `len(frames)` and `dt`. |
 | `time_origin` | `number` | Optional | Original first timestamp of the run in seconds (finite number). Preserved even on uniform grids so differing start times remain visible after relative-to-start pairing. |
+| `resampling` | `Resampling` | Optional | Structured metadata recorded when the run was resampled onto a uniform time grid (`method`, `action_method`, `target_dt`, `source_samples`, `output_samples`, `source_irregular`). |
 | `motion` | `Motion` | Optional (required if `episode.model` is present) | Per-frame 3D body poses and generalized coordinates for `model` playback. |
 | `skeleton` | `Skeleton` | Optional | Lightweight 3D stick-figure rig (`parents` + body-origin `poses`) used by the viewer when `episode.model` is absent. |
 | `model` | `Model` | Optional | Same `Model` schema as `episode.model`. In Python, `attach_model()` assigns `run.model` on each `Run` instance, and `episode()` / `save_run()` hoist the shared model to `episode.model` on disk so mesh data is not duplicated across runs A and B. |
@@ -200,6 +201,19 @@ When two runs are paired, `episode.clock_alignment` records how their clocks wer
 | `overlap_start` | `number` | Optional (pair with `overlap_end`) | Start of the overlapping absolute time window `[max(t0_a, t0_b), min(t1_a, t1_b)]` in seconds. |
 | `overlap_end` | `number` | Optional (pair with `overlap_start`) | End of the overlapping absolute time window in seconds (`>= overlap_start`). |
 
+### 6.6 `resampling` (Per-Run Resampling Metadata)
+
+Written automatically by `policydiff.resample()`, `policydiff.align_pair()`, `policydiff tabular` (`--dt` / `--resample-irregular`), `lerobot()`, `ros2_mcap()`, and `merge_topic_streams()` whenever a run is resampled onto a uniform grid:
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `method` | `"linear" \| "zoh"` | Yes | Interpolation method used for continuous state and reward signals. |
+| `action_method` | `"linear" \| "zoh"` | Yes | Interpolation method used for action commands (default `"zoh"`). |
+| `target_dt` | `number` | Yes | Uniform sampling interval in seconds (`0.00001 <= target_dt <= 60`). |
+| `source_samples` | `integer` (`>= 2`) | Yes | Number of input samples before resampling. |
+| `output_samples` | `integer` (`>= 2`) | Yes | Number of output frames after resampling (must match `len(run.frames)`). |
+| `source_irregular` | `boolean` | Yes | `true` when the input timestamps failed the regularity check before resampling. |
+
 ---
 
 ## 7. Units, Coordinate, and Naming Conventions
@@ -220,7 +234,7 @@ When two runs are paired, `episode.clock_alignment` records how their clocks wer
 The bundled Hopper demo ([`policydiff/episodes.json`](../policydiff/episodes.json)) and `policydiff evaluate` use a specialized Hopper-v4 format identified by the **absence** of the `signals` key on the episode object.
 
 - Episode object fields: `seed` (integer), `dt` (number, `0.008` in Hopper-v4), `runs` (array of 1 or 2 runs), optional `format` (`1`), optional `task` (omitted in bundled data; defaults to `"Hopper"` in display/diff output), optional `timestamps` (`number[]`), optional `clock_alignment` (`ClockAlignment`).
-- Run object fields: `name`, `source`, `outcome`, `score`, `frames`, optional `has_rewards` (`boolean`), optional `timestamps` (`number[]`), optional `time_origin` (`number`).
+- Run object fields: `name`, `source`, `outcome`, `score`, `frames`, optional `has_rewards` (`boolean`), optional `timestamps` (`number[]`), optional `time_origin` (`number`), optional `resampling` (`Resampling`).
 - Each frame row has **exact length 35**:
 
 | Columns | Count | Type | Meaning |
