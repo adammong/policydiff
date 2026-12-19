@@ -143,10 +143,60 @@ figure:has(img) small {
 }
 .tools {
   border-top: 1px solid var(--edge);
-  padding-bottom: 5px;
+  padding-bottom: 8px;
 }
 .tools select {
   margin-right: 8px;
+}
+.loop-bar {
+  border-top: 1px solid #2b2e33;
+  padding: 6px 16px 8px;
+}
+.loop-bar button {
+  padding: 4px 7px;
+}
+.loop-bar button[aria-pressed="true"] {
+  background: rgba(140, 191, 255, 0.18);
+  border-color: #8cbfff;
+  color: #dcebff;
+}
+.loop-field {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.loop-field input {
+  width: 68px;
+  border: 1px solid #45494e;
+  border-radius: 4px;
+  padding: 3px 6px;
+  background: #17191c;
+  color: #e1e3e7;
+  font:
+    12px ui-monospace,
+    monospace;
+}
+.loop-field input:focus {
+  outline: 1px solid #94bfff;
+  border-color: #94bfff;
+}
+.loop-set {
+  padding: 3px 6px;
+  font-size: 11px;
+  border: 1px solid #45494e;
+  color: var(--muted);
+}
+.loop-set:hover {
+  color: #e1e3e7;
+}
+.loop-meta {
+  color: #a8cbff;
+  margin-left: auto;
+}
+.loop-error {
+  color: #ffaa79;
 }
 .play,
 .play:hover {
@@ -161,6 +211,21 @@ figure:has(img) small {
 }
 .chart:focus-within {
   outline: 1px solid #94bfff;
+}
+.loop-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: rgba(140, 191, 255, 0.14);
+  border-left: 1.5px solid #8cbfff;
+  border-right: 1.5px solid #8cbfff;
+  pointer-events: none;
+  box-sizing: border-box;
+}
+.loop-band.active {
+  background: rgba(140, 191, 255, 0.24);
+  border-left-color: #c2ddff;
+  border-right-color: #c2ddff;
 }
 footer {
   font-size: 12px;
@@ -270,6 +335,25 @@ td button {
   .tools select {
     margin-right: 0;
   }
+  .loop-bar {
+    padding: 6px 9px 8px;
+    gap: 6px;
+  }
+  .loop-field {
+    gap: 4px;
+    font-size: 11px;
+  }
+  .loop-field input {
+    width: 54px;
+    padding: 3px 4px;
+    font-size: 11px;
+  }
+  .loop-set {
+    padding: 3px 5px;
+  }
+  .loop-meta {
+    margin-left: 0;
+  }
 }
 
 .events {
@@ -290,7 +374,7 @@ nav a:hover {
     min-height: 100dvh;
   }
   .stage {
-    min-height: clamp(265px, calc(100dvh - 397px), 680px);
+    min-height: clamp(230px, calc(100dvh - 437px), 680px);
   }
   .inspector {
     max-height: max(560px, calc(100dvh - 150px));
