@@ -120,6 +120,54 @@ Supported ROS 2 message types:
 - **Field specs and mappings**. Pass a string (`"/odom:pose.position"`), a list of strings/dicts, a topic-keyed dict (`{"/joint_states": ["position", "velocity"], "/odom": "pose.position"}`), a prefix-keyed dict (`{"ft": "/wrench:force"}`), or a structured dict with `topic` plus optional `field`, `prefix`, `names` (for multi-arrays), `joints` (for `JointState`/`JointTrajectory`), `frames` (for `TFMessage`), and `point_index` (for `JointTrajectory`).
 - **Clock synchronization**. With `rate_hz=None`, frames sample on `clock_topic` (default: the first `state` topic) using latest-value hold for all other topics, starting once every mapped topic has published; the reference clock must be regular. Pass `rate_hz` (for example `rate_hz=50`) to resample irregular or multi-rate streams onto a fixed `1 / rate_hz` grid with latest-value hold.
 
+### ROS 2 live recorder node (`policydiff_ros`)
+
+Record live ROS 2 topics directly to the streaming [`.pdrec.jsonl` / `.pdrec.jsonl.gz`](format.md#11-streaming-line-delimited-format-pdrecjsonl--pdrecjsonlgz) format without writing glue code. The package lives under `sdk/ros2/policydiff_ros/` as an `ament_python` package and keeps the base `policydiff` install dependency-free.
+
+```bash
+# Build in your ROS 2 workspace (tested on Jazzy)
+mkdir -p ~/ros2_ws/src
+ln -s /path/to/policydiff/sdk/ros2/policydiff_ros ~/ros2_ws/src/policydiff_ros
+cd ~/ros2_ws && colcon build --packages-select policydiff_ros
+source install/setup.bash
+
+# Record immediately with autostart (default)
+ros2 run policydiff_ros record \
+    --state /joint_states:position \
+    --action /cmd:data \
+    --rate 50 \
+    --task "Pick" --name "Hardware-A" \
+    -o run.pdrec.jsonl
+
+# Gzip-compressed streaming output (flushed with Z_SYNC_FLUSH)
+ros2 run policydiff_ros record \
+    --state /joint_states:position \
+    --state /odom:pose.position \
+    --action /cmd:data \
+    --reward /reward:data \
+    --rate 50 \
+    -o run.pdrec.jsonl.gz
+```
+
+- **Field-spec syntax**. `--state` and `--action` are repeatable and reuse the same `topic` / `topic:field` syntax as [`ros2_mcap_topics`](#ros-2-mcap-topics) (for example `/joint_states:position`, `/odom:pose.position`, `/tf:ee_link.translation`, `/wrench:force`, `/cmd:data[0:2]`). Optional `--reward` records a scalar reward topic (such as `std_msgs/msg/Float64` or `Float32`, or a single-element `topic:field` spec).
+- **Topic discovery and clock**. Message types are discovered automatically from the ROS graph (or supplied upfront via repeatable `--topic-type /topic=pkg/msg/Type`). Incoming messages are merged onto a fixed `1 / --rate` timer using latest-value hold; recording starts emitting frames once every state and action topic has published at least one valid message.
+- **Start/stop services**. Pass `--no-autostart` (or `--wait-for-service`) to idle until triggered over `std_srvs/srv/Trigger`:
+
+```bash
+ros2 run policydiff_ros record \
+    --state /joint_states:position \
+    --action /cmd:data \
+    --rate 50 --no-autostart -o run.pdrec.jsonl
+
+# In another terminal:
+ros2 service call /policydiff_recorder/start std_srvs/srv/Trigger "{}"
+ros2 service call /policydiff_recorder/stop std_srvs/srv/Trigger "{}"
+```
+
+`~/stop` (or `Ctrl-C` / `--max-frames N`) flushes any pending frames, writes the trailing `summary` line, and closes the file so it is immediately ready for `policydiff convert`, `policydiff diff`, and `policydiff compare`.
+
+- **Standalone Python core**. `policydiff_ros.recorder_core.TopicRecorder` has zero `rclpy` dependency, so it can be embedded in simulators or unit tests directly. When `policydiff` is installed in the same Python environment, it reuses `policydiff.ros_topics` and `policydiff.recorder.StreamingRun` directly.
+
 ## MuJoCo Playground and MJX
 
 Compare two Brax checkpoints in any [MuJoCo Playground](https://github.com/google-deepmind/mujoco_playground) environment. Playground needs MuJoCo 3.6 or later, so install it in a separate environment from the `sim` extra, which pins MuJoCo 3.3.7 for the bundled Hopper demo.
