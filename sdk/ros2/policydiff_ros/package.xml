@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>policydiff_ros</name>
+  <version>0.5.0</version>
+  <description>ROS 2 fixed-rate recorder node emitting PolicyDiff streaming .pdrec.jsonl[.gz] files.</description>
+  <maintainer email="noreply@policydiff.dev">adammong</maintainer>
+  <license>TODO: License declaration</license>
+
+  <exec_depend>rclpy</exec_depend>
+  <exec_depend>rosidl_runtime_py</exec_depend>
+  <exec_depend>std_srvs</exec_depend>
+
+  <export>
+    <build_type>ament_python</build_type>
+  </export>
+</package>
