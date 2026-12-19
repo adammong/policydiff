@@ -8,9 +8,66 @@ import json
 import math
 import operator
 from pathlib import Path
+import zlib
 from .geometry import model_fields
 
 FORMAT_VERSION = 1
+JSONL_SUFFIXES = (".pdrec.jsonl", ".pdrec.jsonl.gz", ".jsonl", ".jsonl.gz")
+
+
+def is_jsonl_path(path):
+    """Return True if path uses a streaming PolicyDiff JSONL extension."""
+    return Path(path).name.lower().endswith(JSONL_SUFFIXES)
+
+
+def _is_gzip_path(path):
+    return Path(path).name.lower().endswith(".gz")
+
+
+class _NonFiniteJSONError(ValueError):
+    """Raised when strict JSON parsing encounters NaN, Infinity, or -Infinity."""
+
+
+def _reject_json_constant(token):
+    raise _NonFiniteJSONError(f"Non-finite JSON constant {token!r} is not allowed")
+
+
+def _validate_outcome(outcome):
+    if not isinstance(outcome, str):
+        raise ValueError(f"Outcome must be a string, got {outcome!r}")
+    return outcome
+
+
+def _validate_finite_number(value, label):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"{label} must be a finite number, got {value!r}")
+    return out
+
+
+def _validate_frame_input(state, action, reward, jpeg, expected_schema):
+    if not isinstance(state, Mapping) or not isinstance(action, Mapping):
+        raise ValueError("State and action must be mappings")
+    if not state or not action:
+        raise ValueError("Include state and action signals")
+    schema = [list(state), list(action)]
+    if not all(isinstance(name, str) and name for group in schema for name in group):
+        raise ValueError("Signal names must be non-empty strings")
+    if len(set(schema[0])) != len(schema[0]) or len(set(schema[1])) != len(schema[1]):
+        raise ValueError("Signal names must be unique within state and action")
+    if expected_schema is not None and expected_schema != schema:
+        raise ValueError("Signal order changed during the episode")
+    if jpeg is not None and not isinstance(jpeg, (bytes, bytearray, memoryview)):
+        raise ValueError(
+            f"Expected JPEG bytes or None, got {type(jpeg).__name__}"
+        )
+    rew = _validate_finite_number(reward, "Reward")
+    state_vals = [_validate_finite_number(v, f"State[{k}]") for k, v in state.items()]
+    action_vals = [_validate_finite_number(v, f"Action[{k}]") for k, v in action.items()]
+    image = base64.b64encode(bytes(jpeg)).decode("ascii") if jpeg else None
+    return schema, [rew, *state_vals, *action_vals, image]
 
 
 def _validate_seed(seed):
@@ -166,6 +223,208 @@ class Run:
             **({"motion": self.motion} if hasattr(self, "motion") else {}),
             **({"skeleton": self.skeleton} if hasattr(self, "skeleton") else {}),
         )
+
+    def open_stream(
+        self,
+        path,
+        *,
+        dt,
+        seed=0,
+        task="Robot",
+        outcome="Recorded",
+        flush=True,
+        has_rewards=None,
+        metadata=None,
+    ):
+        """Open an incremental .pdrec.jsonl[.gz] writer using this run's metadata."""
+        stream = StreamingRun(
+            path,
+            self.name,
+            dt=dt,
+            seed=seed,
+            task=task,
+            source=self.source,
+            outcome=outcome,
+            flush=flush,
+            has_rewards=has_rewards,
+            metadata=metadata,
+        )
+        if self.schema is not None and self.frames:
+            stream._write_existing(self.schema, self.frames)
+        return stream
+
+
+_RESERVED_HEADER_KEYS = frozenset(
+    {"type", "format", "task", "seed", "dt", "signals", "run", "has_rewards"}
+)
+
+
+class StreamingRun:
+    """Incremental line-delimited (.pdrec.jsonl[.gz]) episode writer.
+
+    Locks the signal schema on the first logged frame, writes the header line
+    immediately, flushes each frame as it arrives, and emits a trailing summary
+    line on close() or normal context-manager exit.
+    """
+
+    def __init__(
+        self,
+        path,
+        name,
+        *,
+        dt,
+        seed=0,
+        task="Robot",
+        source="Simulation",
+        outcome="Recorded",
+        flush=True,
+        has_rewards=None,
+        metadata=None,
+    ):
+        self.path = Path(path)
+        if not is_jsonl_path(self.path):
+            raise ValueError(
+                f"Expected a streaming JSONL path ending in {', '.join(JSONL_SUFFIXES)}, "
+                f"got {self.path.name!r}"
+            )
+        if not isinstance(name, str):
+            raise ValueError(f"Run name must be a string, got {name!r}")
+        if not isinstance(source, str):
+            raise ValueError(f"Run source must be a string, got {source!r}")
+        self.name = name
+        self.source = source
+        self.dt = _validate_dt(dt)
+        self.seed = _validate_seed(seed)
+        self.task = _validate_task(task)
+        self.outcome = _validate_outcome(outcome)
+        self.flush = bool(flush)
+        if has_rewards is not None and not isinstance(has_rewards, bool):
+            raise ValueError(f"has_rewards must be a bool or None, got {has_rewards!r}")
+        self.has_rewards = has_rewards
+        self._metadata = {}
+        if metadata is not None:
+            if not isinstance(metadata, Mapping):
+                raise ValueError("metadata must be a mapping")
+            overlap = _RESERVED_HEADER_KEYS & set(metadata.keys())
+            if overlap:
+                raise ValueError(
+                    f"metadata cannot override reserved header keys: {sorted(overlap)}"
+                )
+            json.dumps(dict(metadata), allow_nan=False)
+            self._metadata = dict(metadata)
+
+        self.schema = None
+        self.frame_count = 0
+        self.score = 0.0
+        self.closed = False
+        self._header_written = False
+        self._gzip = _is_gzip_path(self.path)
+        self._raw_fh = self.path.open("wb")
+        if self._gzip:
+            try:
+                self._gz_fh = gzip.GzipFile(
+                    filename="", mode="wb", fileobj=self._raw_fh, mtime=0
+                )
+            except Exception:
+                self._raw_fh.close()
+                raise
+        else:
+            self._gz_fh = None
+
+    def _write_record(self, obj):
+        if self.closed:
+            raise ValueError("StreamingRun is already closed")
+        line = json.dumps(obj, allow_nan=False, separators=(",", ":")) + "\n"
+        encoded = line.encode("utf8")
+        if self._gz_fh is not None:
+            self._gz_fh.write(encoded)
+            if self.flush:
+                self._gz_fh.flush(zlib.Z_SYNC_FLUSH)
+                self._raw_fh.flush()
+        else:
+            self._raw_fh.write(encoded)
+            if self.flush:
+                self._raw_fh.flush()
+
+    def _write_header(self, schema):
+        header = {
+            "type": "header",
+            "format": FORMAT_VERSION,
+            "task": self.task,
+            "seed": self.seed,
+            "dt": self.dt,
+            "signals": schema,
+            "run": {
+                "name": self.name,
+                "source": self.source,
+                "outcome": self.outcome,
+            },
+        }
+        if self.has_rewards is not None:
+            header["has_rewards"] = self.has_rewards
+        if self._metadata:
+            header.update(self._metadata)
+        self._write_record(header)
+        self.schema = schema
+        self._header_written = True
+
+    def _write_existing(self, schema, frames):
+        self._write_header([list(schema[0]), list(schema[1])])
+        for frame in frames:
+            row = list(frame)
+            self._write_record({"type": "frame", "frame": row})
+            self.frame_count += 1
+            self.score += float(row[0])
+
+    def log(self, state, action, reward=0, jpeg=None, *, timestamp=None):
+        """Validate and append one frame line to the streaming recording."""
+        if self.closed:
+            raise ValueError("StreamingRun is already closed")
+        schema, frame = _validate_frame_input(state, action, reward, jpeg, self.schema)
+        ts = (
+            _validate_finite_number(timestamp, "Timestamp")
+            if timestamp is not None
+            else None
+        )
+        if not self._header_written:
+            self._write_header(schema)
+        record = {"type": "frame", "frame": frame}
+        if ts is not None:
+            record["timestamp"] = ts
+        self._write_record(record)
+        self.frame_count += 1
+        self.score += frame[0]
+
+    def close(self, outcome=None, *, write_summary=True):
+        """Write the optional summary line and close the underlying file."""
+        if self.closed:
+            return
+        if outcome is not None:
+            self.outcome = _validate_outcome(outcome)
+        try:
+            if write_summary and self._header_written:
+                self._write_record(
+                    {
+                        "type": "summary",
+                        "outcome": self.outcome,
+                        "score": self.score,
+                        "frames": self.frame_count,
+                    }
+                )
+        finally:
+            self.closed = True
+            try:
+                if self._gz_fh is not None:
+                    self._gz_fh.close()
+            finally:
+                self._raw_fh.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close(write_summary=exc_type is None)
+        return False
 
 
 class BatchedRecorder:
@@ -493,6 +752,251 @@ def _write_json(path, payload):
         p.write_bytes(gzip.compress(text.encode("utf8"), mtime=0))
     else:
         p.write_text(text, encoding="utf8")
+
+
+def _iter_jsonl_lines(path):
+    """Yield raw line bytes from a plain or gzip-compressed JSONL file."""
+    p = Path(path)
+    with p.open("rb") as probe:
+        head = probe.read(2)
+    is_gz = head.startswith(b"\x1f\x8b") or _is_gzip_path(p)
+    if not is_gz:
+        with p.open("rb") as fh:
+            for raw in fh:
+                yield raw
+        return
+    yielded_any = False
+    with p.open("rb") as fh:
+        with gzip.GzipFile(fileobj=fh, mode="rb") as gz:
+            while True:
+                try:
+                    raw = gz.readline()
+                except (EOFError, zlib.error, OSError) as exc:
+                    if not yielded_any:
+                        raise ValueError(
+                            f"{p} is a truncated or corrupt gzip file ({exc})"
+                        ) from exc
+                    return
+                if not raw:
+                    return
+                yielded_any = True
+                yield raw
+
+
+def _validate_header_record(obj, label):
+    if obj.get("type") != "header":
+        raise ValueError(f"{label}: expected first record type 'header', got {obj.get('type')!r}")
+    if "format" in obj:
+        fmt = obj["format"]
+        if type(fmt) is not int or fmt != FORMAT_VERSION:
+            raise ValueError(
+                f"{label}: unsupported recording format version {fmt!r}; expected {FORMAT_VERSION}"
+            )
+    if "task" not in obj or not isinstance(obj["task"], str):
+        raise ValueError(f"{label}: header 'task' must be a string")
+    if "seed" not in obj or type(obj["seed"]) is not int:
+        raise ValueError(f"{label}: header 'seed' must be an integer")
+    dt = obj.get("dt")
+    if (
+        isinstance(dt, bool)
+        or not isinstance(dt, (int, float))
+        or not math.isfinite(dt)
+        or not 0.00001 <= dt <= 60
+    ):
+        raise ValueError(f"{label}: header 'dt' must be a finite number in [1e-5, 60]")
+    signals = obj.get("signals")
+    if (
+        not isinstance(signals, list)
+        or len(signals) != 2
+        or any(not isinstance(g, list) or not g for g in signals)
+    ):
+        raise ValueError(f"{label}: header 'signals' must be [state_signals, action_signals]")
+    for gi, group in enumerate(signals):
+        seen = set()
+        for name in group:
+            if not isinstance(name, str) or not name:
+                raise ValueError(f"{label}: signal names in signals[{gi}] must be non-empty strings")
+            if name in seen:
+                raise ValueError(f"{label}: duplicate signal name {name!r} in signals[{gi}]")
+            seen.add(name)
+    run_meta = obj.get("run")
+    if not isinstance(run_meta, dict):
+        raise ValueError(f"{label}: header 'run' must be an object")
+    for key in ("name", "source"):
+        if key not in run_meta or not isinstance(run_meta[key], str):
+            raise ValueError(f"{label}: header run.{key!r} must be a string")
+    if "outcome" in run_meta and not isinstance(run_meta["outcome"], str):
+        raise ValueError(f"{label}: header run.outcome must be a string")
+    if "has_rewards" in obj and not isinstance(obj["has_rewards"], bool):
+        raise ValueError(f"{label}: header 'has_rewards' must be a boolean")
+    return len(signals[0]) + len(signals[1]) + 2
+
+
+def _validate_frame_record(obj, expected_width, label):
+    row = obj.get("frame")
+    if not isinstance(row, list) or len(row) != expected_width:
+        got = len(row) if isinstance(row, list) else type(row).__name__
+        raise ValueError(f"{label}: frame expected {expected_width} entries, got {got}")
+    for ci, value in enumerate(row[:-1]):
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError(f"{label}: non-finite or invalid value {value!r} at column {ci}")
+    if row[-1] is not None and not isinstance(row[-1], str):
+        raise ValueError(
+            f"{label}: expected base64 image string or null at last column, got {type(row[-1]).__name__}"
+        )
+    has_ts = "timestamp" in obj and obj["timestamp"] is not None
+    ts = None
+    if has_ts:
+        ts = obj["timestamp"]
+        if type(ts) not in (int, float) or not math.isfinite(ts):
+            raise ValueError(f"{label}: timestamp must be a finite number, got {ts!r}")
+    return row, ts
+
+
+def _validate_summary_record(obj, frame_count, label):
+    if "outcome" in obj and not isinstance(obj["outcome"], str):
+        raise ValueError(f"{label}: summary 'outcome' must be a string")
+    if "score" in obj:
+        score = obj["score"]
+        if type(score) not in (int, float) or not math.isfinite(score):
+            raise ValueError(f"{label}: summary 'score' must be a finite number")
+    if "frames" in obj:
+        count = obj["frames"]
+        if type(count) is not int:
+            raise ValueError(f"{label}: summary 'frames' must be an integer")
+        if count != frame_count:
+            raise ValueError(
+                f"{label}: summary frame count {count} does not match {frame_count} read frame(s)"
+            )
+
+
+def read_jsonl(path):
+    """Read a streaming .pdrec.jsonl[.gz] recording into a standard episode list.
+
+    If the final line is truncated or invalid JSON (including a truncated gzip
+    tail after complete lines were read), that partial line is dropped cleanly
+    provided at least two valid frames were parsed. Corrupt non-final lines and
+    non-finite JSON constants (NaN, Infinity, -Infinity) are always rejected.
+    """
+    p = Path(path)
+    header = None
+    expected_width = None
+    frames = []
+    timestamps = None
+    summary = None
+    pending_error = None
+
+    for lineno, raw in enumerate(_iter_jsonl_lines(p), start=1):
+        if not raw.strip():
+            continue
+        if pending_error is not None:
+            bad_line, bad_exc = pending_error
+            raise ValueError(f"{p}:{bad_line}: invalid JSON ({bad_exc})") from bad_exc
+        if summary is not None:
+            raise ValueError(f"{p}:{lineno}: unexpected record after summary line")
+        try:
+            text = raw.decode("utf8")
+            obj = json.loads(text, parse_constant=_reject_json_constant)
+        except _NonFiniteJSONError as exc:
+            raise ValueError(f"{p}:{lineno}: {exc}") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if header is None:
+                raise ValueError(f"{p}:{lineno}: invalid JSON in header ({exc})") from exc
+            pending_error = (lineno, exc)
+            continue
+
+        label = f"{p}:{lineno}"
+        if not isinstance(obj, dict) or not isinstance(obj.get("type"), str):
+            raise ValueError(f"{label}: each line must be a JSON object with a string 'type'")
+        rec_type = obj["type"]
+        if header is None:
+            expected_width = _validate_header_record(obj, label)
+            header = obj
+        elif rec_type == "frame":
+            row, ts = _validate_frame_record(obj, expected_width, label)
+            if not frames:
+                timestamps = [ts] if ts is not None else None
+            elif timestamps is not None:
+                if ts is None:
+                    raise ValueError(f"{label}: missing timestamp in frame record")
+                timestamps.append(ts)
+            elif ts is not None:
+                raise ValueError(f"{label}: unexpected timestamp; earlier frames omitted it")
+            frames.append(row)
+        elif rec_type == "summary":
+            _validate_summary_record(obj, len(frames), label)
+            summary = obj
+        elif rec_type == "header":
+            raise ValueError(f"{label}: duplicate header line")
+        else:
+            raise ValueError(f"{label}: unknown record type {rec_type!r}")
+
+    if header is None:
+        raise ValueError(f"{p}: empty streaming JSONL recording (missing header)")
+    if pending_error is not None and len(frames) < 2:
+        bad_line, bad_exc = pending_error
+        raise ValueError(
+            f"{p}:{bad_line}: truncated or invalid JSON with fewer than 2 valid frames ({bad_exc})"
+        ) from bad_exc
+    if len(frames) < 2:
+        raise ValueError(f"{p}: expected at least 2 frames, got {len(frames)}")
+
+    run_meta = header["run"]
+    outcome = (
+        summary["outcome"]
+        if summary is not None and "outcome" in summary
+        else run_meta.get("outcome", "Recorded")
+    )
+    score = (
+        summary["score"]
+        if summary is not None and "score" in summary
+        else sum(f[0] for f in frames)
+    )
+    run = {
+        "name": run_meta["name"],
+        "source": run_meta["source"],
+        "outcome": outcome,
+        "score": score,
+        "frames": frames,
+    }
+    if timestamps is not None:
+        run["timestamps"] = timestamps
+    episode_dict = {
+        "format": FORMAT_VERSION,
+        "task": header["task"],
+        "signals": header["signals"],
+        "seed": header["seed"],
+        "dt": header["dt"],
+        "runs": [run],
+    }
+    return [episode_dict]
+
+
+def convert_jsonl(inputs, output):
+    """Convert one or two recordings (e.g. .pdrec.jsonl[.gz]) into .json or .json.gz."""
+    from .artifacts import paired, read_json, validate
+
+    if isinstance(inputs, (str, Path)):
+        paths = [Path(inputs)]
+    else:
+        paths = [Path(item) for item in inputs]
+    if len(paths) not in (1, 2):
+        raise ValueError("Provide 1 or 2 input files to convert")
+    out_path = Path(output)
+    if not out_path.name.lower().endswith((".json", ".json.gz")):
+        raise ValueError(
+            f"Output path must end with .json or .json.gz, got {out_path.name!r}"
+        )
+    if len(paths) == 2:
+        episodes = paired(paths)
+    else:
+        data = read_json(paths[0])
+        episodes = [data] if isinstance(data, dict) else data
+        if not isinstance(episodes, list) or not episodes:
+            raise ValueError("Expected an episode object or non-empty list of episodes")
+        validate(episodes)
+    _write_json(out_path, episodes)
+    return episodes
 
 
 def save(path, a, b, *, dt, seed=0, task="Robot", outcomes=("Recorded", "Recorded")):
