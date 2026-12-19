@@ -1,0 +1,134 @@
+[PolicyDiff](../README.md) / [Guides](../README.md#guides)
+
+# Record and import robot data
+
+## Bring your own data
+
+Use the Python SDK for synchronized, fixed-rate logs. For example, inside a loop over two existing recordings, create a Run for each recording, then call log once per timestamp.
+
+```python
+from policydiff import Run, save
+
+def capture(name, source, samples):
+    run = Run(name, source)
+    for s in samples:
+        run.log({'Joint 1 (rad)':float(s['q'][0])},
+                {'Motor 1 (Nm)':float(s['torque'][0])},
+                reward=s.get('reward', 0), jpeg=s.get('jpeg_bytes'))
+    return run
+
+a = capture('Baseline', 'Simulation', sim_samples)
+b = capture('Candidate', 'Hardware', robot_samples)
+save('pair.json', a, b, dt=0.02, task='Arm reach')
+```
+
+In the classic viewer (`policydiff serve`), choose **Import**, drop a `.json` or `.json.gz` file onto the viewer, or open `?url=https://...` for a CORS-enabled recording URL (such as Hugging Face `resolve/` or GitHub raw). Files are processed in your browser and never uploaded. Supply at least two frames per run. Use identical signal names, ordering, units, frames of reference, time origin and sampling intervals. Align different clocks and sample rates before recording. JPEG bytes are optional. Without images, each panel displays the selected signal. When runs were recorded independently, as with real-robot evaluations, pick **Sync: motion start** to line up the moment each run first leaves its starting pose and skip the later run's leading idle, **Sync: milestones** to line up task events such as grasp and release, or **Sync: phase (DTW)** to match corresponding phases with dynamic time warping when one run is faster. The chart and frame inspector then compare matched samples, the clock shows each run's own time, and Peak Δ reflects the alignment. Phase sync can match genuinely different motions to each other, so treat it as a viewing aid rather than evidence. Sync is available for imported recordings without a 3D model.
+
+## Milestones
+
+When policies behave differently, compare task milestones instead of poses. The **Milestones** panel under the playback bar detects switches in a two-level signal, by default the first signal whose name contains grip, claw or finger. Events are named by direction: for gripper signals a drop is **Close** and a rise is **Open**, assuming lower values are more closed as on SO-100/101 arms; other signals use Fall and Rise. Runs may start with the gripper open or closed. Thresholds use hysteresis around the midpoint of both runs' 5th to 95th percentile range, and a switch must last 0.3 s, so brief chatter is ignored. Pick any other state or action signal from the panel's menu.
+
+Each run's events appear on its own lane, positioned when that run reached them; click one to jump there. Events pair in order by direction, skipping an unmatched leading event such as one run opening a closed gripper before the other's first close. Extra events, such as re-grasps, and events one run never reaches are listed rather than forced into a match. The table gives each run's time per segment from motion start to the first milestone, between milestones and to the end. **Sync: milestones** plays both runs in real time between matched events, and the run that arrives first waits, shown as "Waiting at Close 1" on its panel.
+
+```bash
+policydiff diff pair.json --milestones
+policydiff diff pair.json --milestone-signal action:gripper --json
+```
+
+The CLI reports the same events and segment timings. Milestones describe when a signal switched, not whether the grasp succeeded: a gripper that closes on nothing still counts. A gripper that holds an object part-way closed can sit near the threshold, so check the lanes against the camera when timings look off. Start with short clips since images are embedded in JSON.
+
+Writing recordings from another language or custom logger? See the [recording format specification](format.md) and its [JSON Schema](format.schema.json) (with conformance fixtures under `tests/fixtures/format/`).
+
+## Common policy runner interface
+
+To roll out and compare policies from any framework (SB3, ONNX, TorchScript, JAX, LeRobot, or custom code) through one interface, implement `PolicyRunner` (`reset(seed=None)` and `predict(obs) -> action`) or pass a plain `predict(obs)` callable:
+
+```python
+from policydiff import CallableRunner, SB3Runner, evaluate_runners, same_input_actions
+
+runner_a = SB3Runner.load("baseline.zip", "ppo")
+runner_b = CallableRunner(my_predict, reset_fn=my_reset, name="Candidate")
+
+episodes = evaluate_runners(
+    env,
+    runner_a,
+    runner_b,
+    seeds=[0, 1, 2],
+    steps=500,
+    task="Reach",
+    same_input=True,
+    output="pair.json",
+)
+alt_actions = same_input_actions(runner_b, recorded_observations, seed=0)
+```
+
+`record_gym(env, policy, name, seed)` accepts either a `PolicyRunner` (calling `reset` at episode start) or a plain callable. With `same_input=True`, `evaluate_runners` also records B's counterfactual predictions on A's observations so `policydiff diff pair.json --same-input` works on generic recordings. `HopperActorRunner("sac")` wraps the bundled Hopper actors behind the same protocol.
+
+## CSV and Parquet logs
+
+Convert generic CSV/TSV logs with zero extra dependencies, or Parquet logs with `python -m pip install '.[logs]'`. Map columns by exact name, comma-separated list, or `fnmatch` glob (`q_*`, `cmd_*`):
+
+```bash
+policydiff tabular run_a.csv run_b.csv pair.json \
+    --time t --state 'q_*' --action 'cmd_*' --reward reward \
+    --episode episode --seed seed --dt 0.02
+policydiff tabular run_a.parquet run_a.json \
+    --time t --state q_hip,q_knee --action 'cmd_*' --resample-irregular
+```
+
+- **Grouping and pairing**. Pass one input plus an output JSON (or `-o/--output`) to write a single-run trace for `policydiff diff run_a.json run_b.json`, or pass two inputs plus an output JSON to write a paired file directly. End the output path in `.json.gz` to gzip it automatically. `--episode` groups rows into separate episodes and `--seed` attaches each episode's integer seed.
+- **Irregular timestamps**. Without `--dt` or `--resample-irregular`, timestamps must be regular (checked by `interval()`). Passing `--dt` resamples onto that exact uniform step; `--resample-irregular` resamples irregular logs onto their median step. Continuous state and reward signals use linear interpolation while action commands use zero-order hold.
+- **Python API**. Import `tabular`, `csv_log`, `parquet_log`, and `resample_samples` from `policydiff.adapters`:
+
+```python
+from policydiff.adapters import csv_log, parquet_log, tabular
+
+run, dt = csv_log("run.csv", time="t", state="q_*", action="cmd_*", dt=0.02)
+episodes = parquet_log(
+    "rollouts.parquet",
+    time="t",
+    state="q_*",
+    action="cmd_*",
+    reward="reward",
+    episode="episode",
+    seed="seed",
+)
+```
+
+## Batched and vectorized environments
+
+Record parallel rollouts with `BatchedRecorder` or `record_vector_gym`, then pair both policies by seed with `pair_runs` and write them with `save_episodes`. Each environment index freezes on its first `done` or `truncated` step so post-reset frames from autoreset do not contaminate that episode.
+
+```python
+import gymnasium as gym
+from policydiff import pair_runs, record_vector_gym, save_episodes
+
+seeds = [0, 1, 2, 3]
+env = gym.vector.SyncVectorEnv([lambda: gym.make("Pendulum-v1") for _ in seeds])
+runs_a = record_vector_gym(env, predict_a, "Baseline", seeds, steps=200)
+runs_b = record_vector_gym(env, predict_b, "Candidate", seeds, steps=200)
+env.close()
+
+episodes = pair_runs(runs_a, runs_b, dt=0.05, task="Pendulum")
+save_episodes("pair.json", episodes)
+```
+
+For custom batched simulators (Isaac Lab, ManiSkill, or your own tensor loop), drive `BatchedRecorder` directly:
+
+```python
+from policydiff import BatchedRecorder, pair_runs, save_episodes
+
+rec = BatchedRecorder(
+    "Baseline",
+    seeds=[0, 1, 2, 3],
+    state_names=["Joint 1 (rad)", "Joint 2 (rad)"],
+    action_names=["Torque 1 (Nm)", "Torque 2 (Nm)"],
+)
+for _ in range(steps):
+    if rec.all_done:
+        break
+    rec.log(states, actions, rewards, dones=terminated, truncated=time_outs)
+# rec.runs is {seed: Run}; rec.outcomes is {seed: "Terminated" | "Time limit" | "Recorded"}.
+```
+
+`record_vector_gym` returns `{seed: Run}` with each run's `outcome` set (`Terminated`, `Time limit`, or `Recorded`) and handles Gymnasium 1.x autoreset (`NextStep` and `SameStep`) cleanly. `pair_runs` pairs two `{seed: Run}` dicts (or lists of `(seed, Run)` pairs) in sorted seed order, validates matching seeds and schemas, and carries over per-run outcomes by default (or accepts explicit `outcomes`).
