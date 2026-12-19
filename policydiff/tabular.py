@@ -530,7 +530,7 @@ def _build_run(
             out_dt = target_dt
             resampled = True
 
-    run = Run(name, source)
+    run = Run(name, source, has_rewards=has_reward)
     if rewards is None:
         for s_vals, a_vals in zip(states, actions):
             run.log(dict(zip(state_cols, s_vals)), dict(zip(action_cols, a_vals)))

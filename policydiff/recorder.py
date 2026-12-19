@@ -133,8 +133,11 @@ def _batch_dict_rows(mapping, num_envs, label):
 
 
 class Run:
-    def __init__(self, name, source="Simulation"):
+    def __init__(self, name, source="Simulation", has_rewards: bool = True):
+        if not isinstance(has_rewards, bool):
+            raise ValueError(f"has_rewards must be a boolean, got {has_rewards!r}")
         self.name, self.source = name, source
+        self.has_rewards = has_rewards
         self.frames = []
         self.schema = None
 
@@ -163,6 +166,7 @@ class Run:
             outcome=outcome,
             score=sum(f[0] for f in self.frames),
             frames=self.frames,
+            **({"has_rewards": False} if self.has_rewards is False else {}),
             **({"motion": self.motion} if hasattr(self, "motion") else {}),
             **({"skeleton": self.skeleton} if hasattr(self, "skeleton") else {}),
         )
