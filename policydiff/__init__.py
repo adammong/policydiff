@@ -5,6 +5,7 @@ from .geometry import attach_model
 from .notebook import show, show_html
 from .onnx_runner import OnnxRunner, onnx_runner, onnx_same_input
 from .parity import check_runner_parity
+from .revisions import RevisionTracker, compare_revisions
 from .recorder import (
     BatchedRecorder,
     Run,
@@ -48,10 +49,12 @@ __all__ = [
     "get_version",
     "load_model",
     "PolicyRunner",
+    "RevisionTracker",
     "OnnxRunner",
     "onnx_runner",
     "onnx_same_input",
     "pair_runs",
+    "compare_revisions",
     "read_jsonl",
     "Run",
     "StreamingRun",
