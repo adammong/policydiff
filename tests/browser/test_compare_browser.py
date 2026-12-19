@@ -1,6 +1,7 @@
 """Exercise the installed React comparison without a server or Node."""
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -63,6 +64,105 @@ def main():
         page.set_viewport_size({"width": 375, "height": 800})
         page.get_by_label("Episode", exact=True).select_option(index=0)
         page.wait_for_function("document.body.scrollWidth <= innerWidth", timeout=3000)
+
+        # URL fragment persistence across reload (Seed 42, signal, extra, frame 183).
+        page.set_viewport_size({"width": 1200, "height": 900})
+        page.locator("aside button").filter(has_text="Seed 42").click()
+        page.get_by_label("Signal", exact=True).select_option(label="Hip action")
+        slider.fill("183")
+        expect(slider).to_have_value("183")
+        page.get_by_label("Add signal", exact=True).select_option(label="Torso height")
+        expect(page.locator(".chart")).to_have_count(2)
+        expect(page).to_have_url(re.compile(r".*#.*seed=42.*"))
+        hash_before = page.evaluate("window.location.hash")
+        assert "signal=Hip+action" in hash_before, hash_before
+        assert "extra=Torso+height" in hash_before, hash_before
+        assert "frame=183" in hash_before, hash_before
+        page.reload()
+        expect(page.locator("aside button").filter(has_text="Seed 42")).to_have_attribute(
+            "aria-pressed", "true"
+        )
+        hip_option = page.evaluate(
+            "() => [...document.querySelector('select[aria-label=\"Signal\"]').options].find(o => o.text === 'Hip action').value"
+        )
+        expect(page.get_by_label("Signal", exact=True)).to_have_value(hip_option)
+        expect(slider).to_have_value("183")
+        expect(page.locator(".chart")).to_have_count(2)
+        expect(page.get_by_label("Torso height replay frame")).to_have_value("183")
+
+        # Annotated bookmarks: add, persist across reload, jump, mobile width, delete.
+        page.get_by_text("Bookmarks", exact=False).first.click()
+        page.get_by_label("Bookmark note").fill("Hip kick divergence")
+        page.get_by_role("button", name="Add bookmark").click()
+        expect(page.locator(".bookmark-item")).to_have_count(1)
+        expect(page.locator(".bookmark-item")).to_contain_text("Seed 42 · Hip action")
+        expect(page.locator(".bookmark-item")).to_contain_text("1.46 s")
+        expect(page.locator(".bookmark-item")).to_contain_text("Hip kick divergence")
+        page.set_viewport_size({"width": 375, "height": 800})
+        page.wait_for_function("document.body.scrollWidth <= innerWidth", timeout=3000)
+        page.set_viewport_size({"width": 1200, "height": 900})
+        # Copy link button works on file:// (via Clipboard API or execCommand fallback).
+        page.get_by_role("button", name="Copy link", exact=True).click()
+        expect(page.get_by_role("button", name="Copied", exact=True)).to_be_visible()
+        # Switch away to another episode and frame, then reload.
+        page.locator("aside button").filter(has_text="Seed 7").click()
+        slider.fill("10")
+        expect(slider).to_have_value("10")
+        page.reload()
+        expect(page.locator("aside button").filter(has_text="Seed 7")).to_have_attribute(
+            "aria-pressed", "true"
+        )
+        expect(slider).to_have_value("10")
+        page.get_by_text("Bookmarks (1)", exact=True).click()
+        # Click bookmark to jump back to exact episode, signal, and frame.
+        page.locator(".bookmark-jump").first.click()
+        expect(page.locator("aside button").filter(has_text="Seed 42")).to_have_attribute(
+            "aria-pressed", "true"
+        )
+        expect(page.get_by_label("Signal", exact=True)).to_have_value(hip_option)
+        expect(slider).to_have_value("183")
+        # Delete bookmark and verify removal persists across reload.
+        page.locator(".bookmark-item button[title='Delete bookmark']").click()
+        expect(page.locator(".bookmark-item")).to_have_count(0)
+        page.reload()
+        expect(page.get_by_text("Bookmarks", exact=True)).to_be_visible()
+
+        # Respond to hashchange events directly.
+        page.evaluate("window.location.hash = '#seed=7&signal=Reward&frame=55'")
+        expect(page.locator("aside button").filter(has_text="Seed 7")).to_have_attribute(
+            "aria-pressed", "true"
+        )
+        expect(slider).to_have_value("55")
+        expect(page.locator("footer")).to_contain_text("reward")
+
+        # Stale/invalid hash: graceful fallback + visible status notice + zero JS errors.
+        stale_url = (
+            (root / "demo.html").as_uri()
+            + "#seed=9999&signal=MissingSignal&frame=99999&bookmarks=not-valid-json"
+        )
+        page.goto(stale_url)
+        notice = page.locator(".notice[role='status']")
+        expect(notice).to_be_visible()
+        expect(notice).to_contain_text("Link adjusted")
+        expect(notice).to_contain_text("episode not found")
+        expect(notice).to_contain_text("signal reset")
+        expect(notice).to_contain_text("clamped")
+        expect(notice).to_contain_text("invalid bookmarks")
+        expect(page.locator("aside button").first).to_have_attribute("aria-pressed", "true")
+        page.set_viewport_size({"width": 375, "height": 800})
+        page.wait_for_function("document.body.scrollWidth <= innerWidth", timeout=3000)
+        page.set_viewport_size({"width": 1200, "height": 900})
+        page.get_by_label("Dismiss notice").click()
+        expect(notice).to_have_count(0)
+
+        # Malformed bookmark array entry and corrupt percent-encoding never throw.
+        page.goto(
+            (root / "demo.html").as_uri()
+            + "#seed=42&bookmarks=%5B%7B%22bad%22%3Atrue%7D%5D"
+        )
+        expect(page.locator(".notice[role='status']")).to_contain_text("skipped 1 invalid bookmark")
+        page.goto((root / "demo.html").as_uri() + "#%E0%A4%A")
+        expect(page.locator(".notice[role='status']")).to_be_visible()
 
         pair = Path(__file__).resolve().parents[1] / "fixtures/format/valid/minimal_generic.json"
         open_report("paired.html", pair)
