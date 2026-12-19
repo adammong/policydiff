@@ -3380,5 +3380,14 @@ from .maniskill import (  # noqa: E402, F401
     record_maniskill_batch,
 )
 from .tabular import csv_log, parquet_log, resample_samples, tabular  # noqa: E402, F401
+from .simulators import (  # noqa: E402, F401
+    genesis_attach_model,
+    genesis_sample,
+    pybullet_attach_model,
+    pybullet_sample,
+    record_genesis,
+    record_genesis_batch,
+    record_pybullet,
+)
 
 register_adapter(RldsAdapter())
