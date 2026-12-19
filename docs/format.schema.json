@@ -347,6 +347,10 @@
         "score": {
           "type": "number"
         },
+        "has_rewards": {
+          "type": "boolean",
+          "description": "Whether frame rewards were measured. Omitted or true means rewards are available; false marks placeholder rewards as unscored."
+        },
         "frames": {
           "type": "array",
           "minItems": 2,
@@ -494,6 +498,10 @@
         },
         "score": {
           "type": "number"
+        },
+        "has_rewards": {
+          "type": "boolean",
+          "description": "Whether frame rewards were measured. Omitted or true means rewards are available; false marks placeholder rewards as unscored."
         },
         "frames": {
           "type": "array",

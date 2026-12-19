@@ -18,6 +18,7 @@ from .artifacts import (
     config,
     config_diff,
     discover,
+    episode_has_rewards,
     onnx_interface,
     paired,
     read_json,
@@ -302,8 +303,9 @@ def compare(args):
         details = []
         for ep in all_eps:
             a, b = ep["runs"]
-            delta = score_delta(a["score"], b["score"])
-            if args.failures_only and delta >= 0:
+            scored = episode_has_rewards(ep)
+            delta = score_delta(a["score"], b["score"]) if scored else None
+            if args.failures_only and scored and delta >= 0:
                 continue
             episodes.append(ep)
             row = {
@@ -311,8 +313,9 @@ def compare(args):
                 "seed": ep["seed"],
                 "a": a["name"],
                 "b": b["name"],
-                "a_return": a["score"],
-                "b_return": b["score"],
+                "scored": scored,
+                "a_return": a["score"] if scored else None,
+                "b_return": b["score"] if scored else None,
                 "delta": delta,
                 "a_steps": len(a["frames"]),
                 "b_steps": len(b["frames"]),
@@ -333,13 +336,13 @@ def compare(args):
                 if lag:
                     row["lag"] = lag_rows(ep, args.lag_signal, args.max_shift)
             details.append(row)
+        scored_deltas = [r["delta"] for r in details if r["scored"]]
         out["summary"] = {
             "total": len(all_eps),
             "shown": len(details),
-            "lower_returns": sum(r["delta"] < 0 for r in details),
-            "mean_delta": _safe_mean([r["delta"] for r in details])
-            if details
-            else None,
+            "lower_returns": sum(r["scored"] and r["delta"] < 0 for r in details),
+            "unscored": sum(not r["scored"] for r in details),
+            "mean_delta": _safe_mean(scored_deltas) if scored_deltas else None,
         }
         out["episodes"] = details
     if args.stat:
@@ -753,12 +756,17 @@ def terminal(data):
                 )
     if "summary" in data:
         s = data["summary"]
+        unscored_note = f" · unscored {s['unscored']}" if s.get("unscored") else ""
         lines.append(
-            f"{s['shown']}/{s['total']} episodes · lower returns {s['lower_returns']} · mean Δ {fmt(s['mean_delta'])}"
+            f"{s['shown']}/{s['total']} episodes · lower returns {s['lower_returns']}{unscored_note} · mean Δ {fmt(s['mean_delta'])}"
         )
     for r in data.get("episodes", []):
+        if r.get("scored", True):
+            returns_text = f"{r['a']} {fmt(r['a_return'])} → {r['b']} {fmt(r['b_return'])}  Δ {fmt(r['delta'])}"
+        else:
+            returns_text = f"{r['a']} vs {r['b']}  unscored"
         lines.append(
-            f"{r['task']} seed {r['seed']}  {r['a']} {fmt(r['a_return'])} → {r['b']} {fmt(r['b_return'])}  Δ {fmt(r['delta'])}  steps {r['a_steps']} → {r['b_steps']}"
+            f"{r['task']} seed {r['seed']}  {returns_text}  steps {r['a_steps']} → {r['b_steps']}"
         )
         for section in ("actions", "observations", "same_input"):
             if section not in r:
@@ -798,7 +806,7 @@ def register(cmd):
         "observations": "Recorded states or Hopper observations",
         "same_input": "Use both actors on A observations",
         "frequency": "Estimate dominant non-DC frequency",
-        "failures_only": "Only show lower candidate returns",
+        "failures_only": "Only show lower candidate returns and unscored episodes",
         "milestones": "Gripper grasp/release events and per-segment timings",
         "lag": "Estimate B's delay behind A on each state signal (sim-to-real)",
         "json": "Machine-readable output",
@@ -987,7 +995,7 @@ def run(args):
                     )
             if panels:
                 options = "".join(
-                    f"""<option value="{i}">{escape(r["task"])} · Seed {r["seed"]} · Δ return {fmt(r["delta"])}</option>"""
+                    f"""<option value="{i}">{escape(r["task"])} · Seed {r["seed"]} · {("Δ return " + fmt(r["delta"])) if r.get("scored", True) else "unscored"}</option>"""
                     for i, r in enumerate(data["episodes"])
                 )
                 block = (

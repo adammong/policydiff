@@ -77,6 +77,7 @@ Each entry in `episode.runs` describes one policy rollout.
 | `source` | `string` | Yes | Rollout origin (e.g. `"Simulation"`, `"Hardware"`, `"MuJoCo Playground"`). |
 | `outcome` | `string` | Yes | Episode outcome label (e.g. `"Recorded"`, `"Terminated"`, `"Time limit"`, `"Success at step 84"`). |
 | `score` | `number` | Yes | Finite scalar episode return. In `Run.data()`, this is the undiscounted sum of frame rewards (`sum(f[0] for f in frames)`). |
+| `has_rewards` | `boolean` | Optional | Whether frame rewards were measured. Omitted or `true` means rewards are available; `false` marks placeholder rewards as unscored (emitted by `Run.data()` when `has_rewards=False`, e.g. CSV/Parquet imports without `--reward`). |
 | `frames` | `Frame[]` | Yes | At least `2` frame rows (`len(frames) >= 2`). Runs A and B may have different lengths; comparisons and heatmaps operate over the shared prefix `min(len(A), len(B))`. |
 | `alt_actions` | `(number[] \| null)[]` | Optional | Per-run counterfactual / same-input action predictions from the paired policy evaluated on this run's observations. Length MUST equal `len(frames)`. Each element is either an array of `len(signals[1])` finite numbers matching `signals[1]` in order, or `null` if unavailable for that frame. When `episode.same_input` is omitted, readers use `runs[0].alt_actions` for **Same input** mode. |
 | `timestamps` | `number[]` | Optional | Per-frame strictly increasing finite timestamps in seconds matching `len(frames)` and `dt`. |
@@ -99,7 +100,7 @@ Each element of `run.frames` in a generic episode is a flat positional JSON arra
 Where `S = len(signals[0])` and `A = len(signals[1])`:
 
 - **Row width**: `S + A + 2` (minimum `4`, since `S >= 1` and `A >= 1`).
-- **Index `0`**: `reward` — finite JSON number (`0.0` if rewards are not recorded).
+- **Index `0`**: `reward` — finite JSON number (`0.0` placeholder with `has_rewards: false` when rewards are not recorded).
 - **Indices `1 .. S`**: state / observation signals corresponding positionally to `signals[0][0 .. S-1]` (finite JSON numbers).
 - **Indices `1 + S .. S + A`**: action / command signals corresponding positionally to `signals[1][0 .. A-1]` (finite JSON numbers).
 - **Index `1 + S + A` (last element, `-1`)**: optional per-frame camera image as an ASCII base64-encoded JPEG string (**without** a `data:image/jpeg;base64,` prefix — the viewer prepends that prefix automatically), or `null` when no image is attached.
@@ -198,7 +199,7 @@ Resolution and pairing rules:
 The bundled Hopper demo ([`policydiff/episodes.json`](../policydiff/episodes.json)) and `policydiff evaluate` use a specialized Hopper-v4 format identified by the **absence** of the `signals` key on the episode object.
 
 - Episode object fields: `seed` (integer), `dt` (number, `0.008` in Hopper-v4), `runs` (array of 1 or 2 runs), optional `format` (`1`), optional `task` (omitted in bundled data; defaults to `"Hopper"` in display/diff output), optional `timestamps` (`number[]`).
-- Run object fields: `name`, `source`, `outcome`, `score`, `frames`, optional `timestamps` (`number[]`).
+- Run object fields: `name`, `source`, `outcome`, `score`, `frames`, optional `has_rewards` (`boolean`), optional `timestamps` (`number[]`).
 - Each frame row has **exact length 35**:
 
 | Columns | Count | Type | Meaning |

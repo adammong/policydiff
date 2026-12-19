@@ -10,7 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .artifacts import check, read_json
+from .artifacts import check, episode_has_rewards, read_json
 from .geometry import bind_recordings
 
 ROOT = Path(__file__).parent
@@ -91,14 +91,24 @@ def report(path=None, tolerance=0):
     result = []
     for ep in read(path):
         a, b = ep["runs"]
-        delta = score_delta(a["score"], b["score"])
+        scored = episode_has_rewards(ep)
+        if scored:
+            delta = score_delta(a["score"], b["score"])
+            regression = delta < -tolerance
+            status = "regression" if regression else "pass"
+        else:
+            delta = None
+            regression = False
+            status = "unscored"
         result.append(
             {
                 "seed": ep["seed"],
                 "baseline": a["name"],
                 "candidate": b["name"],
+                "scored": scored,
                 "delta": delta,
-                "regression": delta < -tolerance,
+                "regression": regression,
+                "status": status,
                 "duration_delta": round(
                     (len(b["frames"]) - len(a["frames"])) * ep["dt"], 8
                 ),
@@ -421,7 +431,7 @@ def main():
             metavar="NAME:=VALUE",
             help="Argument for a .xacro model",
         )
-    check = cmd.add_parser("check", help="Exit 1 for paired reward regressions")
+    check = cmd.add_parser("check", help="Exit 1 for paired reward regressions, 2 for unscored episodes")
     check.add_argument("file", nargs="?")
     check.add_argument("--tolerance", type=float, default=0)
     sim = cmd.add_parser("evaluate", help="Run the two pinned Hopper actors")
@@ -638,6 +648,15 @@ def main():
         if args.command == "check":
             rows = report(args.file, args.tolerance)
             print(json.dumps(rows, indent=2, allow_nan=False))
+            unscored = [r for r in rows if not r["scored"]]
+            if unscored:
+                seeds = ", ".join(str(r["seed"]) for r in unscored)
+                print(
+                    f"Unscored episode(s) missing rewards (seed(s): {seeds}); "
+                    "cannot run reward regression check. Re-import with --reward or use `policydiff diff`.",
+                    file=sys.stderr,
+                )
+                return 1 if any(r["regression"] for r in rows) else 2
             return int(any(r["regression"] for r in rows))
         if args.command == "vla":
             from .vla import compare
