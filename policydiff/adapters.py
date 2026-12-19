@@ -28,6 +28,11 @@ from .recorder import (
     record_gym,
     record_vector_gym,
 )
+from .robosuite_adapter import (
+    record_robosuite,
+    robosuite_attach_model,
+    robosuite_sample,
+)
 from .rosbags_adapter import ros1_bag, ros2_db3, rosbag
 from .runners import (
     CallableRunner,
