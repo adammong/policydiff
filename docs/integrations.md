@@ -24,6 +24,23 @@ policydiff serve pair.json
 - **Size**. Frames are JPEGs embedded in the JSON, about 10 KB each at the default `--image-size 224`. Use `--image-size 0` to skip them or `--max-steps` to cut episodes short.
 - **Scope**. These are arm-and-gripper manipulation policies with camera and language input. They cannot drive a different robot than the one they were trained on. Treat a handful of episodes as a demo, not a benchmark: success rates need many episodes per task.
 
+## Import recordings with the CLI
+
+Convert one recording (paired or single-run) or pair two recordings directly from the command line without writing Python. `policydiff import` auto-detects each input's format through the adapter registry, prints what it detected, checks compatibility with `check()` / `check_pair()`, and guarantees the output passes `validate()`.
+
+```bash
+policydiff import run_a.mcap run_b.mcap -o pair.json.gz
+policydiff import run_a.mcap run_b.mcap -o pair.json.gz --map mapping.yaml --dt 0.05 --yes
+policydiff import lerobot_dir -o ep0.json.gz --episode 0
+policydiff import run_a.csv run_b.parquet -o pair.json.gz --names Baseline Candidate --yes
+```
+
+- **Formats**. Auto-detects `native` (`.json`, `.json.gz`), `lerobot` (parquet shards and v2/v3 dataset directories), `ros2_mcap` (`.mcap`), `rosbag` (`.bag`, `.db3`, ROS 2 bag dirs), `hdf5` (`.h5`, `.hdf5`), and `tabular` (`.csv`, `.tsv`, non-LeRobot `.parquet`). Override with `--adapter NAME` when needed.
+- **Mapping and selection**. `--map mapping.yaml` (or `.json` without PyYAML) selects `state`/`action` fields, applies signal `renames`, and converts `units`. `--episode N` selects an episode index or ID (e.g. `demo_0`, `/joint_states`). `--task`, `--names A B`, and `--source` override metadata.
+- **Safety checks**. If issues are found (such as `dt_mismatch`, `irregular_timestamps`, or `signal_order_mismatch`), `policydiff import` prints each issue with its code, location, message, and fix suggestion and exits with code `2` without writing output. Pass `--yes` to apply safe automatic fixes only (resampling and unambiguous signal reordering); ambiguous name mismatches and unfixable errors still exit `2`.
+
+The Python adapter APIs below remain available for custom pipelines.
+
 ## Optional integrations
 
 Install extras from the checkout as needed.
