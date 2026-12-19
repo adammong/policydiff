@@ -1,5 +1,7 @@
 # PolicyDiff
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/adammong/policydiff/blob/main/examples/quickstart.ipynb)
+
 Compare two robot policies on the same task. Replay recordings side by side, find where their actions diverge, and flag regressions in CI.
 
 ## Quickstart
