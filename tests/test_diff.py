@@ -806,6 +806,181 @@ class DiffCLI(unittest.TestCase):
         self.assertEqual([row["passed"] for row in gates], [True, True])
         self.assertEqual([row["value"] for row in gates], [0, 0])
 
+    def test_missing_rewards_vs_measured_zero(self):
+        from policydiff.recorder import episode as make_episode, save_episodes
+
+        def run_cli(*args):
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with (
+                patch("sys.argv", ["policydiff", *map(str, args)]),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                try:
+                    status = main()
+                except SystemExit as exc:
+                    status = exc.code
+            return status, stdout.getvalue(), stderr.getvalue()
+
+        # Moving vs stationary without rewards
+        unscored_a = Run("moving", "CSV", has_rewards=False)
+        unscored_b = Run("stationary", "CSV", has_rewards=False)
+        for i in range(4):
+            unscored_a.log({"q": float(i)}, {"u": 1.0})
+            unscored_b.log({"q": 0.0}, {"u": 0.0})
+        unscored_path = self.root / "unscored.json"
+        save(unscored_path, unscored_a, unscored_b, dt=0.1, seed=5, task="Reach")
+        unscored_data = json.loads(unscored_path.read_text(encoding="utf8"))
+        self.assertIs(unscored_data[0]["runs"][0]["has_rewards"], False)
+        self.assertIs(unscored_data[0]["runs"][1]["has_rewards"], False)
+
+        # save_run preserves has_rewards=False while omitting it when True
+        single_unscored = self.root / "single_unscored.json"
+        save_run(single_unscored, unscored_a, dt=0.1, seed=5, task="Reach")
+        self.assertIs(
+            json.loads(single_unscored.read_text(encoding="utf8"))[0]["runs"][0]["has_rewards"],
+            False,
+        )
+
+        # Measured zero rewards (has_rewards=True omits the field)
+        zero_a = Run("moving", "CSV", has_rewards=True)
+        zero_b = Run("stationary", "CSV", has_rewards=True)
+        for i in range(4):
+            zero_a.log({"q": float(i)}, {"u": 1.0}, 0.0)
+            zero_b.log({"q": 0.0}, {"u": 0.0}, 0.0)
+        zero_path = self.root / "measured_zero.json"
+        save(zero_path, zero_a, zero_b, dt=0.1, seed=6, task="Reach")
+        zero_data = json.loads(zero_path.read_text(encoding="utf8"))
+        self.assertNotIn("has_rewards", zero_data[0]["runs"][0])
+        self.assertNotIn("has_rewards", zero_data[0]["runs"][1])
+
+        # check on unscored exits 2 with JSON status='unscored' and stderr diagnostic
+        status, out, err = run_cli("check", unscored_path)
+        self.assertEqual(status, 2)
+        rows = json.loads(out)
+        self.assertEqual(len(rows), 1)
+        self.assertIs(rows[0]["scored"], False)
+        self.assertIsNone(rows[0]["delta"])
+        self.assertIs(rows[0]["regression"], False)
+        self.assertEqual(rows[0]["status"], "unscored")
+        self.assertIn("5", err)
+        self.assertIn("missing rewards", err.lower())
+
+        # test gates never pass reward metrics on unscored episodes
+        suite = self.root / "reward_suite.json"
+        suite.write_text(json.dumps({"tests": [
+            {"metric": "return_delta", "min": -5},
+            {"metric": "actions.mae", "signal": "u", "max": 10},
+        ]}), encoding="utf8")
+        status, out, err = run_cli("test", suite, unscored_path)
+        self.assertEqual(status, 2)
+        self.assertIn("UNSCORED", out)
+        self.assertIn("without rewards", err)
+        status, out, err = run_cli("test", suite, unscored_path, "--json")
+        rows = json.loads(out)
+        self.assertIs(rows[0]["unscored"], True)
+        self.assertIsNone(rows[0]["value"])
+        self.assertIs(rows[1]["passed"], True)
+        status, out, err = run_cli("test", suite, zero_path)
+        self.assertEqual(status, 0)
+
+        # check on measured zero exits 0 with scored=True, delta=0.0, status='pass'
+        status, out, err = run_cli("check", zero_path)
+        self.assertEqual(status, 0)
+        self.assertEqual(err, "")
+        rows = json.loads(out)
+        self.assertEqual(len(rows), 1)
+        self.assertIs(rows[0]["scored"], True)
+        self.assertEqual(rows[0]["delta"], 0.0)
+        self.assertIs(rows[0]["regression"], False)
+        self.assertEqual(rows[0]["status"], "pass")
+
+        # diff --failures-only surfaces unscored episodes in both JSON and terminal output
+        diff_json = self.call("diff", unscored_path, "--failures-only")
+        self.assertEqual(diff_json["summary"]["total"], 1)
+        self.assertEqual(diff_json["summary"]["shown"], 1)
+        self.assertEqual(diff_json["summary"]["lower_returns"], 0)
+        self.assertEqual(diff_json["summary"]["unscored"], 1)
+        self.assertIsNone(diff_json["summary"]["mean_delta"])
+        ep_row = diff_json["episodes"][0]
+        self.assertIs(ep_row["scored"], False)
+        self.assertIsNone(ep_row["a_return"])
+        self.assertIsNone(ep_row["b_return"])
+        self.assertIsNone(ep_row["delta"])
+        self.assertGreater(ep_row["observations"][0]["peak"], 0)
+
+        diff_stat = self.call("diff", unscored_path, "--failures-only", "--stat")
+        self.assertEqual(diff_stat["summary"]["shown"], 1)
+        self.assertEqual(diff_stat["summary"]["unscored"], 1)
+        self.assertNotIn("actions", diff_stat["episodes"][0])
+
+        status, text, _ = run_cli("diff", unscored_path, "--failures-only")
+        self.assertEqual(status, 0)
+        self.assertIn("unscored 1", text)
+        self.assertIn("moving vs stationary  unscored", text)
+        self.assertNotIn("Δ 0", text)
+        self.assertNotIn("+0.000", text)
+
+        # diff --failures-only --stat hides measured-zero equal episodes
+        zero_fail = self.call("diff", zero_path, "--failures-only", "--stat")
+        self.assertEqual(zero_fail["summary"]["total"], 1)
+        self.assertEqual(zero_fail["summary"]["shown"], 0)
+        self.assertEqual(zero_fail["summary"]["lower_returns"], 0)
+        self.assertEqual(zero_fail["summary"]["unscored"], 0)
+        self.assertEqual(zero_fail["episodes"], [])
+
+        # Mixed file: unscored + measured zero (pass) + regression
+        reg_a = Run("moving", "CSV", has_rewards=True)
+        reg_b = Run("stationary", "CSV", has_rewards=True)
+        for i in range(4):
+            reg_a.log({"q": float(i)}, {"u": 1.0}, 2.0)
+            reg_b.log({"q": 0.0}, {"u": 0.0}, 1.0)
+        mixed_unscored_pass = self.root / "mixed_unscored_pass.json"
+        save_episodes(
+            mixed_unscored_pass,
+            [
+                make_episode(unscored_a, unscored_b, dt=0.1, seed=10, task="Reach"),
+                make_episode(zero_a, zero_b, dt=0.1, seed=11, task="Reach"),
+            ],
+        )
+        status, out, err = run_cli("check", mixed_unscored_pass)
+        self.assertEqual(status, 2)
+        self.assertIn("10", err)
+        self.assertNotIn("11", err)
+        self.assertEqual([r["status"] for r in json.loads(out)], ["unscored", "pass"])
+
+        mixed_all = self.root / "mixed_all.json"
+        save_episodes(
+            mixed_all,
+            [
+                make_episode(unscored_a, unscored_b, dt=0.1, seed=10, task="Reach"),
+                make_episode(zero_a, zero_b, dt=0.1, seed=11, task="Reach"),
+                make_episode(reg_a, reg_b, dt=0.1, seed=12, task="Reach"),
+            ],
+        )
+        status, out, err = run_cli("check", mixed_all)
+        self.assertEqual(status, 1)
+        self.assertIn("10", err)
+        self.assertEqual(
+            [r["status"] for r in json.loads(out)],
+            ["unscored", "pass", "regression"],
+        )
+
+        mixed_stat = self.call("diff", mixed_all, "--stat")
+        self.assertEqual(mixed_stat["summary"]["total"], 3)
+        self.assertEqual(mixed_stat["summary"]["shown"], 3)
+        self.assertEqual(mixed_stat["summary"]["lower_returns"], 1)
+        self.assertEqual(mixed_stat["summary"]["unscored"], 1)
+        self.assertEqual(mixed_stat["summary"]["mean_delta"], -2.0)
+
+        mixed_fail = self.call("diff", mixed_all, "--failures-only", "--stat")
+        self.assertEqual(mixed_fail["summary"]["total"], 3)
+        self.assertEqual(mixed_fail["summary"]["shown"], 2)
+        self.assertEqual([e["seed"] for e in mixed_fail["episodes"]], [10, 12])
+        self.assertEqual(mixed_fail["summary"]["lower_returns"], 1)
+        self.assertEqual(mixed_fail["summary"]["unscored"], 1)
+        self.assertEqual(mixed_fail["summary"]["mean_delta"], -4.0)
+
     def test_small_real_regression_is_consistent(self):
         # A delta just above the noise epsilon is a real regression and must
         # be reported identically (nonzero, same sign) by check and diff.

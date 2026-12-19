@@ -471,6 +471,62 @@ class ValidationTests(unittest.TestCase):
         with self.assertRaises(jsonschema.ValidationError):
             validator.validate([hopper_bad])
 
+        # has_rewards boolean accepted on both generic and legacy Hopper runs; non-bool rejected.
+        generic_unscored = copy.deepcopy(episodes[0])
+        generic_unscored["runs"][0]["has_rewards"] = False
+        generic_unscored["runs"][1]["has_rewards"] = True
+        validator.validate([generic_unscored])
+        self.assertEqual(check(generic_unscored), [])
+
+        hopper_unscored = copy.deepcopy(hopper_ts)
+        hopper_unscored["runs"][0]["has_rewards"] = False
+        validator.validate([hopper_unscored])
+        self.assertEqual(check(hopper_unscored), [])
+
+        for bad_val in ("false", 0, None):
+            bad_gen = copy.deepcopy(episodes[0])
+            bad_gen["runs"][0]["has_rewards"] = bad_val
+            with self.assertRaises(jsonschema.ValidationError):
+                validator.validate([bad_gen])
+            self.assertEqual([i.code for i in check(bad_gen)], ["invalid_has_rewards"])
+
+            bad_hop = copy.deepcopy(hopper_ts)
+            bad_hop["runs"][0]["has_rewards"] = bad_val
+            with self.assertRaises(jsonschema.ValidationError):
+                validator.validate([bad_hop])
+            self.assertEqual([i.code for i in check(bad_hop)], ["invalid_has_rewards"])
+
+    def test_has_rewards_validation_and_helper(self):
+        from policydiff.artifacts import episode_has_rewards
+
+        ep = _make_episode(frames_list=[
+            [[0.0, 0.0, 0.0, 0.0, 0.0, None], [0.0, 1.0, 0.0, 0.0, 0.0, None]],
+            [[0.0, 0.0, 0.0, 0.0, 0.0, None], [0.0, 0.0, 0.0, 0.0, 0.0, None]],
+        ])
+        self.assertTrue(episode_has_rewards(ep))
+        ep["runs"][0]["has_rewards"] = True
+        ep["runs"][1]["has_rewards"] = True
+        self.assertTrue(episode_has_rewards(ep))
+        self.assertEqual(check(ep), [])
+
+        ep_first = copy.deepcopy(ep)
+        ep_first["runs"][0]["has_rewards"] = False
+        self.assertFalse(episode_has_rewards(ep_first))
+        self.assertEqual(check(ep_first), [])
+
+        ep_second = copy.deepcopy(ep)
+        ep_second["runs"][1]["has_rewards"] = False
+        self.assertFalse(episode_has_rewards(ep_second))
+        self.assertEqual(check(ep_second), [])
+
+        for bad_val in (None, 0, 1, "false", []):
+            bad = copy.deepcopy(ep)
+            bad["runs"][0]["has_rewards"] = bad_val
+            self.assertEqual([i.code for i in check(bad)], ["invalid_has_rewards"])
+
+        with self.assertRaises(ValueError):
+            Run("bad", has_rewards="no")
+
     def test_geometry_validation_collects_all_issues(self):
         model, motion = _make_model(frames_count=3)
         ep = _make_episode(model=model)
@@ -4028,6 +4084,122 @@ class TabularAdapterTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, r"outside supported range \[1e-5, 60\]"):
                 csv_log(tiny_irreg, time="t", state="q", action="u", resample_irregular=True)
+
+    def test_tabular_missing_rewards_vs_measured_zero(self):
+        moving = self.root / "moving.csv"
+        stationary = self.root / "stationary.csv"
+        moving.write_text(
+            "t,q_0,u_0\n0.0,0.0,1.0\n0.1,1.0,1.0\n0.2,2.0,1.0\n",
+            encoding="utf-8",
+        )
+        stationary.write_text(
+            "t,q_0,u_0\n0.0,0.0,0.0\n0.1,0.0,0.0\n0.2,0.0,0.0\n",
+            encoding="utf-8",
+        )
+
+        run_no_r, _ = tabular(moving, time="t", state="q_0", action="u_0")
+        self.assertIs(run_no_r.has_rewards, False)
+        self.assertIs(run_no_r.data("Recorded")["has_rewards"], False)
+
+        unscored_json = self.root / "unscored_pair.json"
+        self._run_cli(
+            "tabular",
+            moving,
+            stationary,
+            "-o", unscored_json,
+            "--time", "t",
+            "--state", "q_0",
+            "--action", "u_0",
+        )
+        payload = json.loads(unscored_json.read_text(encoding="utf-8"))
+        self.assertIs(payload[0]["runs"][0]["has_rewards"], False)
+        self.assertIs(payload[0]["runs"][1]["has_rewards"], False)
+        doc_out, _ = self._run_cli("doctor", unscored_json, "--json")
+        self.assertEqual(json.loads(doc_out)["errors"], [])
+
+        chk_out, chk_err = self._run_cli("check", unscored_json, code=2)
+        chk_rows = json.loads(chk_out)
+        self.assertIs(chk_rows[0]["scored"], False)
+        self.assertIsNone(chk_rows[0]["delta"])
+        self.assertIs(chk_rows[0]["regression"], False)
+        self.assertEqual(chk_rows[0]["status"], "unscored")
+        self.assertIn("missing rewards", chk_err.lower())
+
+        diff_out, _ = self._run_cli("diff", unscored_json, "--failures-only", "--json")
+        diff_data = json.loads(diff_out)
+        self.assertEqual(diff_data["summary"]["shown"], 1)
+        self.assertEqual(diff_data["summary"]["unscored"], 1)
+        self.assertEqual(diff_data["summary"]["lower_returns"], 0)
+        self.assertIsNone(diff_data["summary"]["mean_delta"])
+        self.assertIs(diff_data["episodes"][0]["scored"], False)
+        self.assertGreater(diff_data["episodes"][0]["observations"][0]["peak"], 0)
+
+        text_out, _ = self._run_cli("diff", unscored_json, "--failures-only")
+        self.assertIn("unscored", text_out)
+
+        # Now import CSVs with an explicit --reward column whose measured values are all 0.0
+        moving_z = self.root / "moving_zero.csv"
+        stationary_z = self.root / "stationary_zero.csv"
+        moving_z.write_text(
+            "t,q_0,u_0,r\n0.0,0.0,1.0,0.0\n0.1,1.0,1.0,0.0\n0.2,2.0,1.0,0.0\n",
+            encoding="utf-8",
+        )
+        stationary_z.write_text(
+            "t,q_0,u_0,r\n0.0,0.0,0.0,0.0\n0.1,0.0,0.0,0.0\n0.2,0.0,0.0,0.0\n",
+            encoding="utf-8",
+        )
+        run_zero, _ = tabular(moving_z, time="t", state="q_0", action="u_0", reward="r")
+        self.assertIs(run_zero.has_rewards, True)
+        self.assertNotIn("has_rewards", run_zero.data("Recorded"))
+
+        zero_json = self.root / "zero_pair.json"
+        self._run_cli(
+            "tabular",
+            moving_z,
+            stationary_z,
+            "-o", zero_json,
+            "--time", "t",
+            "--state", "q_0",
+            "--action", "u_0",
+            "--reward", "r",
+        )
+        zero_payload = json.loads(zero_json.read_text(encoding="utf-8"))
+        self.assertNotIn("has_rewards", zero_payload[0]["runs"][0])
+        self.assertNotIn("has_rewards", zero_payload[0]["runs"][1])
+
+        chk_out, chk_err = self._run_cli("check", zero_json, code=0)
+        self.assertEqual(chk_err, "")
+        chk_rows = json.loads(chk_out)
+        self.assertIs(chk_rows[0]["scored"], True)
+        self.assertEqual(chk_rows[0]["delta"], 0.0)
+        self.assertEqual(chk_rows[0]["status"], "pass")
+
+        diff_out, _ = self._run_cli("diff", zero_json, "--failures-only", "--stat", "--json")
+        diff_data = json.loads(diff_out)
+        self.assertEqual(diff_data["summary"]["shown"], 0)
+        self.assertEqual(diff_data["summary"]["unscored"], 0)
+
+    @unittest.skipUnless(importlib.util.find_spec("pyarrow"), "logs extra")
+    def test_parquet_missing_rewards_vs_measured_zero(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        no_r = self.root / "no_reward.parquet"
+        zero_r = self.root / "zero_reward.parquet"
+        pq.write_table(
+            pa.table({"t": [0.0, 0.1, 0.2], "q": [0.0, 1.0, 2.0], "u": [1.0, 1.0, 1.0]}),
+            no_r,
+        )
+        pq.write_table(
+            pa.table({"t": [0.0, 0.1, 0.2], "q": [0.0, 1.0, 2.0], "u": [1.0, 1.0, 1.0], "r": [0.0, 0.0, 0.0]}),
+            zero_r,
+        )
+        run_missing, _ = parquet_log(no_r, time="t", state="q", action="u")
+        run_zero, _ = parquet_log(zero_r, time="t", state="q", action="u", reward="r")
+        self.assertIs(run_missing.has_rewards, False)
+        self.assertIs(run_missing.data("Recorded")["has_rewards"], False)
+        self.assertIs(run_zero.has_rewards, True)
+        self.assertNotIn("has_rewards", run_zero.data("Recorded"))
 
         # Boundary values 1e-5 and 60.0 are accepted.
         tiny_ok = self.root / "tiny_ok.csv"

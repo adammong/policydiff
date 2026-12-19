@@ -558,6 +558,16 @@ def _check_episode(ep, prefix=""):
                         None,
                     )
                 )
+            if "has_rewards" in run and not isinstance(run["has_rewards"], bool):
+                issues.append(
+                    Issue(
+                        "invalid_has_rewards",
+                        "error",
+                        f"{rloc}.has_rewards",
+                        f"Expected boolean has_rewards, got {run['has_rewards']!r}",
+                        None,
+                    )
+                )
             frames = run.get("frames")
             if not isinstance(frames, list):
                 issues.append(
@@ -1157,6 +1167,17 @@ def check_pair(a, b):
         issues.extend(_check_pair_compat(a, b, prefix=""))
         return issues
     return _check_pair_lists(a, b, check_items=True)
+
+
+def episode_has_rewards(ep):
+    """Return False if any run in the episode marks rewards as unavailable."""
+    runs = ep.get("runs") if isinstance(ep, dict) else None
+    if not isinstance(runs, list):
+        return True
+    return all(
+        not (isinstance(run, dict) and run.get("has_rewards") is False)
+        for run in runs
+    )
 
 
 def validate(ep):
