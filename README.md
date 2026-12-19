@@ -4,6 +4,8 @@
 
 Compare two robot policies on the same task. Replay recordings side by side, find where their actions diverge, and flag regressions in CI.
 
+**[Try it in your browser →](https://adammong.github.io/policydiff/)**
+
 ## Quickstart
 
 Run the bundled demo with Python 3.10+ in a virtual environment. You won’t need a simulator or model weights.
