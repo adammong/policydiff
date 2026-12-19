@@ -40,6 +40,13 @@ import {
   type Episode,
   type EpisodeFlag,
 } from "./data";
+import {
+  computeWarp,
+  milestonePairs,
+  tlIndex,
+  type SyncMode,
+  type Warp,
+} from "./sync";
 import { Hopper } from "./Hopper";
 import "./style.css";
 
@@ -197,15 +204,26 @@ function ExtraChart({
   ep,
   field,
   frame,
+  rows,
+  warp,
   seek,
   loopRange,
   loopActive,
   remove,
-}: ChartProps & { ep: Episode; field: Field; remove: () => void }) {
+}: ChartProps & {
+  ep: Episode;
+  field: Field;
+  rows: [number, number];
+  warp: Warp | null;
+  remove: () => void;
+}) {
   const { name, col, unit } = field;
-  const data = useMemo(() => series(ep, col), [ep, col]);
-  const a = ep.runs[0].frames[frame]?.[col];
-  const b = ep.runs[1].frames[frame]?.[col];
+  const data = useMemo(
+    () => series(ep, col, warp?.rows ?? null),
+    [ep, col, warp],
+  );
+  const a = ep.runs[0].frames[rows[0]]?.[col];
+  const b = ep.runs[1].frames[rows[1]]?.[col];
   const shared = a !== undefined && b !== undefined;
   return (
     <>
@@ -239,10 +257,12 @@ function ExtraChart({
 function Divergence({
   ep,
   field,
+  warp,
   seek,
 }: {
   ep: Episode;
   field: Field;
+  warp: Warp | null;
   seek: ChartProps["seek"];
 }) {
   const [limit, setLimit] = useState("0.1");
@@ -250,8 +270,11 @@ function Divergence({
   const valid =
     limit !== "" && duration !== "" && +limit >= 0 && +duration >= 0;
   const onset = useMemo(
-    () => (valid ? firstDivergence(ep, field.col, +limit, +duration) : null),
-    [ep, field, limit, duration, valid],
+    () =>
+      valid
+        ? firstDivergence(ep, field.col, +limit, +duration, warp?.rows ?? null)
+        : null,
+    [ep, field, limit, duration, valid, warp],
   );
   return (
     <details className="divergence">
@@ -287,7 +310,9 @@ function Divergence({
           </small>
         ) : (
           <button className="box" onClick={() => seek(onset)}>
-            Jump to {format(onset * ep.dt)} s
+            {warp
+              ? `Jump to A ${format(warp.rows[0][onset] * ep.dt, 2)} s · B ${format(warp.rows[1][onset] * ep.dt, 2)} s`
+              : `Jump to ${format(onset * ep.dt)} s`}
           </button>
         )}
       </div>
@@ -495,16 +520,35 @@ function App() {
   const [extra, setExtra] = useState<number[]>(initial.extra);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>(initial.bookmarks);
   const [notice, setNotice] = useState<string | null>(initial.warning);
-  const primary = useMemo(() => series(ep, col), [ep, col]);
+  const [sync, setSync] = useState<SyncMode>("time");
+  const msInfo = useMemo(
+    () => (ep.signals ? milestonePairs(ep) : null),
+    [ep],
+  );
+  const hasMilestones = !!msInfo?.pairs.length;
+  const warp = useMemo(
+    () => (ep.signals ? computeWarp(ep, sync) : null),
+    [ep, sync],
+  );
+  const primary = useMemo(
+    () => series(ep, col, warp?.rows ?? null),
+    [ep, col, warp],
+  );
   const { peak, end, sharedEnd, gap } = primary;
   const frame = Math.min(end, Math.max(0, position ?? peak));
-  const rawFrames = ep.runs.map((r) => r.frames[frame]);
-  const ended = ep.runs.map((r) => frame >= r.frames.length);
+  // Rows of A and B at this timeline index. In raw time a row past a run's
+  // last frame means that run has ended.
+  const rowA = warp ? warp.rows[0][frame] : frame;
+  const rowB = warp ? warp.rows[1][frame] : frame;
+  const rows: [number, number] = [rowA, rowB];
+  const rawFrames = ep.runs.map((r, i) => r.frames[rows[i]]);
+  const ended = rawFrames.map((f) => f === undefined);
   const hopperFrames = ep.runs.map(
-    (r) => r.frames[Math.min(frame, r.frames.length - 1)],
+    (r, i) => r.frames[Math.min(rows[i], r.frames.length - 1)],
   );
   const values = rawFrames.map((f) => (f ? f[col] : undefined));
-  const shared = frame <= sharedEnd && values[0] !== undefined && values[1] !== undefined;
+  const shared =
+    frame <= sharedEnd && values[0] !== undefined && values[1] !== undefined;
   const frameRef = useRef(frame);
   frameRef.current = frame;
   const parsedLoopStart = parseFrameBound(loopStartInput);
@@ -556,6 +600,25 @@ function App() {
     play(false);
     setPosition(Math.min(end, Math.max(0, n)));
   }
+  function changeSync(next: SyncMode) {
+    play(false);
+    if (next === "milestone" && !hasMilestones) return;
+    const nextWarp = ep.signals ? computeWarp(ep, next) : null;
+    setSync(next);
+    if (nextWarp) {
+      const anchor =
+        next === "milestone"
+          ? nextWarp.anchors?.find(
+              (a) => a.label !== "Start" && a.rows[0] === rowA,
+            )
+          : undefined;
+      setPosition(anchor ? anchor.index : tlIndex(nextWarp.rows[0], rowA));
+    } else {
+      const rawEnd =
+        Math.min(ep.runs[0].frames.length, ep.runs[1].frames.length) - 1;
+      setPosition(Math.min(rowA, Math.max(0, rawEnd)));
+    }
+  }
   function selectSignal(i: number) {
     seek(frame);
     setExtra(extra.map((j) => (j === i ? signal : j)));
@@ -574,10 +637,33 @@ function App() {
       clearLoop();
     }
   }
+  // Keep the current alignment on the next episode when it is available there.
+  function syncFor(nextEp: Episode): SyncMode {
+    return nextEp.signals &&
+      (sync !== "milestone" || milestonePairs(nextEp).pairs.length > 0)
+      ? sync
+      : "time";
+  }
+  // Map a raw row of one run onto the timeline of the given alignment.
+  function timelineIndex(
+    nextEp: Episode,
+    nextSync: SyncMode,
+    run: number,
+    row: number,
+    label?: string,
+  ) {
+    const nextWarp = nextEp.signals ? computeWarp(nextEp, nextSync) : null;
+    if (!nextWarp) return Math.min(playbackEnd(nextEp), Math.max(0, row));
+    const anchor =
+      label && nextSync === "milestone"
+        ? nextWarp.anchors?.find((a) => a.label === label)
+        : undefined;
+    return anchor ? anchor.index : tlIndex(nextWarp.rows[run], row);
+  }
   function jumpToFlag(i: number, flag: EpisodeFlag) {
     const target = episodes[i];
     resetLoopFor(target);
-    const targetEnd = playbackEnd(target);
+    const nextSync = syncFor(target);
     const targetFields = channels(target);
     const sigIdx = Math.min(
       Math.max(0, flag.signalIndex),
@@ -585,14 +671,16 @@ function App() {
     );
     setExtra([]);
     setIndex(i);
+    setSync(nextSync);
     setSignal(sigIdx);
-    setPosition(Math.min(targetEnd, Math.max(0, flag.frame)));
+    setPosition(timelineIndex(target, nextSync, 0, flag.frame));
     play(false);
     setOverlay(false);
   }
   function choose(i: number) {
     const target = episodes[i];
     resetLoopFor(target);
+    const nextSync = syncFor(target);
     const close = firstClose(target);
     const targetAnalysis = analyses[i];
     const behavioral = targetAnalysis.flags.find(
@@ -605,8 +693,11 @@ function App() {
     if (close) {
       setExtra([]);
       setIndex(i);
+      setSync(nextSync);
       setSignal(close.column - 1);
-      setPosition(close.row);
+      setPosition(
+        timelineIndex(target, nextSync, close.run, close.row, close.label),
+      );
       play(false);
       setOverlay(false);
       return;
@@ -622,6 +713,7 @@ function App() {
     }
     setExtra([]);
     setIndex(i);
+    setSync(nextSync);
     setSignal(0);
     setPosition(null);
     play(false);
@@ -632,7 +724,8 @@ function App() {
       id: makeBookmarkId(),
       seed: ep.seed,
       signal: name,
-      frame,
+      // Bookmarks and links store A's raw row so they survive alignment changes.
+      frame: rowA,
       note,
     };
     if (ep.task) entry.task = ep.task;
@@ -659,22 +752,25 @@ function App() {
     if (targetFrame !== b.frame) {
       warnings.push(`frame clamped to ${targetFrame}`);
     }
+    const nextSync = syncFor(targetEp);
     if (targetIdx !== index) {
+      resetLoopFor(targetEp);
       setIndex(targetIdx);
+      setSync(nextSync);
       setExtra([]);
       setOverlay(false);
     } else {
       setExtra((prev) => prev.filter((j) => j !== targetSignal));
     }
     setSignal(targetSignal);
-    setPosition(targetFrame);
+    setPosition(timelineIndex(targetEp, nextSync, 0, targetFrame));
     setNotice(warnings.length ? `Bookmark adjusted: ${warnings.join(" · ")}.` : null);
   }
   function deleteBookmark(id: string) {
     setBookmarks((prev) => prev.filter((b) => b.id !== id));
   }
   useEffect(() => {
-    const nextHash = serializeFragment(ep, signal, extra, frame, bookmarks);
+    const nextHash = serializeFragment(ep, signal, extra, rowA, bookmarks);
     if (window.location.hash !== nextHash) {
       try {
         history.replaceState(null, "", nextHash);
@@ -682,12 +778,13 @@ function App() {
         // Ignore restricted history API contexts.
       }
     }
-  }, [ep, signal, extra, frame, bookmarks]);
+  }, [ep, signal, extra, rowA, bookmarks]);
   useEffect(() => {
     function onHashChange() {
       const parsed = parseFragment(window.location.hash, episodes, defaultState);
       play(false);
       setOverlay(false);
+      setSync("time");
       setIndex(parsed.index);
       setSignal(parsed.signal);
       setExtra(parsed.extra);
@@ -757,11 +854,13 @@ function App() {
     window.addEventListener("keydown", press);
     return () => window.removeEventListener("keydown", press);
   });
-  const shorter = ep.runs.find(
-    (r) =>
-      r.frames.length === sharedEnd + 1 &&
-      ep.runs.some((s) => s.frames.length > sharedEnd + 1),
-  );
+  const shorter = warp
+    ? null
+    : ep.runs.find(
+        (r) =>
+          r.frames.length === sharedEnd + 1 &&
+          ep.runs.some((s) => s.frames.length > sharedEnd + 1),
+      );
   return (
     <div className="viewer">
       <header className="flex items-center gap-3">
@@ -925,7 +1024,7 @@ function App() {
                 onChange={(e) => {
                   const event = ep.gripperEvents![Number(e.target.value)];
                   selectSignal(event.column - 1);
-                  seek(event.row);
+                  seek(warp ? tlIndex(warp.rows[event.run], event.row) : event.row);
                 }}
               >
                 <option disabled value="">
@@ -939,6 +1038,30 @@ function App() {
                 ))}
               </select>
             ) : null}
+            {ep.signals && (
+              <select
+                className="sync"
+                aria-label="Alignment"
+                title={warp?.description ?? "Compare runs on raw wall-clock time"}
+                value={sync}
+                onChange={(e) => changeSync(e.target.value as SyncMode)}
+              >
+                <option value="time">Raw time</option>
+                <option value="start">Motion start</option>
+                <option
+                  value="milestone"
+                  disabled={!hasMilestones}
+                  title={
+                    hasMilestones
+                      ? `Align on paired ${msInfo!.signalName} milestones`
+                      : "No paired gripper or milestone events found"
+                  }
+                >
+                  Milestones{!hasMilestones ? " (none)" : ""}
+                </option>
+                <option value="phase">Phase (DTW)</option>
+              </select>
+            )}
             <div className="ml-auto" />
             {document.getElementById("root")?.hasAttribute("data-classic") && (
               <a href="/classic" aria-label="Classic viewer">
@@ -1092,6 +1215,7 @@ function App() {
                   const isEnded = ended[i];
                   const endedAt = format((r.frames.length - 1) * ep.dt, 2);
                   const image: unknown = row ? row.at(-1) : undefined;
+                  const waitLabel = warp?.wait?.[i][frame];
                   return (
                     <figure
                       key={i}
@@ -1106,6 +1230,10 @@ function App() {
                         {isEnded ? (
                           <span className="ended-badge ml-auto">
                             Ended at {endedAt} s
+                          </span>
+                        ) : warp ? (
+                          <span className="clock ml-auto font-mono">
+                            {format(rows[i] * ep.dt, 2)} s
                           </span>
                         ) : (
                           <small className="ml-auto">
@@ -1138,7 +1266,8 @@ function App() {
                         {isEnded
                           ? "—"
                           : ep.signals
-                            ? format(val!)
+                            ? format(val!) +
+                              (waitLabel ? ` · Waiting at ${waitLabel}` : "")
                             : format(row![1]) + " m"}
                       </code>
                     </figure>
@@ -1167,9 +1296,16 @@ function App() {
                 >
                   <SkipForward />
                 </button>
-                <code className="ml-1">
-                  {time(frame)} s<span className="wide"> / {time(end)} s</span>
-                </code>
+                {warp ? (
+                  <code className="ml-1 clocks" aria-label="Aligned clocks">
+                    A: {format(rowA * ep.dt, 2)} s · B:{" "}
+                    {format(rowB * ep.dt, 2)} s
+                  </code>
+                ) : (
+                  <code className="ml-1">
+                    {time(frame)} s<span className="wide"> / {time(end)} s</span>
+                  </code>
+                )}
                 <select
                   className="ml-auto"
                   aria-label="Playback speed"
@@ -1316,18 +1452,28 @@ function App() {
                     ep={ep}
                     field={fields[i]}
                     frame={frame}
+                    rows={rows}
+                    warp={warp}
                     seek={seek}
                     loopRange={loopRange}
                     loopActive={loopActive}
                     remove={() => setExtra(extra.filter((j) => j !== i))}
                   />
                 ))}
-                <div className="flex justify-between mt-1">
-                  {[0, 1, 2, 3, 4].map((i) => (
-                    <small className="font-mono" key={i}>
-                      {format((i * end * ep.dt) / 4, 2)} s
-                    </small>
-                  ))}
+                <div className="flex justify-between mt-1 ticks">
+                  {[0, 1, 2, 3, 4].map((i) => {
+                    const t = Math.round((i * end) / 4);
+                    return (
+                      <small
+                        className={"font-mono" + (i % 2 ? " mid-tick" : "")}
+                        key={i}
+                      >
+                        {warp
+                          ? `${format(warp.rows[0][t] * ep.dt, 2)}/${format(warp.rows[1][t] * ep.dt, 2)} s`
+                          : `${format((i * end * ep.dt) / 4, 2)} s`}
+                      </small>
+                    );
+                  })}
                 </div>
                 <div className="flex flex-wrap items-start justify-between gap-2 mt-3">
                   <select
@@ -1359,13 +1505,22 @@ function App() {
                     onJump={jumpToBookmark}
                     onDelete={deleteBookmark}
                   />
-                  <Divergence ep={ep} field={fields[signal]} seek={seek} />
+                  <Divergence
+                    ep={ep}
+                    field={fields[signal]}
+                    warp={warp}
+                    seek={seek}
+                  />
                 </div>
               </section>
             </div>
             {inspect && (
               <div className="inspector">
-                <b>Frame {frame}</b>
+                <b>
+                  {warp
+                    ? `Aligned ${frame} · A ${rowA} · B ${rowB}`
+                    : `Frame ${frame}`}
+                </b>
                 <table>
                   <thead>
                     <tr>
@@ -1402,15 +1557,27 @@ function App() {
             )}
           </div>
           <footer>
-            {shorter && (
-              <b>
-                {shorter.name} ended at {format(sharedEnd * ep.dt, 2)} s
-                (shared samples 0–{sharedEnd}).{" "}
-              </b>
+            {warp ? (
+              <>
+                <b>{warp.label}. </b>
+                Peak {name.toLowerCase()} gap over {end + 1} matched samples was{" "}
+                {format(gap)}
+                {unit && " " + unit} at A {format(warp.rows[0][peak] * ep.dt, 2)}{" "}
+                s · B {format(warp.rows[1][peak] * ep.dt, 2)} s.
+              </>
+            ) : (
+              <>
+              {shorter && (
+                <b>
+                  {shorter.name} ended at {format(sharedEnd * ep.dt, 2)} s
+                  (shared samples 0–{sharedEnd}).{" "}
+                </b>
+              )}
+              Peak {name.toLowerCase()} gap was {format(gap)}
+              {unit && " " + unit} at {time(peak)} s
+              {shorter ? " (over shared samples)." : "."}
+              </>
             )}
-            Peak {name.toLowerCase()} gap was {format(gap)}
-            {unit && " " + unit} at {time(peak)} s
-            {shorter ? " (over shared samples)." : "."}
           </footer>
         </div>
       </div>
