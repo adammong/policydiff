@@ -87,7 +87,9 @@ def verify_site(site_dir):
                     page.on("pageerror", lambda err: page_errors.append(str(err)))
                     page.on(
                         "console",
-                        lambda msg: console_errors.append(msg.text)
+                        lambda msg: console_errors.append(
+                            f"{msg.text} ({msg.location.get('url', '')})"
+                        )
                         if msg.type == "error"
                         else None,
                     )
