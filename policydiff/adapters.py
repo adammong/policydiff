@@ -3352,4 +3352,10 @@ def torchscript_runner(path, *, allow_torchscript=False, dtype=None):
     return TorchScriptRunner(path, allow_torchscript=allow_torchscript, dtype=dtype)
 
 
+from .maniskill import (  # noqa: E402, F401
+    maniskill_attach_model,
+    maniskill_sample,
+    record_maniskill,
+    record_maniskill_batch,
+)
 from .tabular import csv_log, parquet_log, resample_samples, tabular  # noqa: E402, F401
