@@ -152,6 +152,7 @@ ros2 run policydiff_ros record \
 
 - **Field-spec syntax**. `--state` and `--action` are repeatable and reuse the same `topic` / `topic:field` syntax as [`ros2_mcap_topics`](#ros-2-mcap-topics) (for example `/joint_states:position`, `/odom:pose.position`, `/tf:ee_link.translation`, `/wrench:force`, `/cmd:data[0:2]`). Optional `--reward` records a scalar reward topic (such as `std_msgs/msg/Float64` or `Float32`, or a single-element `topic:field` spec).
 - **Topic discovery and clock**. Message types are discovered automatically from the ROS graph (or supplied upfront via repeatable `--topic-type /topic=pkg/msg/Type`). Incoming messages are merged onto a fixed `1 / --rate` timer using latest-value hold; recording starts emitting frames once every state and action topic has published at least one valid message.
+- **QoS**. Subscriptions default to `--qos-reliability best_effort`, which receives from both reliable and best-effort publishers (many camera and IMU drivers publish best-effort). Pass `--qos-reliability reliable` to require reliable delivery, and `--qos-depth N` to change the queue depth.
 - **Start/stop services**. Pass `--no-autostart` (or `--wait-for-service`) to idle until triggered over `std_srvs/srv/Trigger`:
 
 ```bash
