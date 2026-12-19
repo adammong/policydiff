@@ -133,3 +133,297 @@ export function firstDivergence(
   }
   return null;
 }
+
+export type Bookmark = {
+  id: string;
+  task?: string;
+  seed: number;
+  signal: string;
+  frame: number;
+  note: string;
+};
+
+export type ReplayState = {
+  index: number;
+  signal: number;
+  extra: number[];
+  frame: number | null;
+  bookmarks: Bookmark[];
+  warning: string | null;
+};
+
+export const episodeKey = (ep: Pick<Episode, "task" | "seed">) =>
+  `${encodeURIComponent(ep.task ?? "")}:${ep.seed}`;
+
+// Last replayable frame: playback spans the longer run.
+export function playbackEnd(ep: Episode) {
+  return Math.max(
+    0,
+    Math.max(ep.runs[0].frames.length, ep.runs[1].frames.length) - 1,
+  );
+}
+
+export function findEpisodeIndex(
+  episodes: Episode[],
+  task: string | undefined,
+  seed: number,
+) {
+  const targetTask = task ?? "";
+  const exact = episodes.findIndex(
+    (e) => (e.task ?? "") === targetTask && e.seed === seed,
+  );
+  if (exact !== -1 || task !== undefined) return exact;
+  const bySeed = episodes.reduce<number[]>(
+    (acc, e, i) => (e.seed === seed ? [...acc, i] : acc),
+    [],
+  );
+  return bySeed.length === 1 ? bySeed[0] : -1;
+}
+
+export function findSignalIndex(
+  fields: ReturnType<typeof channels>,
+  raw: string,
+) {
+  const byName = fields.findIndex((f) => f.name === raw);
+  if (byName !== -1) return byName;
+  if (/^\d+$/.test(raw)) {
+    const idx = Number(raw);
+    if (Number.isInteger(idx) && idx >= 0 && idx < fields.length) return idx;
+  }
+  return -1;
+}
+
+function parseBookmarkEntry(raw: unknown, fallbackIndex: number): Bookmark | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const item = raw as Record<string, unknown>;
+  if (typeof item.seed !== "number" || !Number.isInteger(item.seed)) return null;
+  if (typeof item.signal !== "string" || !item.signal.trim()) return null;
+  if (
+    typeof item.frame !== "number" ||
+    !Number.isInteger(item.frame) ||
+    item.frame < 0
+  )
+    return null;
+  if (item.task !== undefined && typeof item.task !== "string") return null;
+  if (item.note !== undefined && typeof item.note !== "string") return null;
+  if (
+    item.id !== undefined &&
+    (typeof item.id !== "string" || !item.id.trim())
+  )
+    return null;
+  const entry: Bookmark = {
+    id:
+      typeof item.id === "string"
+        ? item.id
+        : `bm-${item.seed}-${item.frame}-${fallbackIndex}`,
+    seed: item.seed,
+    signal: item.signal.trim(),
+    frame: item.frame,
+    note: item.note ?? "",
+  };
+  if (item.task) entry.task = item.task;
+  return entry;
+}
+
+const KNOWN_PARAMS = new Set([
+  "task",
+  "seed",
+  "signal",
+  "extra",
+  "frame",
+  "bookmarks",
+]);
+
+export function parseFragment(
+  rawHash: string,
+  episodes: Episode[],
+  defaultFor: (ep: Episode) => { signal: number; frame: number | null },
+): ReplayState {
+  const fallback = defaultFor(episodes[0]);
+  const clean = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
+  if (!clean) {
+    return {
+      index: 0,
+      signal: fallback.signal,
+      extra: [],
+      frame: fallback.frame,
+      bookmarks: [],
+      warning: null,
+    };
+  }
+
+  const issues: string[] = [];
+  let params: URLSearchParams;
+  try {
+    params = new URLSearchParams(clean);
+  } catch {
+    return {
+      index: 0,
+      signal: fallback.signal,
+      extra: [],
+      frame: fallback.frame,
+      bookmarks: [],
+      warning: "Link could not be read; showing default view.",
+    };
+  }
+
+  const hasKnownKey = [...params.keys()].some((k) => KNOWN_PARAMS.has(k));
+  if (!hasKnownKey) {
+    return {
+      index: 0,
+      signal: fallback.signal,
+      extra: [],
+      frame: fallback.frame,
+      bookmarks: [],
+      warning: "Unrecognized link; showing default view.",
+    };
+  }
+
+  let index = 0;
+  const rawTask = params.get("task");
+  const rawSeed = params.get("seed");
+  if (rawSeed !== null) {
+    if (/^-?\d+$/.test(rawSeed.trim())) {
+      const seed = Number(rawSeed.trim());
+      const found = findEpisodeIndex(episodes, rawTask ?? undefined, seed);
+      if (found !== -1) index = found;
+      else issues.push("episode not found");
+    } else {
+      issues.push("invalid seed");
+    }
+  } else if (rawTask !== null) {
+    const found = episodes.findIndex((e) => (e.task ?? "") === rawTask);
+    if (found !== -1) index = found;
+    else issues.push("task not found");
+  }
+
+  const ep = episodes[index];
+  const fields = channels(ep);
+  const def = defaultFor(ep);
+  const end = playbackEnd(ep);
+
+  let signal = Math.min(Math.max(0, def.signal), fields.length - 1);
+  const rawSignal = params.get("signal");
+  if (rawSignal !== null && rawSignal !== "") {
+    const found = findSignalIndex(fields, rawSignal);
+    if (found !== -1) signal = found;
+    else issues.push("signal reset to default");
+  }
+
+  const extra: number[] = [];
+  let skippedExtra = 0;
+  for (const rawExtra of params.getAll("extra")) {
+    const found = findSignalIndex(fields, rawExtra);
+    if (found === -1) skippedExtra++;
+    else if (found !== signal && !extra.includes(found)) extra.push(found);
+  }
+  if (skippedExtra > 0) {
+    issues.push(
+      `skipped ${skippedExtra} unavailable signal${skippedExtra === 1 ? "" : "s"}`,
+    );
+  }
+
+  let frame: number | null = def.frame;
+  const rawFrame = params.get("frame");
+  if (rawFrame !== null && rawFrame !== "") {
+    const parsed = Number(rawFrame.trim());
+    if (!Number.isFinite(parsed)) {
+      issues.push("invalid frame");
+    } else {
+      const rounded = Math.round(parsed);
+      if (rounded < 0 || rounded > end) {
+        frame = Math.min(end, Math.max(0, rounded));
+        issues.push(`frame clamped to ${frame}`);
+      } else {
+        frame = rounded;
+      }
+    }
+  }
+
+  const bookmarks: Bookmark[] = [];
+  const rawBookmarks = params.get("bookmarks");
+  if (rawBookmarks !== null && rawBookmarks !== "") {
+    try {
+      const decoded: unknown = JSON.parse(rawBookmarks);
+      if (!Array.isArray(decoded)) {
+        issues.push("ignored invalid bookmarks");
+      } else {
+        let skipped = 0;
+        const seen = new Set<string>();
+        decoded.forEach((item, i) => {
+          const entry = parseBookmarkEntry(item, i);
+          if (!entry || seen.has(entry.id)) {
+            skipped++;
+            return;
+          }
+          seen.add(entry.id);
+          bookmarks.push(entry);
+        });
+        if (skipped > 0) {
+          issues.push(
+            `skipped ${skipped} invalid bookmark${skipped === 1 ? "" : "s"}`,
+          );
+        }
+      }
+    } catch {
+      issues.push("ignored invalid bookmarks");
+    }
+  }
+
+  return {
+    index,
+    signal,
+    extra,
+    frame,
+    bookmarks,
+    warning: issues.length ? `Link adjusted: ${issues.join(" · ")}.` : null,
+  };
+}
+
+export function serializeFragment(
+  ep: Episode,
+  signal: number,
+  extra: number[],
+  frame: number,
+  bookmarks: Bookmark[],
+): string {
+  const fields = channels(ep);
+  const params = new URLSearchParams();
+  if (ep.task) params.set("task", ep.task);
+  params.set("seed", String(ep.seed));
+  const primary = fields[signal];
+  if (primary) params.set("signal", primary.name);
+  for (const idx of extra) {
+    const field = fields[idx];
+    if (field && idx !== signal) params.append("extra", field.name);
+  }
+  params.set("frame", String(frame));
+  if (bookmarks.length > 0) {
+    params.set(
+      "bookmarks",
+      JSON.stringify(
+        bookmarks.map((b) => {
+          const entry: Bookmark = {
+            id: b.id,
+            seed: b.seed,
+            signal: b.signal,
+            frame: b.frame,
+            note: b.note,
+          };
+          if (b.task) entry.task = b.task;
+          return entry;
+        }),
+      ),
+    );
+  }
+  return "#" + params.toString();
+}
+
+export function bookmarkFragment(b: Bookmark): string {
+  const params = new URLSearchParams();
+  if (b.task) params.set("task", b.task);
+  params.set("seed", String(b.seed));
+  params.set("signal", b.signal);
+  params.set("frame", String(b.frame));
+  return "#" + params.toString();
+}

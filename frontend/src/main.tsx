@@ -1,10 +1,14 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import {
+  AlertTriangle,
   ArrowRight,
   ArrowUp,
+  Bookmark as BookmarkIcon,
+  Check,
   GitCompare,
   Layers,
+  Link2,
   PanelRight,
   Play,
   Pause,
@@ -15,13 +19,21 @@ import {
   LocateFixed,
 } from "lucide-react";
 import {
+  bookmarkFragment,
   change,
   channels,
   colors,
+  episodeKey,
+  findEpisodeIndex,
+  findSignalIndex,
   format,
   firstDivergence,
+  parseFragment,
+  serializeFragment,
   series,
+  playbackEnd,
   signed,
+  type Bookmark,
   type Episode,
 } from "./data";
 import { Hopper } from "./Hopper";
@@ -37,6 +49,49 @@ const label = (ep: Episode) =>
 
 function firstClose(ep: Episode) {
   return ep.gripperEvents?.find((event) => event.label === "Close 1");
+}
+
+function defaultState(ep: Episode) {
+  const close = firstClose(ep);
+  return {
+    signal: (close?.column ?? 1) - 1,
+    frame: close?.row ?? null,
+  };
+}
+
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to execCommand on restricted origins such as file://.
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.readOnly = true;
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    area.style.pointerEvents = "none";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function makeBookmarkId() {
+  return (
+    "bm-" +
+    Date.now().toString(36) +
+    "-" +
+    Math.random().toString(36).slice(2, 6)
+  );
 }
 
 type ChartProps = { frame: number; seek: (n: number) => void };
@@ -197,24 +252,160 @@ function Divergence({
   );
 }
 
+function Bookmarks({
+  ep,
+  field,
+  frame,
+  bookmarks,
+  onAdd,
+  onJump,
+  onDelete,
+}: {
+  ep: Episode;
+  field: Field;
+  frame: number;
+  bookmarks: Bookmark[];
+  onAdd: (note: string) => void;
+  onJump: (bookmark: Bookmark) => void;
+  onDelete: (id: string) => void;
+}) {
+  const [note, setNote] = useState("");
+  const [copied, setCopied] = useState<string | null>(null);
+  const timer = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    };
+  }, []);
+  function flashCopied(key: string) {
+    setCopied(key);
+    if (timer.current !== null) window.clearTimeout(timer.current);
+    timer.current = window.setTimeout(() => setCopied(null), 1800);
+  }
+  async function handleCopy(key: string, text: string) {
+    const ok = await copyText(text);
+    flashCopied(ok ? key : "fail:" + key);
+  }
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    onAdd(note.trim());
+    setNote("");
+  }
+  const baseUrl = window.location.href.split("#")[0];
+  return (
+    <details className="bookmarks">
+      <summary>
+        Bookmarks{bookmarks.length > 0 ? ` (${bookmarks.length})` : ""}
+      </summary>
+      <div className="mt-2">
+        <form className="bookmark-form flex flex-wrap items-center gap-2" onSubmit={submit}>
+          <input
+            aria-label="Bookmark note"
+            type="text"
+            placeholder={`Note at ${format(frame * ep.dt, 2)} s`}
+            maxLength={240}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+          />
+          <button type="submit" className="box">
+            <BookmarkIcon />
+            Add bookmark
+          </button>
+          <button
+            type="button"
+            className="box"
+            onClick={() => handleCopy("current", window.location.href)}
+          >
+            {copied === "current" ? <Check /> : <Link2 />}
+            {copied === "current"
+              ? "Copied"
+              : copied === "fail:current"
+                ? "Copy failed"
+                : "Copy link"}
+          </button>
+        </form>
+        {bookmarks.length === 0 ? (
+          <small className="block mt-2">
+            No bookmarks yet for {label(ep)} · {field.name}.
+          </small>
+        ) : (
+          <ul className="bookmark-list mt-2">
+            {bookmarks.map((b) => {
+              const targetIdx = findEpisodeIndex(episodes, b.task, b.seed);
+              const targetEp = targetIdx !== -1 ? episodes[targetIdx] : null;
+              const targetLabel = targetEp
+                ? label(targetEp)
+                : (b.task ? b.task + " · " : "") + "Seed " + b.seed;
+              const stamp = targetEp
+                ? format(Math.min(b.frame, playbackEnd(targetEp)) * targetEp.dt, 2) + " s"
+                : `frame ${b.frame}`;
+              return (
+                <li key={b.id} className="bookmark-item flex items-start gap-1">
+                  <button
+                    type="button"
+                    className="bookmark-jump flex-1 min-w-0"
+                    onClick={() => onJump(b)}
+                  >
+                    <span className="flex items-center gap-2 w-full min-w-0">
+                      <b className="truncate">
+                        {targetLabel} · {b.signal}
+                      </b>
+                      <code className="ml-auto shrink-0">{stamp}</code>
+                    </span>
+                    {b.note && <small className="bookmark-note">{b.note}</small>}
+                    {!targetEp && (
+                      <small className="bookmark-stale">Episode unavailable</small>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Copy link for ${b.signal} at ${stamp}`}
+                    title="Copy shareable link"
+                    onClick={() =>
+                      handleCopy(b.id, baseUrl + bookmarkFragment(b))
+                    }
+                  >
+                    {copied === b.id ? <Check /> : <Link2 />}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Delete bookmark ${b.signal} at ${stamp}`}
+                    title="Delete bookmark"
+                    onClick={() => onDelete(b.id)}
+                  >
+                    ×
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+    </details>
+  );
+}
+
 function App() {
-  const [index, setIndex] = useState(0);
+  const [initial] = useState(() =>
+    parseFragment(window.location.hash, episodes, defaultState),
+  );
+  const [index, setIndex] = useState(initial.index);
   const ep = episodes[index];
   const [inspect, setInspect] = useState(() => window.innerWidth > 960);
   const [overlay, setOverlay] = useState(false);
   const [reset, setReset] = useState(0);
-  const [signal, setSignal] = useState((firstClose(ep)?.column ?? 1) - 1);
-  const [position, setPosition] = useState<number | null>(
-    firstClose(ep)?.row ?? null,
-  );
+  const [signal, setSignal] = useState(initial.signal);
+  const [position, setPosition] = useState<number | null>(initial.frame);
   const [playing, play] = useState(false);
   const [speed, setSpeed] = useState(1);
   const fields = useMemo(() => channels(ep), [ep]);
   const { col, name, unit } = fields[signal];
-  const [extra, setExtra] = useState<number[]>([]);
+  const [extra, setExtra] = useState<number[]>(initial.extra);
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>(initial.bookmarks);
+  const [notice, setNotice] = useState<string | null>(initial.warning);
   const primary = useMemo(() => series(ep, col), [ep, col]);
   const { peak, end, sharedEnd, gap } = primary;
-  const frame = Math.min(end, position ?? peak);
+  const frame = Math.min(end, Math.max(0, position ?? peak));
   const rawFrames = ep.runs.map((r) => r.frames[frame]);
   const ended = ep.runs.map((r) => frame >= r.frames.length);
   const hopperFrames = ep.runs.map(
@@ -235,12 +426,83 @@ function App() {
   function choose(i: number) {
     setExtra([]);
     setIndex(i);
-    const close = firstClose(episodes[i]);
-    setSignal((close?.column ?? 1) - 1);
-    setPosition(close?.row ?? null);
+    const def = defaultState(episodes[i]);
+    setSignal(def.signal);
+    setPosition(def.frame);
     play(false);
     setOverlay(false);
   }
+  function addBookmark(note: string) {
+    const entry: Bookmark = {
+      id: makeBookmarkId(),
+      seed: ep.seed,
+      signal: name,
+      frame,
+      note,
+    };
+    if (ep.task) entry.task = ep.task;
+    setBookmarks((prev) => [...prev, entry]);
+  }
+  function jumpToBookmark(b: Bookmark) {
+    play(false);
+    const targetIdx = findEpisodeIndex(episodes, b.task, b.seed);
+    if (targetIdx === -1) {
+      setNotice("Bookmark episode is not available in this recording.");
+      return;
+    }
+    const targetEp = episodes[targetIdx];
+    const targetFields = channels(targetEp);
+    const targetEnd = playbackEnd(targetEp);
+    const def = defaultState(targetEp);
+    const warnings: string[] = [];
+    let targetSignal = findSignalIndex(targetFields, b.signal);
+    if (targetSignal === -1) {
+      targetSignal = Math.min(Math.max(0, def.signal), targetFields.length - 1);
+      warnings.push("signal unavailable, showing default");
+    }
+    const targetFrame = Math.min(targetEnd, Math.max(0, b.frame));
+    if (targetFrame !== b.frame) {
+      warnings.push(`frame clamped to ${targetFrame}`);
+    }
+    if (targetIdx !== index) {
+      setIndex(targetIdx);
+      setExtra([]);
+      setOverlay(false);
+    } else {
+      setExtra((prev) => prev.filter((j) => j !== targetSignal));
+    }
+    setSignal(targetSignal);
+    setPosition(targetFrame);
+    setNotice(warnings.length ? `Bookmark adjusted: ${warnings.join(" · ")}.` : null);
+  }
+  function deleteBookmark(id: string) {
+    setBookmarks((prev) => prev.filter((b) => b.id !== id));
+  }
+  useEffect(() => {
+    const nextHash = serializeFragment(ep, signal, extra, frame, bookmarks);
+    if (window.location.hash !== nextHash) {
+      try {
+        history.replaceState(null, "", nextHash);
+      } catch {
+        // Ignore restricted history API contexts.
+      }
+    }
+  }, [ep, signal, extra, frame, bookmarks]);
+  useEffect(() => {
+    function onHashChange() {
+      const parsed = parseFragment(window.location.hash, episodes, defaultState);
+      play(false);
+      setOverlay(false);
+      setIndex(parsed.index);
+      setSignal(parsed.signal);
+      setExtra(parsed.extra);
+      setPosition(parsed.frame);
+      setBookmarks(parsed.bookmarks);
+      setNotice(parsed.warning);
+    }
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
   function toggle() {
     if (!playing && frame === end) setPosition(0);
     play(!playing);
@@ -308,7 +570,7 @@ function App() {
             </small>
             {episodes.map((e, i) => (
               <button
-                key={i}
+                key={episodeKey(e)}
                 aria-pressed={i === index}
                 onClick={() => choose(i)}
               >
@@ -411,6 +673,19 @@ function App() {
               Inspect
             </button>
           </nav>
+          {notice && (
+            <div className="notice flex items-center gap-2" role="status">
+              <AlertTriangle size={14} />
+              <span className="flex-1 min-w-0">{notice}</span>
+              <button
+                type="button"
+                aria-label="Dismiss notice"
+                onClick={() => setNotice(null)}
+              >
+                ×
+              </button>
+            </div>
+          )}
           <div className="workspace flex-1">
             <div className="flex flex-col min-w-0 flex-1">
               <div
@@ -594,6 +869,15 @@ function App() {
                         ),
                     )}
                   </select>
+                  <Bookmarks
+                    ep={ep}
+                    field={fields[signal]}
+                    frame={frame}
+                    bookmarks={bookmarks}
+                    onAdd={addBookmark}
+                    onJump={jumpToBookmark}
+                    onDelete={deleteBookmark}
+                  />
                   <Divergence ep={ep} field={fields[signal]} seek={seek} />
                 </div>
               </section>
