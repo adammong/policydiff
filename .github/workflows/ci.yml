@@ -120,3 +120,57 @@ jobs:
         with:
           name: dist
           path: dist/
+
+  cpp-sdk:
+    name: C++17 SDK (CMake, validation, convert)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package with schema extra
+        run: python -m pip install '.[schema]'
+      - name: Build zero-dependency C++ SDK with CMake
+        run: |
+          cmake -S sdk/cpp -B /tmp/cpp-build-nozlib -DCMAKE_BUILD_TYPE=Release -DPOLICYDIFF_ENABLE_ZLIB=OFF
+          cmake --build /tmp/cpp-build-nozlib --config Release
+          /tmp/cpp-build-nozlib/policydiff_example /tmp/baseline.pdrec.jsonl baseline
+          /tmp/cpp-build-nozlib/policydiff_example /tmp/candidate.pdrec.jsonl candidate
+      - name: Build C++ SDK with zlib gzip support
+        run: |
+          if ! dpkg -s zlib1g-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y zlib1g-dev
+          fi
+          cmake -S sdk/cpp -B /tmp/cpp-build-zlib -DCMAKE_BUILD_TYPE=Release -DPOLICYDIFF_ENABLE_ZLIB=ON
+          cmake --build /tmp/cpp-build-zlib --config Release
+          /tmp/cpp-build-zlib/policydiff_example /tmp/candidate.pdrec.jsonl.gz candidate --with-jpeg
+      - name: Validate outputs against format fixtures, schema, and CLI
+        run: |
+          python -c '
+          import json
+          from pathlib import Path
+          import jsonschema
+          from policydiff import artifacts, recorder
+
+          schema = json.loads(Path("docs/format.schema.json").read_text(encoding="utf8"))
+          validator = jsonschema.Draft202012Validator(schema)
+
+          fixture = recorder.read_jsonl("tests/fixtures/format/valid/streaming_minimal.pdrec.jsonl")
+          artifacts.validate(fixture)
+          validator.validate(fixture)
+
+          for path in ("/tmp/baseline.pdrec.jsonl", "/tmp/candidate.pdrec.jsonl", "/tmp/candidate.pdrec.jsonl.gz"):
+              data = recorder.read_jsonl(path)
+              artifacts.validate(data)
+              validator.validate(data)
+          print("All C++ SDK outputs and conformance fixtures validated!")
+          '
+          policydiff convert /tmp/baseline.pdrec.jsonl /tmp/baseline.json.gz
+          policydiff convert /tmp/baseline.pdrec.jsonl /tmp/candidate.pdrec.jsonl.gz /tmp/pair.json.gz
+          policydiff diff /tmp/pair.json.gz --stat
+          policydiff compare /tmp/pair.json.gz --html /tmp/compare.html
+          test -s /tmp/compare.html
+      - name: Run C++ SDK unit tests
+        run: python -m unittest tests/test_cpp_sdk.py -v
