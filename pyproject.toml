@@ -58,6 +58,7 @@ playground = ["playground>=0.2", "numpy"]
 robosuite = ["robosuite>=1.4", "numpy"]
 maniskill = ["mani-skill>=3", "numpy"]
 hdf5 = ["h5py>=3.10", "numpy"]
+rlds = ["tensorflow-datasets>=4.9", "numpy"]
 schema = ["jsonschema>=4.18"]
 [project.scripts]
 policydiff = "policydiff.cli:main"

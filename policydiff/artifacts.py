@@ -73,6 +73,12 @@ def _first_timestamp(ep):
     ts = ep.get("timestamps")
     if isinstance(ts, list) and ts and _is_number(ts[0]) and isfinite(ts[0]):
         return ts[0]
+    ca = ep.get("clock_alignment")
+    if isinstance(ca, dict) and ca.get("mode") == "shared":
+        # Shared-clock pairs start at the overlap, not at either run's time_origin.
+        start = ca.get("overlap_start")
+        if _is_number(start) and isfinite(start):
+            return start
     runs = ep.get("runs")
     if isinstance(runs, list) and runs and isinstance(runs[0], dict):
         ts = runs[0].get("timestamps")
@@ -281,6 +287,20 @@ def _json_problem(value, active=frozenset()):
     )
 
 
+def _is_stream_recording(path):
+    """Return True if a .jsonl[.gz] file starts with a PolicyDiff stream header."""
+    from .recorder import _iter_jsonl_lines
+
+    try:
+        for raw in _iter_jsonl_lines(path):
+            if raw.strip():
+                obj = json.loads(raw.decode("utf8"))
+                return isinstance(obj, dict) and obj.get("type") == "header"
+    except (OSError, ValueError, UnicodeDecodeError):
+        return False
+    return False
+
+
 def discover(source, wanted):
     path = Path(source)
     if is_orbax(path):
@@ -313,13 +333,15 @@ def discover(source, wanted):
                 "episodes.json",
                 "trace.json",
                 "results.json",
+            ) or item.name.lower().removesuffix(".gz").endswith(".pdrec.jsonl"):
+                kind = "trace"
+            elif item.name.lower().removesuffix(".gz") in (
                 "episodes.jsonl",
                 "trace.jsonl",
                 "results.jsonl",
-                "episodes.pdrec.jsonl",
-                "trace.pdrec.jsonl",
-                "results.pdrec.jsonl",
-            ) or item.name.lower().removesuffix(".gz").endswith(".pdrec.jsonl"):
+            ) and _is_stream_recording(item):
+                # Plain .jsonl names are shared with other tools (LeRobot meta/episodes.jsonl);
+                # only pick them up when they start with a PolicyDiff stream header.
                 kind = "trace"
             else:
                 continue

@@ -875,6 +875,7 @@ class DiffCLI(unittest.TestCase):
         status, out, err = run_cli("test", suite, unscored_path)
         self.assertEqual(status, 2)
         self.assertIn("UNSCORED", out)
+        self.assertIn("0 failed / 2 checks (1 unscored)", out)
         self.assertIn("without rewards", err)
         status, out, err = run_cli("test", suite, unscored_path, "--json")
         rows = json.loads(out)
