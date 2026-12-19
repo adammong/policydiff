@@ -39,6 +39,56 @@ The CLI reports the same events and segment timings. Milestones describe when a 
 
 Writing recordings from another language or custom logger? See the [recording format specification](format.md) and its [JSON Schema](format.schema.json) (with conformance fixtures under `tests/fixtures/format/`).
 
+## C++17 single-header SDK
+
+For real-time C++ controllers, drop [`sdk/cpp/policydiff.hpp`](../sdk/cpp/policydiff.hpp) into your project. It has zero required dependencies, writes the streaming [`.pdrec.jsonl`](format.md#11-streaming-line-delimited-format-pdrecjsonl--pdrecjsonlgz) format with buffered flushes, validates finite numbers and fixed signal order, performs zero heap allocations on the hot path after warm-up, and never throws from `log()`.
+
+```cpp
+#include "policydiff.hpp"
+
+policydiff::Options opts;
+opts.task = "UR5e Reach";
+opts.seed = 42;
+opts.dt = 0.02;
+opts.name = "MPC";
+opts.source = "Hardware";
+opts.flush_interval = 10;   // flush every 10 frames (1 = every frame)
+opts.max_jpeg_bytes = 0;    // set worst-case JPEG size for zero-alloc images
+
+policydiff::StreamingRun run("rollout.pdrec.jsonl", opts);
+// Pre-lock the schema and emit the header during warm-up (before the control loop).
+run.set_schema({"Joint 1 (rad)", "Joint 2 (rad)"},
+               {"Motor 1 (Nm)", "Motor 2 (Nm)"});
+
+run.log({{"Joint 1 (rad)", 0.1}, {"Joint 2 (rad)", -0.2}},
+        {{"Motor 1 (Nm)", 0.5}, {"Motor 2 (Nm)", -0.1}},
+        /*reward=*/0.8);
+run.close("Time limit");
+```
+
+Compile directly without external libraries, or enable optional gzip output (`.pdrec.jsonl.gz` with `Z_SYNC_FLUSH`) via `POLICYDIFF_USE_ZLIB`:
+
+```bash
+# Zero dependencies (.pdrec.jsonl)
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isdk/cpp sdk/cpp/example.cpp -o example
+./example baseline.pdrec.jsonl baseline
+
+# Optional gzip support (.pdrec.jsonl.gz)
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -DPOLICYDIFF_USE_ZLIB -Isdk/cpp sdk/cpp/example.cpp -lz -o example
+./example candidate.pdrec.jsonl.gz candidate --with-jpeg
+
+# CMake build (auto-detects zlib; pass -DPOLICYDIFF_ENABLE_ZLIB=OFF to disable)
+cmake -S sdk/cpp -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+
+# Convert and compare with the Python CLI
+policydiff convert baseline.pdrec.jsonl candidate.pdrec.jsonl.gz pair.json.gz
+policydiff diff pair.json.gz --stat
+policydiff compare pair.json.gz --html compare.html
+```
+
+See [`sdk/cpp/example.cpp`](../sdk/cpp/example.cpp) for a runnable rollout example that overrides global `operator new` to assert zero heap allocations in the hot loop.
+
 ## Common policy runner interface
 
 To roll out and compare policies from any framework (SB3, ONNX, TorchScript, JAX, LeRobot, or custom code) through one interface, implement `PolicyRunner` (`reset(seed=None)` and `predict(obs) -> action`) or pass a plain `predict(obs)` callable:
