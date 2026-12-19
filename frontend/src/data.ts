@@ -51,16 +51,25 @@ export function channels(ep: Episode) {
     unit: i < 2 ? "m" : i < 6 ? "rad" : i < 8 ? "m/s" : i < 12 ? "rad/s" : "",
   }));
 }
-export function series(ep: Episode, col: number) {
+export function series(
+  ep: Episode,
+  col: number,
+  warp?: [number[], number[]] | null,
+) {
   const [a, b] = ep.runs.map((r) => r.frames);
-  const end = Math.min(a.length, b.length) - 1;
+  const len = warp
+    ? Math.min(warp[0].length, warp[1].length)
+    : Math.min(a.length, b.length);
+  const end = Math.max(0, len - 1);
+  const rowA = (i: number) => (warp ? warp[0][i] : i);
+  const rowB = (i: number) => (warp ? warp[1][i] : i);
   let peak = 0,
     gap = -1,
     low = Infinity,
     high = -Infinity;
-  for (let i = 0; i <= end; i++) {
-    const x = a[i][col],
-      y = b[i][col];
+  for (let i = 0; i < len; i++) {
+    const x = a[rowA(i)][col],
+      y = b[rowB(i)][col];
     low = Math.min(low, x, y);
     high = Math.max(high, x, y);
     const diff = Math.abs(y - x);
@@ -72,16 +81,23 @@ export function series(ep: Episode, col: number) {
   const y = (v: number) =>
     high === low ? 45 : 82 - (74 * (v - low)) / (high - low);
   // Bound SVG size while retaining the selected peak.
-  const indexes = Array.from({ length: Math.min(1500, end) + 1 }, (_, i) =>
-    Math.round((i * end) / Math.min(1500, end)),
-  );
+  const steps = Math.min(1500, end);
+  const indexes =
+    steps === 0
+      ? [0]
+      : Array.from({ length: steps + 1 }, (_, i) =>
+          Math.round((i * end) / steps),
+        );
   if (!indexes.includes(peak)) indexes.push(peak);
   indexes.sort((x, y) => x - y);
-  const paths = [a, b].map((rows) =>
-    indexes.map((i) =>
-      [((i / end) * 1000).toFixed(2), y(rows[i][col]).toFixed(2)].join(","),
-    ),
-  );
+  const xCoord = (i: number) =>
+    end === 0 ? "500.00" : ((i / end) * 1000).toFixed(2);
+  const paths = [a, b].map((rows, k) => {
+    const pick = k === 0 ? rowA : rowB;
+    return indexes.map((i) =>
+      [xCoord(i), y(rows[pick(i)][col]).toFixed(2)].join(","),
+    );
+  });
   return {
     lines: paths.map((points) => points.join(" ")),
     area: [...paths[0], ...paths[1].reverse()].join(" "),
@@ -97,12 +113,18 @@ export function firstDivergence(
   col: number,
   threshold: number,
   durationMs: number,
+  warp?: [number[], number[]] | null,
 ) {
   const [a, b] = ep.runs.map((run) => run.frames);
+  const len = warp
+    ? Math.min(warp[0].length, warp[1].length)
+    : Math.min(a.length, b.length);
   const required = Math.max(1, Math.ceil(durationMs / (ep.dt * 1000) - 1e-9));
   let count = 0;
-  for (let i = 0; i < Math.min(a.length, b.length); i++) {
-    count = Math.abs(b[i][col] - a[i][col]) > threshold ? count + 1 : 0;
+  for (let i = 0; i < len; i++) {
+    const ra = warp ? warp[0][i] : i;
+    const rb = warp ? warp[1][i] : i;
+    count = Math.abs(b[rb][col] - a[ra][col]) > threshold ? count + 1 : 0;
     if (count === required) return i + 1 - count;
   }
   return null;
