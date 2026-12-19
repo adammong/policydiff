@@ -1046,6 +1046,32 @@ class StreamingJsonlTests(unittest.TestCase):
         for symbol in ("StreamingRun", "read_jsonl", "convert_jsonl"):
             self.assertIs(getattr(policydiff, symbol), getattr(recorder, symbol))
 
+    def test_streaming_has_rewards_false_loads_as_unscored(self):
+        from policydiff.artifacts import episode_has_rewards, read_json, validate
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name, flag in (("a", False), ("b", None)):
+                run = policydiff.Run(name, "Hardware", has_rewards=flag is not False)
+                with run.open_stream(root / f"{name}.pdrec.jsonl", dt=0.1, has_rewards=flag) as s:
+                    for i in range(3):
+                        s.log({"q": float(i)}, {"u": 0.0})
+            a = read_json(root / "a.pdrec.jsonl")
+            b = read_json(root / "b.pdrec.jsonl")
+            validate(a)
+            self.assertIs(a[0]["runs"][0]["has_rewards"], False)
+            self.assertNotIn("has_rewards", b[0]["runs"][0])
+            # A Run marked unscored writes has_rewards false without an explicit flag.
+            run = policydiff.Run("c", has_rewards=False)
+            with run.open_stream(root / "c.pdrec.jsonl", dt=0.1) as s:
+                s.log({"q": 0.0}, {"u": 0.0})
+                s.log({"q": 1.0}, {"u": 0.0})
+            self.assertFalse(episode_has_rewards(read_json(root / "c.pdrec.jsonl")[0]))
+            self._run_cli("convert", root / "a.pdrec.jsonl", root / "b.pdrec.jsonl", root / "pair.json")
+            status, _, err = self._run_cli("check", root / "pair.json")
+            self.assertEqual(status, 2)
+            self.assertIn("missing rewards", err.lower())
+
     def test_streaming_write_incremental_read_and_summary(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

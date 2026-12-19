@@ -348,7 +348,7 @@ Each non-empty line is a JSON object discriminated by `"type"`:
 | `dt` | `number` | Yes | Fixed sampling interval in seconds: `0.00001 <= dt <= 60` (finite). |
 | `signals` | `[string[], string[]]` | Yes | Two non-empty groups `[state_signals, action_signals]` of unique, non-empty strings. |
 | `run` | `object` | Yes | Run metadata: required strings `name` and `source`, optional string `outcome` (defaults to `"Recorded"`). |
-| `has_rewards` | `boolean` | Optional | Optional hint indicating whether frames carry measured rewards (`false` for logs with placeholder `0.0` rewards). Accepted and validated as a boolean; omitted from canonical JSON conversion so `docs/format.schema.json` remains strict. |
+| `has_rewards` | `boolean` | Optional | Optional hint indicating whether frames carry measured rewards (`false` for logs with placeholder `0.0` rewards). Validated as a boolean. `false` is carried into the loaded run as `has_rewards: false`, so `check`, `diff` and `test` report the episode as unscored instead of comparing placeholder zeros. |
 | *extra keys* | JSON value | Optional | Additional finite-JSON metadata keys (e.g. robot model or commit SHA) are permitted in the header and ignored when normalizing to the canonical `genericEpisode` schema. |
 
 #### Lines `2 .. N+1` — `frame` (at least 2 required)

@@ -308,6 +308,8 @@ class Run:
         metadata=None,
     ):
         """Open an incremental .pdrec.jsonl[.gz] writer using this run's metadata."""
+        if has_rewards is None and self.has_rewards is False:
+            has_rewards = False
         stream = StreamingRun(
             path,
             self.name,
@@ -1043,6 +1045,8 @@ def read_jsonl(path):
     }
     if timestamps is not None:
         run["timestamps"] = timestamps
+    if header.get("has_rewards") is False:
+        run["has_rewards"] = False
     episode_dict = {
         "format": FORMAT_VERSION,
         "task": header["task"],
