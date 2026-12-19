@@ -371,10 +371,11 @@ def main():
         "--version", action="version", version=f"%(prog)s {get_version()}"
     )
     cmd = parser.add_subparsers(dest="command")
-    from . import diff, parity
+    from . import diff, parity, revisions
 
     diff.register(cmd)
     parity.register(cmd)
+    revisions.register(cmd)
     compare = cmd.add_parser("compare", help="Explore paired recordings in the React viewer")
     compare.add_argument("inputs", nargs="*", type=Path)
     compare.add_argument("--html", type=Path, help="Save an offline comparison instead of serving")
@@ -570,6 +571,8 @@ def main():
             return replay_command(args)
         if args.command == "parity":
             return parity.run(args)
+        if args.command == "track":
+            return revisions.run(args)
         if args.command == "tabular":
             from .tabular import convert_tabular
 
