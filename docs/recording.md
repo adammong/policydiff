@@ -116,6 +116,8 @@ alt_actions = same_input_actions(runner_b, recorded_observations, seed=0)
 
 ## CSV and Parquet logs
 
+Use `policydiff import` to auto-detect and validate CSV/TSV/Parquet logs alongside other formats (see [Import recordings with the CLI](integrations.md#import-recordings-with-the-cli)), or use `policydiff tabular` when you need explicit CLI column flags:
+
 Convert generic CSV/TSV logs with zero extra dependencies, or Parquet logs with `python -m pip install '.[logs]'`. Map columns by exact name, comma-separated list, or `fnmatch` glob (`q_*`, `cmd_*`):
 
 ```bash
