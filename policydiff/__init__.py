@@ -1,6 +1,7 @@
 from .artifacts import Issue, check, check_pair
 from .description import load_model
 from .geometry import attach_model
+from .notebook import show, show_html
 from .onnx_runner import OnnxRunner, onnx_runner, onnx_same_input
 from .parity import check_runner_parity
 from .recorder import (
@@ -56,4 +57,6 @@ __all__ = [
     "save_run",
     "SB3Runner",
     "report",
+    "show",
+    "show_html",
 ]
