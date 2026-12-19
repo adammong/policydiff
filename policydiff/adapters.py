@@ -24,9 +24,21 @@ from .recorder import (
     BatchedRecorder,
     Run,
     _tolist,
+    episode as _build_episode,
     pair_runs,
     record_gym,
     record_vector_gym,
+)
+from .tabular import (
+    DEFAULT_DT_ABS_TOL,
+    DEFAULT_DT_TOL,
+    _check_dt_range,
+    _dt_close,
+    _make_resampling_meta,
+    _snap_dt_to_fps,
+    _validate_dt_tol,
+    _validate_fps,
+    resample_samples,
 )
 from .rosbags_adapter import ros1_bag, ros2_db3, rosbag
 from .runners import (
@@ -350,13 +362,164 @@ def vector(prefix, values):
     return {f"{prefix} {i}": float(x) for i, x in enumerate(values)}
 
 
-def interval(times):
+DEFAULT_INTERVAL_TOL = 0.1
+
+
+def interval(times, *, tol=DEFAULT_INTERVAL_TOL, fps=None, dt_tol=None):
+    """Validate regular timestamps and return their uniform sampling interval.
+
+    ``tol`` (default ``0.1``) is the maximum allowed relative deviation from a
+    uniform grid. When ``fps`` is provided, a regular ``dt`` close to ``1/fps``
+    (within relative tolerance ``dt_tol``, default ``1e-5``,
+    ``abs_tol=min(1e-9, dt_tol)``) snaps to the exact nominal ``1/fps``.
+    """
+    if (
+        isinstance(tol, bool)
+        or not isinstance(tol, (int, float))
+        or not math.isfinite(tol)
+        or tol < 0
+    ):
+        raise ValueError(f"Interval regularity tolerance must be finite and >= 0, got {tol!r}")
+    fps_val = _validate_fps(fps)
+    _validate_dt_tol(dt_tol)
     if len(times) < 2:
         raise ValueError("Need at least two samples")
-    dt = (times[-1] - times[0]) / (len(times) - 1)
-    if dt <= 0 or any(abs(t - times[0] - i * dt) > dt * 0.1 for i, t in enumerate(times)):
+    t0 = times[0]
+    dt = (times[-1] - t0) / (len(times) - 1)
+    if (
+        not math.isfinite(dt)
+        or dt <= 0
+        or any(
+            not math.isfinite(t) or abs(t - t0 - i * dt) > dt * tol
+            for i, t in enumerate(times)
+        )
+    ):
         raise ValueError("Resample irregular timestamps before comparison")
+    if fps_val is not None:
+        return _snap_dt_to_fps(dt, fps_val, dt_tol=dt_tol)
     return dt
+
+
+def resample(run, timestamps, *, dt, method="linear", action_method="zoh"):
+    """Resample a :class:`Run` onto a uniform grid with spacing ``dt``.
+
+    Continuous state and reward signals use ``method`` (default ``"linear"``),
+    while action commands use ``action_method`` (default ``"zoh"``).
+    Returns a new :class:`Run` with ``run.resampled = True`` and structured
+    ``run.resampling`` metadata attached.
+    """
+    if not isinstance(run, Run) or run.schema is None or len(run.frames) < 2:
+        raise ValueError("Expected a Run with at least two logged frames")
+    time_list = list(timestamps)
+    if len(time_list) != len(run.frames):
+        raise ValueError(
+            f"Expected {len(run.frames)} timestamps to match run frames, got {len(time_list)}"
+        )
+    out_dt = _check_dt_range(dt)
+    state_names, action_names = run.schema
+    n_state = len(state_names)
+    n_action = len(action_names)
+    rewards = [float(f[0]) for f in run.frames]
+    states = [f[1 : 1 + n_state] for f in run.frames]
+    actions = [f[1 + n_state : 1 + n_state + n_action] for f in run.frames]
+
+    try:
+        interval(time_list)
+        source_irregular = False
+    except ValueError:
+        source_irregular = True
+
+    _, out_states, out_actions, out_rewards = resample_samples(
+        time_list,
+        states,
+        actions,
+        dt=out_dt,
+        rewards=rewards,
+        method=method,
+        action_method=action_method,
+    )
+    result = Run(run.name, run.source)
+    for s_vec, a_vec, r_val in zip(out_states, out_actions, out_rewards):
+        result.log(
+            dict(zip(state_names, s_vec)),
+            dict(zip(action_names, a_vec)),
+            reward=r_val,
+        )
+    result.resampled = True
+    result.resampling = _make_resampling_meta(
+        method=method,
+        action_method=action_method,
+        target_dt=out_dt,
+        source_samples=len(run.frames),
+        output_samples=len(result.frames),
+        source_irregular=source_irregular,
+    )
+    for attr in ("episode", "seed", "outcome"):
+        if hasattr(run, attr):
+            setattr(result, attr, getattr(run, attr))
+    return result
+
+
+def align_pair(
+    run_a,
+    dt_a,
+    run_b,
+    dt_b,
+    *,
+    dt=None,
+    method="linear",
+    action_method="zoh",
+    task="Robot",
+    seed=0,
+):
+    """Align two :class:`Run` objects onto a shared sampling interval and pair them.
+
+    When ``dt`` is ``None``, matching intervals are kept as-is; otherwise the
+    higher-rate interval ``min(dt_a, dt_b)`` is chosen so the faster run is not
+    downsampled. Resampled runs record structured ``resampling`` metadata.
+    """
+    dt_a = _check_dt_range(dt_a)
+    dt_b = _check_dt_range(dt_b)
+    if not isinstance(run_a, Run) or not isinstance(run_b, Run):
+        raise TypeError("Expected Run instances for run_a and run_b")
+    if run_a.schema != run_b.schema or min(len(run_a.frames), len(run_b.frames)) < 2:
+        raise ValueError(
+            "Supply at least two samples per run with matching schemas"
+        )
+    if dt is not None:
+        target_dt = _check_dt_range(dt)
+    elif _dt_close(dt_a, dt_b):
+        target_dt = dt_a
+    else:
+        target_dt = min(dt_a, dt_b)
+
+    res_a = (
+        run_a
+        if _dt_close(dt_a, target_dt)
+        else resample(
+            run_a,
+            [i * dt_a for i in range(len(run_a.frames))],
+            dt=target_dt,
+            method=method,
+            action_method=action_method,
+        )
+    )
+    res_b = (
+        run_b
+        if _dt_close(dt_b, target_dt)
+        else resample(
+            run_b,
+            [i * dt_b for i in range(len(run_b.frames))],
+            dt=target_dt,
+            method=method,
+            action_method=action_method,
+        )
+    )
+    outcomes = (
+        getattr(run_a, "outcome", "Recorded"),
+        getattr(run_b, "outcome", "Recorded"),
+    )
+    return _build_episode(res_a, res_b, dt=target_dt, seed=seed, task=task, outcomes=outcomes)
 
 
 def _read_native_payload(path: Path) -> list[dict[str, Any]]:
@@ -535,6 +698,8 @@ class NativeAdapter:
             result.motion = run_data["motion"]
         if "skeleton" in run_data:
             result.skeleton = run_data["skeleton"]
+        if "resampling" in run_data:
+            result.resampling = run_data["resampling"]
         return result, float(ep["dt"])
 
 
@@ -662,24 +827,21 @@ def _lerobot_interval(
     times: list[float | None] | None,
     fps: float | None = None,
     sample_count: int | None = None,
+    *,
+    dt_tol: float | None = None,
 ) -> float:
     count = len(times) if times is not None else (sample_count or 0)
     if count < 2:
         raise ValueError("Need at least two samples")
     if times is None:
         if fps is not None:
-            return 1.0 / fps
+            return 1.0 / _validate_fps(fps)
         raise ValueError("Missing timestamp column and valid fps in meta/info.json")
     if any(t is None for t in times):
         if all(t is None for t in times) and fps is not None:
-            return 1.0 / fps
+            return 1.0 / _validate_fps(fps)
         raise ValueError("Missing timestamp values in LeRobot episode")
-    dt = interval(times)
-    if fps is not None:
-        nominal = 1.0 / fps
-        if math.isclose(dt, nominal, rel_tol=1e-5, abs_tol=1e-9):
-            return nominal
-    return dt
+    return interval(times, fps=fps, dt_tol=dt_tol)
 
 
 def _lerobot_layout(root: Path | str) -> dict[str, Any]:
@@ -1076,7 +1238,14 @@ def _build_lerobot_run(
     info: dict[str, Any] | None = None,
     *,
     field_mapping: FieldMapping | None = None,
+    dt: float | None = None,
+    resample_irregular: bool = False,
+    fps: float | None = None,
+    dt_tol: float | None = None,
+    method: str = "linear",
+    action_method: str = "zoh",
 ) -> tuple[Run, float]:
+    from statistics import median
     has_timestamp = all(
         "timestamp" in row and row["timestamp"] is not None for _, row in indexed_rows
     )
@@ -1168,8 +1337,31 @@ def _build_lerobot_run(
 
     has_any_timestamp_col = any("timestamp" in row for row in rows)
     times = [row.get("timestamp") for row in rows] if has_any_timestamp_col else None
-    dt = _lerobot_interval(times, fps=_lerobot_fps(info), sample_count=len(rows))
-    return result, dt
+    effective_fps = _validate_fps(fps) if fps is not None else _lerobot_fps(info)
+    _validate_dt_tol(dt_tol)
+    if dt is not None:
+        target_dt = _check_dt_range(dt)
+        if times is None or any(t is None for t in times):
+            raise ValueError("Cannot resample LeRobot episode without complete timestamps")
+        return resample(
+            result, times, dt=target_dt, method=method, action_method=action_method
+        ), target_dt
+    try:
+        out_dt = _lerobot_interval(
+            times, fps=effective_fps, sample_count=len(rows), dt_tol=dt_tol
+        )
+        return result, out_dt
+    except ValueError:
+        if not resample_irregular or times is None or any(t is None for t in times):
+            raise
+        deltas = [times[i + 1] - times[i] for i in range(len(times) - 1)]
+        target_dt = float(median(deltas))
+        if effective_fps is not None:
+            target_dt = _snap_dt_to_fps(target_dt, effective_fps, dt_tol=dt_tol)
+        target_dt = _check_dt_range(target_dt)
+        return resample(
+            result, times, dt=target_dt, method=method, action_method=action_method
+        ), target_dt
 
 
 def lerobot_episodes(path: str | Path) -> list[int]:
@@ -1295,6 +1487,13 @@ class LeRobotAdapter:
         path: str | Path,
         ref: EpisodeRef,
         mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+        *,
+        dt: float | None = None,
+        resample_irregular: bool = False,
+        fps: float | None = None,
+        dt_tol: float | None = None,
+        method: str = "linear",
+        action_method: str = "zoh",
     ) -> tuple[Run, float]:
         p = Path(path)
         field_mapping = load_mapping(mapping)
@@ -1323,6 +1522,12 @@ class LeRobotAdapter:
                 source,
                 info=dataset["info"],
                 field_mapping=field_mapping,
+                dt=dt,
+                resample_irregular=resample_irregular,
+                fps=fps,
+                dt_tol=dt_tol,
+                method=method,
+                action_method=action_method,
             )
         _require_extra("pyarrow.parquet", self.extra, f"the {self.name!r} adapter")
         if not p.exists():
@@ -1335,7 +1540,17 @@ class LeRobotAdapter:
         if not indexed_rows:
             raise ValueError(f"Episode {ep_id} not found in {p}")
         return _build_lerobot_run(
-            indexed_rows, name, source, info=None, field_mapping=field_mapping
+            indexed_rows,
+            name,
+            source,
+            info=None,
+            field_mapping=field_mapping,
+            dt=dt,
+            resample_irregular=resample_irregular,
+            fps=fps,
+            dt_tol=dt_tol,
+            method=method,
+            action_method=action_method,
         )
 
 
@@ -1488,7 +1703,16 @@ class Ros2McapAdapter:
         path: str | Path,
         ref: EpisodeRef,
         mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+        *,
+        dt: float | None = None,
+        resample_irregular: bool = False,
+        fps: float | None = None,
+        dt_tol: float | None = None,
+        method: str = "linear",
+        action_method: str = "zoh",
     ) -> tuple[Run, float]:
+        from statistics import median
+
         mcap_decoder = _require_extra(
             "mcap_ros2.decoder", self.extra, f"the {self.name!r} adapter"
         )
@@ -1496,6 +1720,8 @@ class Ros2McapAdapter:
             "mcap.reader", self.extra, f"the {self.name!r} adapter"
         )
         field_mapping = load_mapping(mapping)
+        fps_val = _validate_fps(fps)
+        _validate_dt_tol(dt_tol)
         topic = ref.meta.get("topic")
         if topic is None:
             topic = (
@@ -1528,7 +1754,29 @@ class Ros2McapAdapter:
                     state, action = field_mapping.apply(state, action)
                 result.log(state, action)
                 times.append(message.log_time)
-        return result, interval(times) * 1e-9
+        if len(times) < 2:
+            raise ValueError("Need at least two samples")
+        t0 = times[0]
+        rel_times = [(t - t0) * 1e-9 for t in times]
+        if dt is not None:
+            target_dt = _check_dt_range(dt)
+            return resample(
+                result, rel_times, dt=target_dt, method=method, action_method=action_method
+            ), target_dt
+        try:
+            out_dt = interval(rel_times, fps=fps_val, dt_tol=dt_tol)
+            return result, out_dt
+        except ValueError:
+            if not resample_irregular:
+                raise
+            deltas = [rel_times[i + 1] - rel_times[i] for i in range(len(rel_times) - 1)]
+            target_dt = float(median(deltas))
+            if fps_val is not None:
+                target_dt = _snap_dt_to_fps(target_dt, fps_val, dt_tol=dt_tol)
+            target_dt = _check_dt_range(target_dt)
+            return resample(
+                result, rel_times, dt=target_dt, method=method, action_method=action_method
+            ), target_dt
 
 
 register_adapter(NativeAdapter())
@@ -1589,12 +1837,31 @@ def isaac_batch_sample(
     return recorder
 
 
-def lerobot(path, episode, name, source="Hardware", *, mapping=None):
+def lerobot(
+    path,
+    episode,
+    name,
+    source="Hardware",
+    *,
+    mapping=None,
+    dt=None,
+    resample_irregular=False,
+    fps=None,
+    dt_tol=None,
+    method="linear",
+    action_method="zoh",
+):
     """Read one episode from a LeRobot parquet shard or v2/v3 dataset directory."""
     return get_adapter("lerobot").load(
         path,
         EpisodeRef(id=episode, name=name, source=source),
         mapping=mapping,
+        dt=dt,
+        resample_irregular=resample_irregular,
+        fps=fps,
+        dt_tol=dt_tol,
+        method=method,
+        action_method=action_method,
     )
 
 
@@ -1609,6 +1876,16 @@ def _ros2_mcap(
     action=None,
     rate_hz=None,
     clock_topic=None,
+    dt=None,
+    resample_irregular=False,
+    fps=None,
+    dt_tol=None,
+    method="linear",
+    action_method="zoh",
+    nan_policy=None,
+    drop_nan=False,
+    ffill_nan=False,
+    warnings_out=None,
 ):
     """Implementation of :func:`ros2_mcap` (which wraps MCAP format errors)."""
     if clock_topic is not None and rate_hz is not None:
@@ -1629,11 +1906,28 @@ def _ros2_mcap(
             source=source,
             rate_hz=rate_hz,
             clock_topic=clock_topic,
+            dt=dt,
+            resample_irregular=resample_irregular,
+            fps=fps,
+            dt_tol=dt_tol,
+            method=method,
+            action_method=action_method,
+            nan_policy=nan_policy,
+            drop_nan=drop_nan,
+            ffill_nan=ffill_nan,
+            warnings_out=warnings_out,
         )
-    if rate_hz is not None or clock_topic is not None:
+    if (
+        rate_hz is not None
+        or clock_topic is not None
+        or nan_policy is not None
+        or drop_nan
+        or ffill_nan
+        or warnings_out is not None
+    ):
         if mapping is not None:
             raise ValueError(
-                "Pass 'state' and 'action' when using rate_hz or clock_topic"
+                "Pass 'state' and 'action' when using rate_hz, clock_topic, or NaN handling options"
             )
         return ros2_mcap_topics(
             path,
@@ -1643,11 +1937,27 @@ def _ros2_mcap(
             source=source,
             rate_hz=rate_hz,
             clock_topic=clock_topic,
+            dt=dt,
+            resample_irregular=resample_irregular,
+            fps=fps,
+            dt_tol=dt_tol,
+            method=method,
+            action_method=action_method,
+            nan_policy=nan_policy,
+            drop_nan=drop_nan,
+            ffill_nan=ffill_nan,
+            warnings_out=warnings_out,
         )
     return get_adapter("ros2_mcap").load(
         path,
         EpisodeRef(id=topic, name=name, source=source, meta={"topic": topic}),
         mapping=mapping,
+        dt=dt,
+        resample_irregular=resample_irregular,
+        fps=fps,
+        dt_tol=dt_tol,
+        method=method,
+        action_method=action_method,
     )
 
 
@@ -1662,6 +1972,16 @@ def ros2_mcap(
     action=None,
     rate_hz=None,
     clock_topic=None,
+    dt=None,
+    resample_irregular=False,
+    fps=None,
+    dt_tol=None,
+    method="linear",
+    action_method="zoh",
+    nan_policy=None,
+    drop_nan=False,
+    ffill_nan=False,
+    warnings_out=None,
 ):
     """Read ROS 2 MCAP logs using MCAP log time.
 
@@ -1682,6 +2002,16 @@ def ros2_mcap(
             action=action,
             rate_hz=rate_hz,
             clock_topic=clock_topic,
+            dt=dt,
+            resample_irregular=resample_irregular,
+            fps=fps,
+            dt_tol=dt_tol,
+            method=method,
+            action_method=action_method,
+            nan_policy=nan_policy,
+            drop_nan=drop_nan,
+            ffill_nan=ffill_nan,
+            warnings_out=warnings_out,
         )
     except Exception as exc:
         try:

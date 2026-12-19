@@ -165,6 +165,11 @@ class Run:
             frames=self.frames,
             **({"motion": self.motion} if hasattr(self, "motion") else {}),
             **({"skeleton": self.skeleton} if hasattr(self, "skeleton") else {}),
+            **(
+                {"resampling": self.resampling}
+                if getattr(self, "resampling", None) is not None
+                else {}
+            ),
         )
 
 

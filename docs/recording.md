@@ -74,16 +74,43 @@ policydiff tabular run_a.csv run_b.csv pair.json \
     --episode episode --seed seed --dt 0.02
 policydiff tabular run_a.parquet run_a.json \
     --time t --state q_hip,q_knee --action 'cmd_*' --resample-irregular
+policydiff tabular run_a.csv run_b.csv pair.json \
+    --time t_ms --time-unit ms --state 'q_*' --action 'cmd_*' \
+    --resample-irregular --nan-policy ffill
+policydiff tabular run_a.csv run_b.csv pair.json \
+    --time t --state 'q_*' --action 'cmd_*' --fps 30 --dt-tol 1e-5 --drop-nan
 ```
 
 - **Grouping and pairing**. Pass one input plus an output JSON (or `-o/--output`) to write a single-run trace for `policydiff diff run_a.json run_b.json`, or pass two inputs plus an output JSON to write a paired file directly. End the output path in `.json.gz` to gzip it automatically. `--episode` groups rows into separate episodes and `--seed` attaches each episode's integer seed.
-- **Irregular timestamps**. Without `--dt` or `--resample-irregular`, timestamps must be regular (checked by `interval()`). Passing `--dt` resamples onto that exact uniform step; `--resample-irregular` resamples irregular logs onto their median step. Continuous state and reward signals use linear interpolation while action commands use zero-order hold.
-- **Python API**. Import `tabular`, `csv_log`, `parquet_log`, and `resample_samples` from `policydiff.adapters`:
+- **Timestamp units (`--time-unit s|ms|us|ns`)**. Convert millisecond, microsecond, or nanosecond hardware logs directly to seconds without preprocessing. Integer epoch timestamps are offset-subtracted before scaling so nanosecond precision is preserved.
+- **Irregular timestamps and shared A+B grid**. Without `--dt` or `--resample-irregular`, timestamps must be regular (checked by `interval()`, default relative jitter tolerance `0.1`). Passing `--dt` resamples onto that exact uniform step. Passing `--resample-irregular` resamples a single irregular log onto its median step; when pairing two logs without `--dt`, it derives a shared target `dt` from the combined A+B timestamp deltas (rounded cleanly) so baseline and candidate land on the exact same `dt`. Continuous state and reward signals use linear interpolation while action commands use zero-order hold, and each resampled run records structured `resampling` metadata (`method`, `action_method`, `target_dt`, `source_samples`, `output_samples`, `source_irregular`).
+- **Rate snapping (`--fps`, `--dt-tol`)**. Pass `--fps` (e.g. `--fps 30`) to snap regular `dt` values close to `1/fps`—such as float32 LeRobot or ROS timestamps differing by ~`1e-9` s—onto the exact nominal interval. `--dt-tol` sets the relative tolerance for `1/fps` snapping and paired `dt` matching (default `1e-5`, with `abs_tol=min(1e-9, dt_tol)`). Pass `--dt-tol 0` to require exact equality.
+- **Non-finite values and ingestion warnings (`--nan-policy`, `--drop-nan`, `--ffill-nan`)**. By default (`--nan-policy error`), non-finite values (`NaN`, `±Inf`) or empty numeric cells raise an error. Use `--drop-nan` (shorthand for `--nan-policy drop`) to drop affected rows, or `--ffill-nan` (shorthand for `--nan-policy ffill`) to forward-fill state, action, and reward columns chronologically within each episode (dropping leading rows with no prior finite value, and dropping rows whose timestamp itself is non-finite). Conflicting flag combinations (such as `--drop-nan --ffill-nan` or `--nan-policy error --drop-nan`) are rejected. Dropped rows, filled values, and excluded late-joining TF frames are reported as structured warnings on `stderr` (and via Python `warnings` / optional `warnings_out=[]`).
+- **Python API**. Import `resample` and `align_pair` from `policydiff` (or `policydiff.adapters`), and `tabular`, `csv_log`, `parquet_log`, `resample_samples`, `interval`, `lerobot`, and `ros2_mcap` from `policydiff.adapters`:
 
 ```python
+from policydiff import align_pair, resample, save_episodes
 from policydiff.adapters import csv_log, parquet_log, tabular
 
-run, dt = csv_log("run.csv", time="t", state="q_*", action="cmd_*", dt=0.02)
+# Resample an already-loaded Run with explicit timestamps
+resampled = resample(raw_run, timestamps, dt=0.02, method="linear", action_method="zoh")
+print(resampled.resampling)
+
+# Align two Runs recorded at different rates onto a shared dt (defaults to min(dt_a, dt_b))
+ep = align_pair(run_a, 0.02, run_b, 0.05, task="Reach", seed=0)
+save_episodes("pair.json", [ep])
+
+warnings_list = []
+run, dt = csv_log(
+    "run_ms.csv",
+    time="t_ms",
+    time_unit="ms",
+    state="q_*",
+    action="cmd_*",
+    resample_irregular=True,
+    nan_policy="ffill",
+    warnings_out=warnings_list,
+)
 episodes = parquet_log(
     "rollouts.parquet",
     time="t",

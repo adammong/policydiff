@@ -80,6 +80,7 @@ Each entry in `episode.runs` describes one policy rollout.
 | `frames` | `Frame[]` | Yes | At least `2` frame rows (`len(frames) >= 2`). Runs A and B may have different lengths; comparisons and heatmaps operate over the shared prefix `min(len(A), len(B))`. |
 | `alt_actions` | `(number[] \| null)[]` | Optional | Per-run counterfactual / same-input action predictions from the paired policy evaluated on this run's observations. Length MUST equal `len(frames)`. Each element is either an array of `len(signals[1])` finite numbers matching `signals[1]` in order, or `null` if unavailable for that frame. When `episode.same_input` is omitted, readers use `runs[0].alt_actions` for **Same input** mode. |
 | `timestamps` | `number[]` | Optional | Per-frame strictly increasing finite timestamps in seconds matching `len(frames)` and `dt`. |
+| `resampling` | `Resampling` | Optional | Structured metadata recorded when the run was resampled onto a uniform time grid (`method`, `action_method`, `target_dt`, `source_samples`, `output_samples`, `source_irregular`). |
 | `motion` | `Motion` | Optional (required if `episode.model` is present) | Per-frame 3D body poses and generalized coordinates for `model` playback. |
 | `skeleton` | `Skeleton` | Optional | Lightweight 3D stick-figure rig (`parents` + body-origin `poses`) used by the viewer when `episode.model` is absent. |
 | `model` | `Model` | Optional | Same `Model` schema as `episode.model`. In Python, `attach_model()` assigns `run.model` on each `Run` instance, and `episode()` / `save_run()` hoist the shared model to `episode.model` on disk so mesh data is not duplicated across runs A and B. |
@@ -178,6 +179,19 @@ Resolution and pairing rules:
 - Readers (`policydiff diff --same-input`, `policydiff test`, and the browser viewer's **Same input** mode) use `episode.same_input` when present and fall back to `runs[0].alt_actions`, comparing only non-null frames (and requiring at least one non-null frame).
 - When `policydiff.artifacts.paired()` combines two independent single-run generic files, any `same_input` and per-run `alt_actions` fields are stripped because predictions from separate files cannot be verified as belonging to the paired policy.
 
+### 6.5 `resampling` (Per-Run Resampling Metadata)
+
+Written automatically by `policydiff.resample()`, `policydiff.align_pair()`, `policydiff tabular` (`--dt` / `--resample-irregular`), `lerobot()`, `ros2_mcap()`, and `merge_topic_streams()` whenever a run is resampled onto a uniform grid:
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `method` | `"linear" \| "zoh"` | Yes | Interpolation method used for continuous state and reward signals. |
+| `action_method` | `"linear" \| "zoh"` | Yes | Interpolation method used for action commands (default `"zoh"`). |
+| `target_dt` | `number` | Yes | Uniform sampling interval in seconds (`0.00001 <= target_dt <= 60`). |
+| `source_samples` | `integer` (`>= 2`) | Yes | Number of input samples before resampling. |
+| `output_samples` | `integer` (`>= 2`) | Yes | Number of output frames after resampling (must match `len(run.frames)`). |
+| `source_irregular` | `boolean` | Yes | `true` when the input timestamps failed the regularity check before resampling. |
+
 ---
 
 ## 7. Units, Coordinate, and Naming Conventions
@@ -198,7 +212,7 @@ Resolution and pairing rules:
 The bundled Hopper demo ([`policydiff/episodes.json`](../policydiff/episodes.json)) and `policydiff evaluate` use a specialized Hopper-v4 format identified by the **absence** of the `signals` key on the episode object.
 
 - Episode object fields: `seed` (integer), `dt` (number, `0.008` in Hopper-v4), `runs` (array of 1 or 2 runs), optional `format` (`1`), optional `task` (omitted in bundled data; defaults to `"Hopper"` in display/diff output), optional `timestamps` (`number[]`).
-- Run object fields: `name`, `source`, `outcome`, `score`, `frames`, optional `timestamps` (`number[]`).
+- Run object fields: `name`, `source`, `outcome`, `score`, `frames`, optional `timestamps` (`number[]`), optional `resampling` (`Resampling`).
 - Each frame row has **exact length 35**:
 
 | Columns | Count | Type | Meaning |

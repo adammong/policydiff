@@ -356,6 +356,114 @@ def check_format(ep):
             )
 
 
+_RESAMPLING_KEYS = frozenset(
+    {
+        "method",
+        "action_method",
+        "target_dt",
+        "source_samples",
+        "output_samples",
+        "source_irregular",
+    }
+)
+_RESAMPLING_METHODS = frozenset({"linear", "zoh"})
+
+
+def _check_resampling(meta, *, expected_len=None, location="resampling"):
+    """Validate optional per-run resampling metadata."""
+    issues = []
+    if not isinstance(meta, dict):
+        return [
+            Issue(
+                "invalid_resampling",
+                "error",
+                location,
+                "Resampling metadata must be a mapping",
+                None,
+            )
+        ]
+    missing = sorted(_RESAMPLING_KEYS - meta.keys())
+    if missing:
+        issues.append(
+            Issue(
+                "invalid_resampling",
+                "error",
+                location,
+                f"Resampling metadata missing required field(s): {', '.join(missing)}",
+                None,
+            )
+        )
+    extra = sorted(meta.keys() - _RESAMPLING_KEYS)
+    if extra:
+        issues.append(
+            Issue(
+                "invalid_resampling",
+                "error",
+                location,
+                f"Resampling metadata has unknown field(s): {', '.join(extra)}",
+                None,
+            )
+        )
+    for key in ("method", "action_method"):
+        if key in meta and meta[key] not in _RESAMPLING_METHODS:
+            issues.append(
+                Issue(
+                    "invalid_resampling",
+                    "error",
+                    f"{location}.{key}",
+                    f"Expected 'linear' or 'zoh' for resampling.{key}, got {meta[key]!r}",
+                    None,
+                )
+            )
+    if "target_dt" in meta and not _is_valid_dt(meta["target_dt"]):
+        issues.append(
+            Issue(
+                "invalid_resampling",
+                "error",
+                f"{location}.target_dt",
+                f"Expected target_dt in [1e-5, 60], got {meta['target_dt']!r}",
+                None,
+            )
+        )
+    for key in ("source_samples", "output_samples"):
+        if key in meta and (not _is_int(meta[key]) or meta[key] < 2):
+            issues.append(
+                Issue(
+                    "invalid_resampling",
+                    "error",
+                    f"{location}.{key}",
+                    f"Expected integer >= 2 for resampling.{key}, got {meta[key]!r}",
+                    None,
+                )
+            )
+    if (
+        expected_len is not None
+        and "output_samples" in meta
+        and _is_int(meta["output_samples"])
+        and meta["output_samples"] != expected_len
+    ):
+        issues.append(
+            Issue(
+                "invalid_resampling",
+                "error",
+                f"{location}.output_samples",
+                f"Resampling output_samples {meta['output_samples']} differs from frame count {expected_len}",
+                None,
+            )
+        )
+    if "source_irregular" in meta and not isinstance(meta["source_irregular"], bool):
+        issues.append(
+            Issue(
+                "invalid_resampling",
+                "error",
+                f"{location}.source_irregular",
+                f"Expected boolean for resampling.source_irregular, got {meta['source_irregular']!r}",
+                None,
+            )
+        )
+    return issues
+
+
 def _valid_skeleton(skel, frames):
     if not isinstance(skel, dict):
         return False
@@ -647,6 +755,14 @@ def _check_episode(ep, prefix=""):
                             dt=dt if valid_dt else None,
                             expected_len=len(frames),
                             location=f"{rloc}.timestamps",
+                        )
+                    )
+                if "resampling" in run and run["resampling"] is not None:
+                    issues.extend(
+                        _check_resampling(
+                            run["resampling"],
+                            expected_len=len(frames),
+                            location=f"{rloc}.resampling",
                         )
                     )
                 if run.get("skeleton") is not None and not _valid_skeleton(run["skeleton"], frames):
