@@ -175,14 +175,12 @@ def render_comparison(inputs, *, classic=False):
         if signal:
             _, name, column = signal
             runs = episode["runs"]
-            common = min(len(run["frames"]) for run in runs)
             values = [[row[column] for row in run["frames"]] for run in runs]
             events = detect(values, episode["dt"], name)
             episode["gripperEvents"] = [
                 {"row": event["row"], "run": i, "label": event["label"], "column": column}
                 for i, switches in enumerate(events)
                 for event in switches
-                if event["row"] < common
             ]
     payload = json.dumps(episodes, allow_nan=False, separators=(",", ":")).replace(
         "<", r"\u003c"

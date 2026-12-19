@@ -131,6 +131,23 @@ figcaption i {
 figcaption small {
   color: #bdc5ce;
 }
+.ended-badge {
+  background: #42362f;
+  color: #ffaa79;
+  border: 1px solid #6b4c3b;
+  border-radius: 3px;
+  padding: 1px 6px;
+  font-size: 11px;
+  white-space: nowrap;
+}
+.stage:not(.merged) figure.ended {
+  background: #17191c55;
+}
+figure.ended code,
+figure.ended .text-2xl,
+.inspector td.ended {
+  color: var(--muted);
+}
 figure:has(img) figcaption,
 figure:has(img) code {
   background: #15181bd9;
@@ -264,7 +281,8 @@ td button {
     margin: 8px;
   }
   code,
-  small {
+  small,
+  .ended-badge {
     font-size: 10px;
   }
   .tools select {

@@ -53,12 +53,13 @@ export function channels(ep: Episode) {
 }
 export function series(ep: Episode, col: number) {
   const [a, b] = ep.runs.map((r) => r.frames);
-  const end = Math.min(a.length, b.length) - 1;
+  const sharedEnd = Math.min(a.length, b.length) - 1;
+  const end = Math.max(a.length, b.length) - 1;
   let peak = 0,
     gap = -1,
     low = Infinity,
     high = -Infinity;
-  for (let i = 0; i <= end; i++) {
+  for (let i = 0; i <= sharedEnd; i++) {
     const x = a[i][col],
       y = b[i][col];
     low = Math.min(low, x, y);
@@ -69,25 +70,50 @@ export function series(ep: Episode, col: number) {
       gap = diff;
     }
   }
+  for (const rows of [a, b]) {
+    for (let i = sharedEnd + 1; i < rows.length; i++) {
+      const v = rows[i][col];
+      low = Math.min(low, v);
+      high = Math.max(high, v);
+    }
+  }
   const y = (v: number) =>
     high === low ? 45 : 82 - (74 * (v - low)) / (high - low);
-  // Bound SVG size while retaining the selected peak.
-  const indexes = Array.from({ length: Math.min(1500, end) + 1 }, (_, i) =>
-    Math.round((i * end) / Math.min(1500, end)),
-  );
-  if (!indexes.includes(peak)) indexes.push(peak);
-  indexes.sort((x, y) => x - y);
-  const paths = [a, b].map((rows) =>
-    indexes.map((i) =>
-      [((i / end) * 1000).toFixed(2), y(rows[i][col]).toFixed(2)].join(","),
+  const x = (i: number) => (end > 0 ? (i / end) * 1000 : 0);
+  // Bound SVG size while retaining the selected peak and shared boundary.
+  const sampleIndexes = (limit: number) => {
+    if (limit <= 0) return [0];
+    const count = Math.min(1500, limit);
+    return Array.from({ length: count + 1 }, (_, i) =>
+      Math.round((i * limit) / count),
+    );
+  };
+  const sharedIndexes = sampleIndexes(sharedEnd);
+  if (!sharedIndexes.includes(peak)) sharedIndexes.push(peak);
+  sharedIndexes.sort((m, n) => m - n);
+  const lines = [a, b].map((rows) => {
+    const runEnd = rows.length - 1;
+    const indexes = sampleIndexes(runEnd);
+    if (runEnd >= peak && !indexes.includes(peak)) indexes.push(peak);
+    if (runEnd >= sharedEnd && !indexes.includes(sharedEnd))
+      indexes.push(sharedEnd);
+    indexes.sort((m, n) => m - n);
+    return indexes
+      .map((i) => [x(i).toFixed(2), y(rows[i][col]).toFixed(2)].join(","))
+      .join(" ");
+  });
+  const sharedPaths = [a, b].map((rows) =>
+    sharedIndexes.map((i) =>
+      [x(i).toFixed(2), y(rows[i][col]).toFixed(2)].join(","),
     ),
   );
   return {
-    lines: paths.map((points) => points.join(" ")),
-    area: [...paths[0], ...paths[1].reverse()].join(" "),
+    lines,
+    area: [...sharedPaths[0], ...sharedPaths[1].reverse()].join(" "),
     peak,
     gap,
     end,
+    sharedEnd,
   };
 }
 
