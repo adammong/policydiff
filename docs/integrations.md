@@ -30,14 +30,17 @@ Convert one recording (paired or single-run) or pair two recordings directly fro
 
 ```bash
 policydiff import run_a.mcap run_b.mcap -o pair.json.gz
-policydiff import run_a.mcap run_b.mcap -o pair.json.gz --map mapping.yaml --dt 0.05 --yes
+policydiff import run_a.mcap run_b.mcap -o pair.json.gz --robot arm.urdf --save-map policydiff-map.yaml
+policydiff import run_a.mcap run_b.mcap -o pair.json.gz --map policydiff-map.yaml
+policydiff import run_a.mcap run_b.mcap -o pair.json.gz --dt 0.05 --yes
 policydiff import lerobot_dir -o ep0.json.gz --episode 0
 policydiff import run_a.csv run_b.parquet -o pair.json.gz --names Baseline Candidate --yes
 ```
 
 - **Formats**. Auto-detects `native` (`.json`, `.json.gz`), `lerobot` (parquet shards and v2/v3 dataset directories), `ros2_mcap` (`.mcap`), `rosbag` (`.bag`, `.db3`, ROS 2 bag dirs), `hdf5` (`.h5`, `.hdf5`), and `tabular` (`.csv`, `.tsv`, non-LeRobot `.parquet`). Override with `--adapter NAME` when needed.
-- **Mapping and selection**. `--map mapping.yaml` (or `.json` without PyYAML) selects `state`/`action` fields, applies signal `renames`, and converts `units`. `--episode N` selects an episode index or ID (e.g. `demo_0`, `/joint_states`). `--task`, `--names A B`, and `--source` override metadata.
-- **Safety checks**. If issues are found (such as `dt_mismatch`, `irregular_timestamps`, or `signal_order_mismatch`), `policydiff import` prints each issue with its code, location, message, and fix suggestion and exits with code `2` without writing output. Pass `--yes` to apply safe automatic fixes only (resampling and unambiguous signal reordering); ambiguous name mismatches and unfixable errors still exit `2`.
+- **Interactive fixes**. When stdin is a TTY (and neither `--yes`, `--non-interactive`, nor a fully-resolving `--map` skips prompts), `policydiff import` walks through each issue using stdlib prompts: resampling rate mismatches and irregular timestamps to a shared `dt`, confirming or overriding `(task, seed)` pairing, converting mismatched units, fuzzy-renaming mismatched signals with `difflib.get_close_matches()`, reordering B's signals to match A, prompting for missing units, and estimating clock lag with `tracking()` before offering to trim the leading offset. Pass `--robot PATH` (URDF, or MJCF/xacro/SDF with `.[sim]`) to check state signal names against movable robot joints during the walkthrough.
+- **Saved mapping files**. At the end of an interactive session (or whenever `--save-map PATH` is supplied), choices are saved to `policydiff-map.yaml` (when PyYAML is installed) or `policydiff-map.json` (dependency-free fallback). Re-run with `--map PATH` to replay `state`/`action` selection, `renames`, `units`, `dt`, `reorder`, `lag_trim`, `task`, and `seed` deterministically with no prompts.
+- **Safety checks and CI**. Non-TTY stdin (and `--non-interactive`) never prompts. If unresolved issues remain (such as `dt_mismatch`, `irregular_timestamps`, `signal_order_mismatch`, `signal_name_mismatch`, or `unmatched_episode_key`), `policydiff import` prints each issue with its code, location, message, and fix suggestion and exits with code `2` without writing output. Pass `--yes` to apply safe automatic fixes only (resampling and unambiguous signal reordering); ambiguous name mismatches, pairing mismatches, and unfixable errors still exit `2`.
 
 The Python adapter APIs below remain available for custom pipelines.
 
