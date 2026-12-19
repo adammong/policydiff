@@ -1843,4 +1843,7 @@ def torchscript_runner(path, *, allow_torchscript=False, dtype=None):
     return TorchScriptRunner(path, allow_torchscript=allow_torchscript, dtype=dtype)
 
 
+from .rlds import RldsAdapter, rlds, rlds_episodes, rlds_from_steps  # noqa: E402, F401
 from .tabular import csv_log, parquet_log, resample_samples, tabular  # noqa: E402, F401
+
+register_adapter(RldsAdapter())
