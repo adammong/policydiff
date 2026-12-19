@@ -155,7 +155,7 @@ class DiffCLI(unittest.TestCase):
         self.assertEqual(len(result["episodes"]), 1)
         self.call("doctor", single)
 
-        invalid_dir = Path(__file__).parent / "tests" / "fixtures" / "format" / "invalid"
+        invalid_dir = Path(__file__).parent / "fixtures" / "format" / "invalid"
         invalid_cases = {
             "paired_bad_seed_bool.json": "invalid_seed",
             "paired_bool_frame.json": "non_finite_value",
@@ -849,7 +849,6 @@ class DiffCLI(unittest.TestCase):
 
         fixture = (
             Path(__file__).parent
-            / "tests"
             / "fixtures"
             / "format"
             / "valid"

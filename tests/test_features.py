@@ -91,7 +91,7 @@ from policydiff.geometry import check_geometry
 
 
 def _pyproject_version():
-    text = (Path(__file__).resolve().parent / "pyproject.toml").read_text(encoding="utf8")
+    text = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf8")
     try:
         import tomllib
     except ImportError:
@@ -100,7 +100,7 @@ def _pyproject_version():
         return match.group(1)
     return tomllib.loads(text)["project"]["version"]
 
-FIXTURES = Path(__file__).parent / "tests" / "fixtures"
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def _make_episode(
@@ -405,7 +405,7 @@ class ValidationTests(unittest.TestCase):
     def test_evaluate_runners_same_input_and_timestamps_match_schema(self):
         import jsonschema
 
-        schema_path = Path(__file__).parent / "docs" / "format.schema.json"
+        schema_path = Path(__file__).resolve().parents[1] / "docs" / "format.schema.json"
         schema = json.loads(schema_path.read_text(encoding="utf8"))
         jsonschema.Draft202012Validator.check_schema(schema)
         validator = jsonschema.Draft202012Validator(schema)
@@ -1187,7 +1187,6 @@ console.log('js assertions ok');
         app_path = root / "app.js"
         fixture_path = (
             Path(__file__).parent
-            / "tests"
             / "fixtures"
             / "format"
             / "valid"
@@ -2353,7 +2352,7 @@ const panelStatus = k => byId.get('c' + k).parentElement.previousElementSibling.
         self.assertIn("Reach", captured["html"])
         self.assertFalse(captured["launch"])
 
-        invalid_dir = Path(__file__).parent / "tests" / "fixtures" / "format" / "invalid"
+        invalid_dir = Path(__file__).parent / "fixtures" / "format" / "invalid"
         invalid_cases = {
             "paired_bad_seed_bool.json": "invalid_seed",
             "paired_bool_frame.json": "non_finite_value",

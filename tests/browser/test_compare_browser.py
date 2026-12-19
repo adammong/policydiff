@@ -64,7 +64,7 @@ def main():
         page.get_by_label("Episode", exact=True).select_option(index=0)
         page.wait_for_function("document.body.scrollWidth <= innerWidth", timeout=3000)
 
-        pair = Path("tests/fixtures/format/valid/minimal_generic.json")
+        pair = Path(__file__).resolve().parents[1] / "fixtures/format/valid/minimal_generic.json"
         open_report("paired.html", pair)
         expect(page.locator("footer")).to_contain_text("0.020")
         episode = json.loads(pair.read_text())[0]
