@@ -44,7 +44,9 @@ policydiff.show((run_a, run_b, 0.02))
 
 ## Interactive comparison
 
-Run `policydiff` or `policydiff compare` after installation for the dark 3D Hopper replay. Drag to orbit, scroll to zoom, and scrub the signal chart to move both recordings. **Peak gap** jumps to the largest absolute difference in the selected signal over the shared frames. **Inspect** shows frame values.
+Run `policydiff` or `policydiff compare` after installation for the dark 3D Hopper replay. Drag to orbit, scroll to zoom, and scrub the signal chart to move both recordings. **Peak gap** jumps to the largest absolute difference in the selected signal over the shared frames. **Analyze** shows the frame values and candidate minus baseline differences. Select **Measured** or **Commands** to narrow the table and click a row to plot it. **Compare** returns to the full replay.
+
+**Recordings** lists the loaded episodes. For a single recording, it also shows shortcuts to detected baseline events. On narrow screens, select the PolicyDiff logo to open the list. Use **Loop settings** beside the speed selector to set an interval in frames.
 
 ```bash
 policydiff compare
@@ -57,9 +59,13 @@ Use **Add signal** to stack independently scaled charts. Scrub any chart to move
 
 **First divergence** finds the earliest stretch where the primary signal’s absolute gap exceeds the threshold continuously for the chosen duration. The default is 0.1 in the signal’s units for 100 ms. Each shared sample counts for one recording interval. Set duration to zero to include isolated spikes. On Hopper seed 42, the default settings jump to 1.464 s, before the height gap peaks at 2.416 s.
 
-On recordings with detected gripper events, the viewer starts at the first close in the baseline, or the candidate if only it closes. Choose **Gripper events** to jump to a threshold crossing. A close indicates a signal drop, not confirmed contact. Other recordings start at the peak gap in the first signal.
+On recordings with detected gripper events, the viewer starts at the first close in the baseline, or the candidate if only it closes. Choose **Gripper events** to jump to a threshold crossing. A close indicates a signal drop and cannot confirm contact. Other recordings start at the peak gap in the first signal.
 
-The first run is the baseline. Episodes are ordered by candidate return minus baseline return, lowest first. Two input files must each contain single-run recordings with matching task and seed. The viewer replays saved data locally and does not execute policies. Generic recordings show camera frames or signal values. Recordings with robot models or skeletons open in the existing viewer, which also remains available via `policydiff serve`.
+When both recordings have camera frames, switch from **Split** to **Wipe** and drag the divider. A missing frame or the end of a run temporarily restores the split view. The timeline still spans the longer recording.
+
+Select a paired gripper event below the chart to compare the original times. **Align this event** shifts the two runs by a constant offset and plays their shared interval at the same speed. **Restore original timing** returns to the baseline event. To align a sequence of events instead, choose **Milestones** in the alignment menu.
+
+The first run is the baseline. The failure navigator prioritizes suspicious episodes by default. Choose **Return change** to sort by candidate return minus baseline return, lowest first. Two input files must each contain single-run recordings with matching task and seed. The viewer replays saved data locally and does not execute policies. Generic recordings show camera frames or signal values. Recordings with robot models or skeletons open in the existing viewer, which also remains available via `policydiff serve`.
 
 ### SAC vs TD3 in MuJoCo Hopper
 
