@@ -473,6 +473,16 @@ def main():
     pg.add_argument("--names", nargs=2, default=None, metavar=("A", "B"))
     pg.add_argument("--observations", action="store_true", help="Also record observations")
     pg.add_argument("--no-model", action="store_true", help="Skip 3D geometry")
+    conv = cmd.add_parser(
+        "convert",
+        help="Convert streaming .pdrec.jsonl[.gz] recording(s) to .json or .json.gz",
+    )
+    conv.add_argument(
+        "paths",
+        nargs="+",
+        type=Path,
+        help="Input recording and output JSON(.gz), or two inputs and output JSON(.gz)",
+    )
     tab = cmd.add_parser(
         "tabular", help="Convert CSV or Parquet logs to PolicyDiff JSON"
     )
@@ -589,6 +599,28 @@ def main():
             return replay_command(args)
         if args.command == "parity":
             return parity.run(args)
+        if args.command == "convert":
+            from .recorder import convert_jsonl
+
+            if len(args.paths) not in (2, 3):
+                parser.error(
+                    "Provide <input> <output> or <input_a> <input_b> <output>"
+                )
+            sources, out_path = args.paths[:-1], args.paths[-1]
+            episodes = convert_jsonl(sources, out_path)
+            if len(sources) == 2:
+                print(
+                    f"Wrote {out_path} ({len(episodes)} paired episode(s)). "
+                    f"Open it with: policydiff compare {out_path}"
+                )
+            else:
+                total_frames = sum(
+                    len(r["frames"]) for ep in episodes for r in ep["runs"]
+                )
+                print(
+                    f"Wrote {out_path} ({len(episodes)} episode(s), {total_frames} frame(s))."
+                )
+            return 0
         if args.command == "tabular":
             from .tabular import convert_tabular, format_clock_alignment
 
