@@ -43,6 +43,9 @@ from .ros_topics import ros2_mcap_topics
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 _PARQUET_MAGIC = b"PAR1"
 _GZIP_MAGIC = b"\x1f\x8b"
+_HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_ROSBAG_MAGIC = b"#ROSBAG V"
 _HOPPER_STATE = (
     "height",
     "pitch",
@@ -1531,9 +1534,481 @@ class Ros2McapAdapter:
         return result, interval(times) * 1e-9
 
 
+def _apply_mapping_to_run(
+    run: Run, field_mapping: FieldMapping | None
+) -> Run:
+    """Apply a FieldMapping (selection, renames, units) to an already-loaded Run."""
+    if field_mapping is None:
+        return run
+    if run.schema is None:
+        return run
+    state_names, action_names = run.schema
+    n_state = len(state_names)
+    n_action = len(action_names)
+    out = Run(run.name, run.source)
+    for row in run.frames:
+        reward = row[0]
+        raw_state = dict(zip(state_names, row[1 : 1 + n_state]))
+        raw_action = dict(zip(action_names, row[1 + n_state : 1 + n_state + n_action]))
+        jpeg = base64.b64decode(row[-1]) if row[-1] is not None else None
+        combined = {**raw_state, **raw_action}
+        if field_mapping.state is not None:
+            missing = [k for k in field_mapping.state if k not in combined]
+            if missing:
+                raise ValueError(
+                    f"Unknown state field(s): {', '.join(missing)}"
+                )
+            state = {k: combined[k] for k in field_mapping.state}
+        else:
+            state = raw_state
+        if field_mapping.action is not None:
+            missing = [k for k in field_mapping.action if k not in combined]
+            if missing:
+                raise ValueError(
+                    f"Unknown action field(s): {', '.join(missing)}"
+                )
+            action = {k: combined[k] for k in field_mapping.action}
+        else:
+            action = raw_action
+        state, action = field_mapping.apply(state, action)
+        out.log(state, action, reward=reward, jpeg=jpeg)
+    for attr in ("motion", "skeleton", "resampled", "episode", "seed"):
+        if hasattr(run, attr):
+            setattr(out, attr, getattr(run, attr))
+    return out
+
+
+class RosbagAdapter:
+    """Adapter for ROS 1 .bag and ROS 2 .db3 bags via rosbags."""
+
+    name: str = "rosbag"
+    extra: str | None = "ros"
+
+    def detect(self, path: str | Path) -> bool:
+        p = Path(path)
+        if p.is_dir():
+            return (p / "metadata.yaml").is_file() and any(p.glob("*.db3"))
+        if not p.is_file():
+            return False
+        suffix = p.suffix.lower()
+        try:
+            with p.open("rb") as fh:
+                head = fh.read(len(_SQLITE_MAGIC))
+        except OSError:
+            return False
+        if head.startswith(_ROSBAG_MAGIC):
+            return True
+        if suffix == ".bag":
+            return True
+        if suffix == ".db3":
+            return not head or head.startswith(_SQLITE_MAGIC)
+        return False
+
+    def episodes(self, path: str | Path) -> list[EpisodeRef]:
+        _require_extra("rosbags.highlevel", self.extra, f"the {self.name!r} adapter")
+        from contextlib import closing
+        from .rosbags_adapter import JOINT_STATE_TYPES, _import_rosbags, _open_bag
+
+        p = Path(path)
+        any_reader_cls, any_reader_error = _import_rosbags()
+        joint_topics: dict[str, dict[str, Any]] = {}
+        all_topics: dict[str, dict[str, Any]] = {}
+        with closing(_open_bag(p, any_reader_cls, any_reader_error)) as reader:
+            for conn in reader.connections:
+                info = {
+                    "topic": conn.topic,
+                    "schema": conn.msgtype,
+                    "messages": getattr(conn, "msgcount", 0),
+                }
+                all_topics[conn.topic] = info
+                if conn.msgtype in JOINT_STATE_TYPES:
+                    joint_topics[conn.topic] = info
+        selected = joint_topics or all_topics
+        return [
+            EpisodeRef(
+                id=topic,
+                task=p.stem,
+                seed=0,
+                source="Hardware",
+                meta=dict(selected[topic]),
+            )
+            for topic in sorted(selected)
+        ]
+
+    def load(
+        self,
+        path: str | Path,
+        ref: EpisodeRef,
+        mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+    ) -> tuple[Run, float]:
+        _require_extra("rosbags.highlevel", self.extra, f"the {self.name!r} adapter")
+        field_mapping = load_mapping(mapping)
+        topic = ref.meta.get("topic")
+        if topic is None:
+            topic = (
+                ref.id
+                if isinstance(ref.id, str) and ref.id.startswith("/")
+                else "/joint_states"
+            )
+        action_mode = ref.meta.get("action", "auto")
+        run, dt = rosbag(
+            path,
+            ref.name or str(ref.id),
+            topic=topic,
+            source=ref.source or "Hardware",
+            action=action_mode,
+        )
+        return _apply_mapping_to_run(run, field_mapping), dt
+
+
+class Hdf5Adapter:
+    """Adapter for robomimic, LIBERO, and ALOHA HDF5 files."""
+
+    name: str = "hdf5"
+    extra: str | None = "hdf5"
+
+    def detect(self, path: str | Path) -> bool:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        try:
+            with p.open("rb") as fh:
+                head = fh.read(len(_HDF5_MAGIC))
+        except OSError:
+            return False
+        if head == _HDF5_MAGIC:
+            return True
+        return p.suffix.lower() in (".h5", ".hdf5")
+
+    def episodes(self, path: str | Path) -> list[EpisodeRef]:
+        _require_extra("h5py", self.extra, f"the {self.name!r} adapter")
+        p = Path(path)
+        keys = hdf5_episodes(p)
+        refs: list[EpisodeRef] = []
+        for idx, key in enumerate(keys):
+            m = re.fullmatch(r"demo_(\d+)", key)
+            seed = int(m.group(1)) if m else idx
+            refs.append(
+                EpisodeRef(
+                    id=key,
+                    task=p.stem,
+                    seed=seed,
+                    source="Hardware",
+                    meta={"demo": key, "episode_index": idx},
+                )
+            )
+        return refs
+
+    def load(
+        self,
+        path: str | Path,
+        ref: EpisodeRef,
+        mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+    ) -> tuple[Run, float]:
+        _require_extra("h5py", self.extra, f"the {self.name!r} adapter")
+        field_mapping = load_mapping(mapping)
+        demo = ref.meta.get("demo")
+        if demo is None:
+            if isinstance(ref.id, int) and not isinstance(ref.id, bool):
+                demo = ref.id
+            elif isinstance(ref.id, str) and ref.id.strip():
+                demo = ref.id
+        run, dt = hdf5(
+            path,
+            ref.name or str(ref.id),
+            demo=demo,
+            dt=ref.meta.get("dt"),
+            source=ref.source or "Hardware",
+        )
+        return _apply_mapping_to_run(run, field_mapping), dt
+
+
+_TABULAR_TIME_NAMES = ("t", "time", "timestamp", "timestamps", "time_s", "sec", "seconds")
+_TABULAR_REWARD_NAMES = ("reward", "rewards", "rew", "next.reward")
+_TABULAR_EPISODE_NAMES = ("episode", "episode_index", "ep", "episode_id")
+_TABULAR_SEED_NAMES = ("seed",)
+_TABULAR_STATE_EXACT = frozenset({"state", "obs", "observation", "pos", "position"})
+_TABULAR_STATE_PREFIXES = (
+    "q_",
+    "q.",
+    "state_",
+    "state.",
+    "obs_",
+    "obs.",
+    "observation_",
+    "observation.",
+    "pos_",
+    "pos.",
+    "position_",
+    "position.",
+    "joint_",
+    "joint.",
+)
+_TABULAR_ACTION_EXACT = frozenset({"cmd", "action", "act", "torque", "tau", "ctrl", "u"})
+_TABULAR_ACTION_PREFIXES = (
+    "cmd_",
+    "cmd.",
+    "action_",
+    "action.",
+    "act_",
+    "act.",
+    "torque_",
+    "torque.",
+    "tau_",
+    "tau.",
+    "ctrl_",
+    "ctrl.",
+    "u_",
+    "u.",
+)
+
+
+def _first_matching_col(headers: list[str], candidates: tuple[str, ...]) -> str | None:
+    lower_map = {h.lower(): h for h in headers}
+    for name in candidates:
+        if name in lower_map:
+            return lower_map[name]
+    return None
+
+
+def _infer_tabular_schema(headers: list[str]) -> dict[str, Any]:
+    time_col = _first_matching_col(headers, _TABULAR_TIME_NAMES)
+    reward_col = _first_matching_col(headers, _TABULAR_REWARD_NAMES)
+    episode_col = _first_matching_col(headers, _TABULAR_EPISODE_NAMES)
+    seed_col = _first_matching_col(headers, _TABULAR_SEED_NAMES)
+    reserved = {c for c in (time_col, reward_col, episode_col, seed_col) if c is not None}
+    state_cols: list[str] = []
+    action_cols: list[str] = []
+    for col in headers:
+        if col in reserved:
+            continue
+        low = col.lower()
+        if low in _TABULAR_STATE_EXACT or low.startswith(_TABULAR_STATE_PREFIXES):
+            state_cols.append(col)
+        elif low in _TABULAR_ACTION_EXACT or low.startswith(_TABULAR_ACTION_PREFIXES):
+            action_cols.append(col)
+    return {
+        "time": time_col,
+        "reward": reward_col,
+        "episode": episode_col,
+        "seed": seed_col,
+        "state": state_cols,
+        "action": action_cols,
+    }
+
+
+def _read_tabular_headers_and_rows(path: Path) -> tuple[list[str], list[dict[str, Any]] | None]:
+    import csv
+
+    suffix = path.suffix.lower()
+    if suffix in (".csv", ".tsv"):
+        delimiter = "\t" if suffix == ".tsv" else ","
+        with path.open("r", encoding="utf-8-sig", newline="") as fh:
+            reader = csv.reader(fh, delimiter=delimiter)
+            headers = next(reader, None)
+            if not headers:
+                raise ValueError(f"Empty CSV file: {path}")
+            return list(headers), None
+    if suffix in (".parquet", ".pq"):
+        pq = _require_extra("pyarrow.parquet", "logs", "Parquet tabular files")
+        schema = pq.read_schema(str(path))
+        return list(schema.names), None
+    raise ValueError(f"Unsupported tabular file extension {suffix!r}: {path}")
+
+
+class TabularAdapter:
+    """Adapter for CSV, TSV, and generic (non-LeRobot) Parquet logs."""
+
+    name: str = "tabular"
+    extra: str | None = None
+
+    def detect(self, path: str | Path) -> bool:
+        p = Path(path)
+        if not p.is_file():
+            return False
+        suffix = p.suffix.lower()
+        if suffix in (".csv", ".tsv"):
+            try:
+                with p.open("rb") as fh:
+                    sample = fh.read(512)
+            except OSError:
+                return False
+            if not sample or b"\x00" in sample:
+                return False
+            return True
+        if suffix in (".parquet", ".pq"):
+            pq = _try_import("pyarrow.parquet")
+            if pq is None:
+                # Defer to LeRobotAdapter when pyarrow is unavailable so
+                # detection remains unambiguous.
+                return False
+            try:
+                schema = pq.read_schema(p)
+            except Exception:
+                return False
+            return not {"episode_index", "timestamp"}.issubset(schema.names)
+        return False
+
+    def episodes(self, path: str | Path) -> list[EpisodeRef]:
+        import csv
+        from .tabular import _parse_episode_id, _parse_seed
+
+        p = Path(path)
+        headers, _ = _read_tabular_headers_and_rows(p)
+        inferred = _infer_tabular_schema(headers)
+        ep_col = inferred["episode"]
+        seed_col = inferred["seed"]
+        if ep_col is None:
+            seed_val = 0
+            if seed_col is not None:
+                if p.suffix.lower() in (".csv", ".tsv"):
+                    delim = "\t" if p.suffix.lower() == ".tsv" else ","
+                    with p.open("r", encoding="utf-8-sig", newline="") as fh:
+                        reader = csv.DictReader(fh, delimiter=delim)
+                        first = next(reader, None)
+                        if first is not None and first.get(seed_col) not in (None, ""):
+                            seed_val = _parse_seed(first[seed_col], column=seed_col, row=2)
+                else:
+                    pq = _require_extra("pyarrow.parquet", "logs", "Parquet tabular files")
+                    table = pq.read_table(str(p), columns=[seed_col])
+                    if table.num_rows > 0:
+                        val = table.column(seed_col)[0].as_py()
+                        if val is not None:
+                            seed_val = _parse_seed(val, column=seed_col, row=1)
+            return [
+                EpisodeRef(
+                    id=0,
+                    task=p.stem,
+                    seed=seed_val,
+                    source="Hardware",
+                    meta={"episode_index": 0, "episode": None, "schema": inferred},
+                )
+            ]
+
+        seen: dict[str, int | None] = {}
+        cols_to_read = [ep_col] + ([seed_col] if seed_col is not None else [])
+        if p.suffix.lower() in (".csv", ".tsv"):
+            delim = "\t" if p.suffix.lower() == ".tsv" else ","
+            with p.open("r", encoding="utf-8-sig", newline="") as fh:
+                reader = csv.DictReader(fh, delimiter=delim)
+                for row_num, row in enumerate(reader, start=2):
+                    if not row:
+                        continue
+                    ep_id = _parse_episode_id(row[ep_col], column=ep_col, row=row_num)
+                    if ep_id not in seen:
+                        s_val = None
+                        if seed_col is not None and row.get(seed_col) not in (None, ""):
+                            s_val = _parse_seed(row[seed_col], column=seed_col, row=row_num)
+                        seen[ep_id] = s_val
+        else:
+            pq = _require_extra("pyarrow.parquet", "logs", "Parquet tabular files")
+            table = pq.read_table(str(p), columns=cols_to_read)
+            ep_vals = table.column(ep_col).to_pylist()
+            s_vals = table.column(seed_col).to_pylist() if seed_col is not None else [None] * len(ep_vals)
+            for row_idx, (ep_raw, s_raw) in enumerate(zip(ep_vals, s_vals)):
+                ep_id = _parse_episode_id(ep_raw, column=ep_col, row=row_idx + 1)
+                if ep_id not in seen:
+                    s_val = (
+                        _parse_seed(s_raw, column=seed_col, row=row_idx + 1)
+                        if s_raw is not None
+                        else None
+                    )
+                    seen[ep_id] = s_val
+
+        refs: list[EpisodeRef] = []
+        for idx, (ep_id, s_val) in enumerate(seen.items()):
+            if s_val is None:
+                try:
+                    s_val = _parse_seed(ep_id, column=ep_col, row=1)
+                except ValueError:
+                    s_val = idx
+            refs.append(
+                EpisodeRef(
+                    id=ep_id,
+                    task=p.stem,
+                    seed=s_val,
+                    source="Hardware",
+                    meta={"episode_index": idx, "episode": ep_id, "schema": inferred},
+                )
+            )
+        return refs
+
+    def load(
+        self,
+        path: str | Path,
+        ref: EpisodeRef,
+        mapping: FieldMapping | dict[str, Any] | str | Path | None = None,
+    ) -> tuple[Run, float]:
+        p = Path(path)
+        field_mapping = load_mapping(mapping)
+        headers, _ = _read_tabular_headers_and_rows(p)
+        inferred = _infer_tabular_schema(headers)
+        time_col = ref.meta.get("time_col") or inferred["time"]
+        if time_col is None:
+            raise ValueError(
+                f"Could not infer timestamp column in {p} (available: {', '.join(headers)}). "
+                "Use `policydiff tabular --time COL --state ... --action ...` for custom schemas."
+            )
+        state_cols = (
+            field_mapping.state
+            if field_mapping is not None and field_mapping.state is not None
+            else inferred["state"]
+        )
+        action_cols = (
+            field_mapping.action
+            if field_mapping is not None and field_mapping.action is not None
+            else inferred["action"]
+        )
+        if not state_cols or not action_cols:
+            raise ValueError(
+                f"Could not infer state/action columns in {p} (available: {', '.join(headers)}). "
+                "Pass --map mapping.yaml with 'state' and 'action' column lists, or use `policydiff tabular`."
+            )
+        ep_col = ref.meta.get("episode_col", inferred["episode"])
+        seed_col = ref.meta.get("seed_col", inferred["seed"])
+        reward_col = ref.meta.get("reward_col", inferred["reward"])
+        result = tabular(
+            p,
+            time=time_col,
+            state=state_cols,
+            action=action_cols,
+            reward=reward_col,
+            episode=ep_col,
+            seed=seed_col,
+            name=ref.name or p.stem,
+            source=ref.source or "Hardware",
+            dt=ref.meta.get("dt"),
+            resample_irregular=bool(ref.meta.get("resample_irregular", False)),
+        )
+        if ep_col is not None:
+            target_ep = ref.meta.get("episode")
+            if target_ep is None:
+                target_ep = str(ref.id)
+            else:
+                target_ep = str(target_ep)
+            chosen = next((item for item in result if item[0].episode == target_ep), None)
+            if chosen is None:
+                if isinstance(ref.id, int) and 0 <= ref.id < len(result):
+                    chosen = result[ref.id]
+                else:
+                    available = ", ".join(str(item[0].episode) for item in result)
+                    raise ValueError(
+                        f"Episode {target_ep!r} not found in {p}. Available: {available}"
+                    )
+            run, dt = chosen
+        else:
+            run, dt = result
+        if field_mapping is not None and (field_mapping.renames or field_mapping.units):
+            run = _apply_mapping_to_run(run, field_mapping)
+        return run, dt
+
+
 register_adapter(NativeAdapter())
 register_adapter(LeRobotAdapter())
 register_adapter(Ros2McapAdapter())
+register_adapter(RosbagAdapter())
+register_adapter(Hdf5Adapter())
+register_adapter(TabularAdapter())
 
 
 def isaac_sample(run, env, actions, index=0, reward=0, robot="robot"):
