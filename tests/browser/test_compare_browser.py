@@ -90,6 +90,77 @@ def main():
         expect(slider).to_have_value("4")
         page.get_by_label("Gripper events").select_option(index=2)
         expect(slider).to_have_value("5")
+        # Unequal lengths (12 vs 22 frames at 10 Hz) keep late events and playback
+        # through the longer run while restricting deltas and peak gap to shared samples.
+        episode["signals"] = [["Gripper"], ["Force"]]
+        episode["dt"] = 0.1
+        episode["runs"][0]["name"] = "Short"
+        episode["runs"][0]["frames"] = [
+            [0, int(t < 5), 0.1, None] for t in range(12)
+        ]
+        episode["runs"][1]["name"] = "Long"
+        episode["runs"][1]["frames"] = [
+            [0, int(t < 15), 0.2 if t < 12 else 9.0, None] for t in range(22)
+        ]
+        unequal = root / "unequal.json"
+        unequal.write_text(json.dumps(episode))
+        page.set_viewport_size({"width": 1200, "height": 900})
+        open_report("unequal.html", unequal)
+        expect(slider).to_have_attribute("max", "21")
+        events = page.get_by_label("Gripper events")
+        expect(events.locator("option")).to_have_text(
+            [
+                "Gripper events",
+                "Short · Close 1 · 0.50 s",
+                "Long · Close 1 · 1.50 s",
+            ]
+        )
+        events.select_option(index=1)
+        expect(slider).to_have_value("5")
+        events.select_option(index=2)
+        expect(slider).to_have_value("15")
+        expect(page.locator(".ended-badge")).to_have_text("Ended at 1.10 s")
+        expect(page.locator("section code").first).to_have_text("Δ — (run ended)")
+        expect(page.locator(".inspector td.ended").first).to_have_text("—")
+        expect(page.locator("footer")).to_contain_text("Short ended at 1.10 s")
+        expect(page.locator("footer")).to_contain_text("shared samples 0–11")
+        # Confirm chart diff area ends at sharedEnd (11/21) while longer line reaches 21/21.
+        bounds = page.evaluate(
+            """() => {
+              const xs = (pts) => pts.trim().split(/\\s+/).map(p => +p.split(',')[0]);
+              const svg = document.querySelector('.chart svg');
+              const poly = xs(svg.querySelector('polygon').getAttribute('points'));
+              const lines = [...svg.querySelectorAll('polyline')].map(l => xs(l.getAttribute('points')));
+              return { areaMax: Math.max(...poly), shortMax: Math.max(...lines[0]), longMax: Math.max(...lines[1]) };
+            }"""
+        )
+        shared_x = 11 / 21 * 1000
+        assert abs(bounds["areaMax"] - shared_x) < 0.1, bounds
+        assert abs(bounds["shortMax"] - shared_x) < 0.1, bounds
+        assert abs(bounds["longMax"] - 1000) < 0.1, bounds
+        # Check ExtraChart also restricts delta to shared samples.
+        page.get_by_label("Add signal", exact=True).select_option(label="Force")
+        expect(page.locator("section code").nth(1)).to_have_text("Δ — (run ended)")
+        page.get_by_text("Peak gap", exact=True).click()
+        assert int(slider.input_value()) <= 11
+        # Confirm late Force spike (9.0) after frame 11 does not alter shared peak gap (0.100).
+        page.get_by_label("Signal", exact=True).select_option(label="Force")
+        expect(page.locator("footer")).to_contain_text("Peak force gap was 0.100")
+        page.get_by_label("Remove Gripper").click()
+        # Scrub to the final frame of the longer run.
+        slider.fill("21")
+        expect(slider).to_have_value("21")
+        expect(page.locator(".ended-badge")).to_have_text("Ended at 1.10 s")
+        # Play across the boundary from frame 10 through frame 21 at 2x speed.
+        slider.fill("10")
+        page.get_by_label("Playback speed").select_option("2")
+        page.get_by_role("button", name="Play", exact=True).click()
+        expect(slider).to_have_value("21", timeout=5000)
+        expect(page.locator(".ended-badge")).to_have_text("Ended at 1.10 s")
+        # Mobile layout remains free of horizontal overflow with ended badge.
+        page.set_viewport_size({"width": 375, "height": 800})
+        page.wait_for_function("document.body.scrollWidth <= innerWidth", timeout=3000)
+        page.set_viewport_size({"width": 1200, "height": 900})
         # Ignore spikes, equality and samples beyond the shared interval.
         episode["signals"][0] = ["Position"]
         for run, values in zip(episode["runs"], ([0] * 5, [1, 0.1, 0, 1, 1, 1])):
