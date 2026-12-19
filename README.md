@@ -1,6 +1,10 @@
 # PolicyDiff
 
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/adammong/policydiff/blob/main/examples/quickstart.ipynb)
+
 Compare two robot policies on the same task. Replay recordings side by side, find where their actions diverge, and flag regressions in CI.
+
+**[Try it in your browser →](https://adammong.github.io/policydiff/)**
 
 ## Quickstart
 
@@ -28,10 +32,13 @@ Both policies placed the cube in the basket. In these [independent trials](walkt
 Use two single-run files with matching tasks and seeds, or one [paired recording](docs/format.md). The first run is the baseline.
 
 ```bash
+policydiff import run_a.mcap run_b.mcap -o pair.json.gz --yes
 policydiff compare baseline.json candidate.json
 policydiff diff pair.json --actions --observations --html report.html
 policydiff check pair.json --tolerance 5
 ```
+
+`policydiff import` auto-detects native JSON/JSON.gz, LeRobot parquet/dataset directories, ROS 2 MCAP, ROS 1/2 bags, HDF5, and CSV/TSV/Parquet logs. It validates pairing with `check_pair()` and exits with code 2 if issues are found unless you pass `--yes` to apply safe automatic fixes (resampling and signal reordering). The Python adapter API remains available in the [integrations guide](docs/integrations.md).
 
 The check exits with code 1 if any candidate return drops by more than five reward units. Use it only when both recordings include rewards.
 

@@ -39,6 +39,56 @@ The CLI reports the same events and segment timings. Milestones describe when a 
 
 Writing recordings from another language or custom logger? See the [recording format specification](format.md) and its [JSON Schema](format.schema.json) (with conformance fixtures under `tests/fixtures/format/`).
 
+## C++17 single-header SDK
+
+For real-time C++ controllers, drop [`sdk/cpp/policydiff.hpp`](../sdk/cpp/policydiff.hpp) into your project. It has zero required dependencies, writes the streaming [`.pdrec.jsonl`](format.md#11-streaming-line-delimited-format-pdrecjsonl--pdrecjsonlgz) format with buffered flushes, validates finite numbers and fixed signal order, performs zero heap allocations on the hot path after warm-up, and never throws from `log()`.
+
+```cpp
+#include "policydiff.hpp"
+
+policydiff::Options opts;
+opts.task = "UR5e Reach";
+opts.seed = 42;
+opts.dt = 0.02;
+opts.name = "MPC";
+opts.source = "Hardware";
+opts.flush_interval = 10;   // flush every 10 frames (1 = every frame)
+opts.max_jpeg_bytes = 0;    // set worst-case JPEG size for zero-alloc images
+
+policydiff::StreamingRun run("rollout.pdrec.jsonl", opts);
+// Pre-lock the schema and emit the header during warm-up (before the control loop).
+run.set_schema({"Joint 1 (rad)", "Joint 2 (rad)"},
+               {"Motor 1 (Nm)", "Motor 2 (Nm)"});
+
+run.log({{"Joint 1 (rad)", 0.1}, {"Joint 2 (rad)", -0.2}},
+        {{"Motor 1 (Nm)", 0.5}, {"Motor 2 (Nm)", -0.1}},
+        /*reward=*/0.8);
+run.close("Time limit");
+```
+
+Compile directly without external libraries, or enable optional gzip output (`.pdrec.jsonl.gz` with `Z_SYNC_FLUSH`) via `POLICYDIFF_USE_ZLIB`:
+
+```bash
+# Zero dependencies (.pdrec.jsonl)
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -Isdk/cpp sdk/cpp/example.cpp -o example
+./example baseline.pdrec.jsonl baseline
+
+# Optional gzip support (.pdrec.jsonl.gz)
+clang++ -std=c++17 -O2 -Wall -Wextra -Werror -DPOLICYDIFF_USE_ZLIB -Isdk/cpp sdk/cpp/example.cpp -lz -o example
+./example candidate.pdrec.jsonl.gz candidate --with-jpeg
+
+# CMake build (auto-detects zlib; pass -DPOLICYDIFF_ENABLE_ZLIB=OFF to disable)
+cmake -S sdk/cpp -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+
+# Convert and compare with the Python CLI
+policydiff convert baseline.pdrec.jsonl candidate.pdrec.jsonl.gz pair.json.gz
+policydiff diff pair.json.gz --stat
+policydiff compare pair.json.gz --html compare.html
+```
+
+See [`sdk/cpp/example.cpp`](../sdk/cpp/example.cpp) for a runnable rollout example that overrides global `operator new` to assert zero heap allocations in the hot loop.
+
 ## Common policy runner interface
 
 To roll out and compare policies from any framework (SB3, ONNX, TorchScript, JAX, LeRobot, or custom code) through one interface, implement `PolicyRunner` (`reset(seed=None)` and `predict(obs) -> action`) or pass a plain `predict(obs)` callable:
@@ -66,6 +116,8 @@ alt_actions = same_input_actions(runner_b, recorded_observations, seed=0)
 
 ## CSV and Parquet logs
 
+Use `policydiff import` to auto-detect and validate CSV/TSV/Parquet logs alongside other formats (see [Import recordings with the CLI](integrations.md#import-recordings-with-the-cli)), or use `policydiff tabular` when you need explicit CLI column flags:
+
 Convert generic CSV/TSV logs with zero extra dependencies, or Parquet logs with `python -m pip install '.[logs]'`. Map columns by exact name, comma-separated list, or `fnmatch` glob (`q_*`, `cmd_*`):
 
 ```bash
@@ -74,16 +126,46 @@ policydiff tabular run_a.csv run_b.csv pair.json \
     --episode episode --seed seed --dt 0.02
 policydiff tabular run_a.parquet run_a.json \
     --time t --state q_hip,q_knee --action 'cmd_*' --resample-irregular
+policydiff tabular run_a.csv run_b.csv pair.json \
+    --time t_ms --time-unit ms --state 'q_*' --action 'cmd_*' \
+    --resample-irregular --nan-policy ffill
+policydiff tabular run_a.csv run_b.csv pair.json \
+    --time t --state 'q_*' --action 'cmd_*' --fps 30 --dt-tol 1e-5 --drop-nan
 ```
 
 - **Grouping and pairing**. Pass one input plus an output JSON (or `-o/--output`) to write a single-run trace for `policydiff diff run_a.json run_b.json`, or pass two inputs plus an output JSON to write a paired file directly. End the output path in `.json.gz` to gzip it automatically. `--episode` groups rows into separate episodes and `--seed` attaches each episode's integer seed.
-- **Irregular timestamps**. Without `--dt` or `--resample-irregular`, timestamps must be regular (checked by `interval()`). Passing `--dt` resamples onto that exact uniform step; `--resample-irregular` resamples irregular logs onto their median step. Continuous state and reward signals use linear interpolation while action commands use zero-order hold.
-- **Python API**. Import `tabular`, `csv_log`, `parquet_log`, and `resample_samples` from `policydiff.adapters`:
+- **Timestamp units (`--time-unit s|ms|us|ns`)**. Convert millisecond, microsecond, or nanosecond hardware logs directly to seconds without preprocessing. Integer epoch timestamps are offset-subtracted before scaling so nanosecond precision is preserved.
+- **Irregular timestamps and shared A+B grid**. Without `--dt` or `--resample-irregular`, timestamps must be regular (checked by `interval()`, default relative jitter tolerance `0.1`). Passing `--dt` resamples onto that exact uniform step. Passing `--resample-irregular` resamples a single irregular log onto its median step; when pairing two logs without `--dt`, it derives a shared target `dt` from the combined A+B timestamp deltas (rounded cleanly) so baseline and candidate land on the exact same `dt`. Continuous state and reward signals use linear interpolation while action commands use zero-order hold, and each resampled run records structured `resampling` metadata (`method`, `action_method`, `target_dt`, `source_samples`, `output_samples`, `source_irregular`).
+- **Rate snapping (`--fps`, `--dt-tol`)**. Pass `--fps` (e.g. `--fps 30`) to snap regular `dt` values close to `1/fps`—such as float32 LeRobot or ROS timestamps differing by ~`1e-9` s—onto the exact nominal interval. `--dt-tol` sets the relative tolerance for `1/fps` snapping and paired `dt` matching (default `1e-5`, with `abs_tol=min(1e-9, dt_tol)`). Pass `--dt-tol 0` to require exact equality.
+- **Non-finite values and ingestion warnings (`--nan-policy`, `--drop-nan`, `--ffill-nan`)**. By default (`--nan-policy error`), non-finite values (`NaN`, `±Inf`) or empty numeric cells raise an error. Use `--drop-nan` (shorthand for `--nan-policy drop`) to drop affected rows, or `--ffill-nan` (shorthand for `--nan-policy ffill`) to forward-fill state, action, and reward columns chronologically within each episode (dropping leading rows with no prior finite value, and dropping rows whose timestamp itself is non-finite). Conflicting flag combinations (such as `--drop-nan --ffill-nan` or `--nan-policy error --drop-nan`) are rejected. Dropped rows, filled values, and excluded late-joining TF frames are reported as structured warnings on `stderr` (and via Python `warnings` / optional `warnings_out=[]`).
+- **Time origin and clock alignment (`--clock relative|shared`)**. Every tabular run records its original first timestamp in seconds as `time_origin` (even on uniform grids). When pairing two logs:
+  - `--clock relative` (default) pairs samples relative to each run's start time. When start times differ, `clock_alignment` (`mode: "relative"`, `origin_a`, `origin_b`, `offset_seconds`) is stored on the episode, a warning is printed to `stderr`, and `policydiff diff` surfaces the offset even when signal error is zero.
+  - `--clock shared` aligns both runs onto their overlapping absolute time window `[max(t0_a, t0_b), min(t1_a, t1_b)]` on a shared uniform grid (`dt` or the common interval), storing `overlap_start` and `overlap_end` in `clock_alignment`. Non-overlapping windows (or overlaps leaving fewer than 2 shared samples) fail with a `ValueError` reporting both original time ranges.
+- **Python API**. Import `resample` and `align_pair` from `policydiff` (or `policydiff.adapters`), and `tabular`, `csv_log`, `parquet_log`, `resample_samples`, `interval`, `lerobot`, and `ros2_mcap` from `policydiff.adapters`:
 
 ```python
+from policydiff import align_pair, resample, save_episodes
 from policydiff.adapters import csv_log, parquet_log, tabular
 
-run, dt = csv_log("run.csv", time="t", state="q_*", action="cmd_*", dt=0.02)
+# Resample an already-loaded Run with explicit timestamps
+resampled = resample(raw_run, timestamps, dt=0.02, method="linear", action_method="zoh")
+print(resampled.resampling)
+
+# Align two Runs recorded at different rates onto a shared dt (defaults to min(dt_a, dt_b))
+ep = align_pair(run_a, 0.02, run_b, 0.05, task="Reach", seed=0)
+save_episodes("pair.json", [ep])
+
+warnings_list = []
+run, dt = csv_log(
+    "run_ms.csv",
+    time="t_ms",
+    time_unit="ms",
+    state="q_*",
+    action="cmd_*",
+    resample_irregular=True,
+    nan_policy="ffill",
+    warnings_out=warnings_list,
+)
 episodes = parquet_log(
     "rollouts.parquet",
     time="t",
