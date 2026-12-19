@@ -48,7 +48,8 @@ function Chart({
   seek,
   label,
 }: ChartProps & { data: ReturnType<typeof series>; label: string }) {
-  const { end, lines, area } = data;
+  const { end, sharedEnd, lines, area } = data;
+  const pct = (i: number) => (end > 0 ? (i / end) * 100 : 0) + "%";
   return (
     <div className="relative chart">
       <svg
@@ -59,6 +60,17 @@ function Chart({
       >
         <path d="M0 10H1000M0 45H1000M0 80H1000" stroke="#34383e" />
         <polygon fill="#42362f" points={area} />
+        {sharedEnd < end && (
+          <line
+            x1={(sharedEnd / end) * 1000}
+            x2={(sharedEnd / end) * 1000}
+            y1="0"
+            y2="90"
+            stroke="#69717a"
+            strokeDasharray="4 3"
+            vectorEffect="non-scaling-stroke"
+          />
+        )}
         {lines.map((p, i) => (
           <polyline
             key={i}
@@ -72,7 +84,7 @@ function Chart({
       </svg>
       <div
         className="absolute inset-y-0 w-px bg-gray-300"
-        style={{ left: (frame / end) * 100 + "%" }}
+        style={{ left: pct(frame) }}
       />
       <input
         type="range"
@@ -96,16 +108,21 @@ function ExtraChart({
 }: ChartProps & { ep: Episode; field: Field; remove: () => void }) {
   const { name, col, unit } = field;
   const data = useMemo(() => series(ep, col), [ep, col]);
+  const a = ep.runs[0].frames[frame]?.[col];
+  const b = ep.runs[1].frames[frame]?.[col];
+  const shared = a !== undefined && b !== undefined;
   return (
     <>
       <div className="flex items-center gap-2 mt-2">
         <b className="truncate mr-auto">{name}</b>
         <code className="shrink-0">
-          Δ{" "}
-          {signed(
-            ep.runs[1].frames[frame][col] - ep.runs[0].frames[frame][col],
-          )}{" "}
-          {unit}
+          {shared ? (
+            <>
+              Δ {signed(b - a)} {unit}
+            </>
+          ) : (
+            "Δ — (run ended)"
+          )}
         </code>
         <button aria-label={"Remove " + name} onClick={remove}>
           ×
@@ -196,10 +213,15 @@ function App() {
   const { col, name, unit } = fields[signal];
   const [extra, setExtra] = useState<number[]>([]);
   const primary = useMemo(() => series(ep, col), [ep, col]);
-  const { peak, end, gap } = primary;
-  const frame = position ?? peak;
-  const frames = ep.runs.map((r) => r.frames[frame]);
-  const values = frames.map((f) => f[col]);
+  const { peak, end, sharedEnd, gap } = primary;
+  const frame = Math.min(end, position ?? peak);
+  const rawFrames = ep.runs.map((r) => r.frames[frame]);
+  const ended = ep.runs.map((r) => frame >= r.frames.length);
+  const hopperFrames = ep.runs.map(
+    (r) => r.frames[Math.min(frame, r.frames.length - 1)],
+  );
+  const values = rawFrames.map((f) => (f ? f[col] : undefined));
+  const shared = frame <= sharedEnd && values[0] !== undefined && values[1] !== undefined;
   const time = (i: number) => format(i * ep.dt);
   function seek(n: number) {
     play(false);
@@ -256,8 +278,8 @@ function App() {
   });
   const shorter = ep.runs.find(
     (r) =>
-      r.frames.length === end + 1 &&
-      ep.runs.some((s) => s.frames.length > end + 1),
+      r.frames.length === sharedEnd + 1 &&
+      ep.runs.some((s) => s.frames.length > sharedEnd + 1),
   );
   return (
     <div className="viewer">
@@ -395,24 +417,48 @@ function App() {
                 className={"stage relative flex " + (overlay ? "merged" : "")}
               >
                 {!ep.signals && (
-                  <Hopper frames={frames} overlay={overlay} reset={reset} />
+                  <Hopper
+                    frames={hopperFrames}
+                    ended={ended}
+                    overlay={overlay}
+                    reset={reset}
+                  />
                 )}
                 {ep.runs.map((r, i) => {
-                  const image: unknown = frames[i].at(-1);
+                  const row = rawFrames[i];
+                  const val = values[i];
+                  const isEnded = ended[i];
+                  const endedAt = format((r.frames.length - 1) * ep.dt, 2);
+                  const image: unknown = row ? row.at(-1) : undefined;
                   return (
                     <figure
                       key={i}
-                      className="relative flex-1 min-w-0 flex flex-col justify-between pointer-events-none"
+                      className={
+                        "relative flex-1 min-w-0 flex flex-col justify-between pointer-events-none" +
+                        (isEnded ? " ended" : "")
+                      }
                     >
                       <figcaption className="flex items-center gap-2">
                         <i style={{ background: colors[i] }} />
                         <b className="truncate">{r.name}</b>
-                        <small className="ml-auto">
-                          {i ? "Candidate" : "Baseline"}
-                        </small>
+                        {isEnded ? (
+                          <span className="ended-badge ml-auto">
+                            Ended at {endedAt} s
+                          </span>
+                        ) : (
+                          <small className="ml-auto">
+                            {i ? "Candidate" : "Baseline"}
+                          </small>
+                        )}
                       </figcaption>
                       {ep.signals &&
-                        (typeof image === "string" ? (
+                        (isEnded ? (
+                          <div className="text-center">
+                            <span>{name}</span>
+                            <div className="text-2xl font-mono">—</div>
+                            <small>Ended at {endedAt} s</small>
+                          </div>
+                        ) : typeof image === "string" ? (
                           <img
                             className="absolute inset-0 size-full object-contain"
                             alt={r.name}
@@ -422,14 +468,16 @@ function App() {
                           <div className="text-center">
                             <span>{name}</span>
                             <div className="text-2xl font-mono">
-                              {format(values[i])} {unit}
+                              {format(val!)} {unit}
                             </div>
                           </div>
                         ))}
                       <code>
-                        {ep.signals
-                          ? format(values[i])
-                          : format(frames[i][1]) + " m"}
+                        {isEnded
+                          ? "—"
+                          : ep.signals
+                            ? format(val!)
+                            : format(row![1]) + " m"}
                       </code>
                     </figure>
                   );
@@ -493,7 +541,13 @@ function App() {
                     ))}
                   </select>
                   <code>
-                    Δ {signed(values[1] - values[0])} {unit}
+                    {shared ? (
+                      <>
+                        Δ {signed(values[1]! - values[0]!)} {unit}
+                      </>
+                    ) : (
+                      "Δ — (run ended)"
+                    )}
                   </code>
                 </div>
                 <Chart
@@ -570,8 +624,10 @@ function App() {
                             {field.name}
                           </button>
                         </td>
-                        {frames.map((f, k) => (
-                          <td key={k}>{format(f[field.col])}</td>
+                        {rawFrames.map((f, k) => (
+                          <td key={k} className={f ? "" : "ended"}>
+                            {f ? format(f[field.col]) : "—"}
+                          </td>
                         ))}
                       </tr>
                     ))}
@@ -583,11 +639,13 @@ function App() {
           <footer>
             {shorter && (
               <b>
-                {shorter.name} ended at {time(end)} s.{" "}
+                {shorter.name} ended at {format(sharedEnd * ep.dt, 2)} s
+                (shared samples 0–{sharedEnd}).{" "}
               </b>
             )}
             Peak {name.toLowerCase()} gap was {format(gap)}
-            {unit && " " + unit} at {time(peak)} s.
+            {unit && " " + unit} at {time(peak)} s
+            {shorter ? " (over shared samples)." : "."}
           </footer>
         </div>
       </div>
