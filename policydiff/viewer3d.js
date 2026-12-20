@@ -12,7 +12,11 @@ const modelView = (() => {
     scale = {},
     series = [],
     heat = true,
-    fit;
+    fit,
+    robotBodies = new Set(),
+    staticEnvBodies = new Set(),
+    dynamicEnvBodies = new Set(),
+    mobile = false;
   const stops = ['#314c84', '#309eac', '#f1ca60', '#ff843b', '#ef414c'];
   function shade(fraction) {
     let u = Math.min(3.99999, Math.max(0, fraction * 4)),
@@ -74,6 +78,60 @@ const modelView = (() => {
       return { arr, max, peak: arr.indexOf(max) };
     });
     if (model && (!keepView || !fit)) {
+      robotBodies = new Set();
+      staticEnvBodies = new Set();
+      dynamicEnvBodies = new Set();
+      const children = Array.from({ length: model.bodies }, () => []);
+      for (let i = 1; i < model.bodies; i++) children[model.parents[i]].push(i);
+      if (model.joints.length) {
+        for (const j of model.joints) {
+          let b = j.body;
+          while (b > 0 && !robotBodies.has(b)) {
+            robotBodies.add(b);
+            b = model.parents[b];
+          }
+        }
+        const queue = [...robotBodies];
+        while (queue.length) {
+          const b = queue.pop();
+          for (const c of children[b])
+            if (!robotBodies.has(c)) {
+              robotBodies.add(c);
+              queue.push(c);
+            }
+        }
+      } else {
+        for (let b = 1; b < model.bodies; b++) robotBodies.add(b);
+      }
+      const refPose = runs[0].motion.poses[0];
+      for (let b = 1; b < model.bodies; b++) {
+        if (robotBodies.has(b)) continue;
+        let moved = false;
+        for (const r of runs) {
+          for (const pose of r.motion.poses) {
+            for (let c = 0; c < 7; c++) {
+              if (Math.abs(pose[b][c] - refPose[b][c]) >= 1e-4) {
+                moved = true;
+                break;
+              }
+            }
+            if (moved) break;
+          }
+          if (moved) break;
+        }
+        if (moved) dynamicEnvBodies.add(b);
+        else staticEnvBodies.add(b);
+      }
+      let maxDisp = 0;
+      const start = refPose[1];
+      for (const r of runs)
+        for (const pose of r.motion.poses)
+          maxDisp = Math.max(
+            maxDisp,
+            Math.hypot(pose[1][0] - start[0], pose[1][1] - start[1]),
+          );
+      mobile = maxDisp > 1.5;
+
       const bounds = new T.Box3(),
         v = new T.Vector3();
       for (const r of runs)
@@ -394,7 +452,11 @@ const modelView = (() => {
       }
       const pts = runs[t].frames.map((f, i) =>
         model
-          ? new T.Vector3().fromArray(runs[t].motion.poses[i].at(-1))
+          ? new T.Vector3().fromArray(
+              mobile
+                ? runs[t].motion.poses[i][1]
+                : runs[t].motion.poses[i].at(-1),
+            )
           : new T.Vector3(f[0], 0, f[1]),
       );
       const path = new T.Line(
@@ -448,10 +510,28 @@ const modelView = (() => {
     const rowIndex = (t) => Math.min(pos(t, idx), runs[t].frames.length - 1);
     const at = (t) => runs[t].frames[rowIndex(t)];
     const mid = robots.reduce((v, r) => v + at(r.t)[0], 0) / robots.length;
-    const center = model ? fit.center : new T.Vector3(mid, 0, 0.83);
-    const radius = model
-      ? fit.radius
-      : Math.max(1.14, ((Math.abs(mid - at(k)[0]) + 0.8) * h) / w);
+    let center, radius;
+    if (model && mobile) {
+      const pts = robots.map((r) => runs[r.t].motion.poses[rowIndex(r.t)][1]);
+      center = new T.Vector3(
+        pts.reduce((s, p) => s + p[0], 0) / pts.length,
+        pts.reduce((s, p) => s + p[1], 0) / pts.length,
+        Math.max(
+          0.35,
+          Math.min(0.95, pts.reduce((s, p) => s + p[2], 0) / pts.length),
+        ),
+      );
+      const halfSep =
+        pts.length === 2
+          ? Math.hypot(pts[0][0] - pts[1][0], pts[0][1] - pts[1][1]) / 2
+          : 0;
+      radius = overlay ? Math.max(2.8, halfSep + 1.8) : 2.8;
+    } else {
+      center = model ? fit.center : new T.Vector3(mid, 0, 0.83);
+      radius = model
+        ? fit.radius
+        : Math.max(1.14, ((Math.abs(mid - at(k)[0]) + 0.8) * h) / w);
+    }
     const extent = (radius * Math.max(1, h / w)) / zoom;
     camera.left = -(camera.right = (extent * w) / h);
     camera.bottom = -(camera.top = extent);
@@ -469,6 +549,8 @@ const modelView = (() => {
     camera.updateProjectionMatrix();
     grid.scale.setScalar(radius * 0.54);
     grid.position.x = Math.round(center.x / (radius * 0.27)) * radius * 0.27;
+    if (model && mobile)
+      grid.position.y = Math.round(center.y / (radius * 0.27)) * radius * 0.27;
     const differences = new Map();
     if (heat && idx <= common)
       joints.forEach((j, i) => {
@@ -503,14 +585,38 @@ const modelView = (() => {
         Math.max(0, step - 130),
         Math.min(131, step + 1),
       );
+      const pose0 = model ? runs[0].motion.poses[rowIndex(0)] : null;
+      const pose1 = model ? runs[1].motion.poses[rowIndex(1)] : null;
       for (const { obj, body, base, alpha } of parts) {
+        if (overlay && t === 1 && model && staticEnvBodies.has(body)) {
+          obj.visible = false;
+          continue;
+        }
+        if (overlay && t === 1 && model && dynamicEnvBodies.has(body)) {
+          const p0 = pose0[body],
+            p1 = pose1[body];
+          const posDiff = Math.hypot(
+            p0[0] - p1[0],
+            p0[1] - p1[1],
+            p0[2] - p1[2],
+          );
+          const dot = Math.abs(
+            p0[3] * p1[3] + p0[4] * p1[4] + p0[5] * p1[5] + p0[6] * p1[6],
+          );
+          if (posDiff <= 0.02 && 1 - dot <= 0.01) {
+            obj.visible = false;
+            continue;
+          }
+        }
+        obj.visible = true;
         const mat = obj.material;
         let b = body;
         while (model && b > 0 && !differences.has(b)) b = model.parents[b];
         const level = differences.get(b);
         mat.color.copy(base);
         if (level !== undefined) mat.color.copy(shade(level));
-        else if (overlay) mat.color.lerp(tint, 0.6);
+        else if (overlay && (!model || robotBodies.has(body)))
+          mat.color.lerp(tint, 0.6);
         mat.opacity =
           alpha * (!frame(t) ? 0.23 : overlay && t === 1 ? 0.48 : 1);
         mat.depthWrite = mat.opacity >= 0.99;

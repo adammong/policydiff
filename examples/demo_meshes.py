@@ -28,4 +28,8 @@ def shrink(run, *, max_faces=1500, digits=5):
         mesh["faces"] = np.asarray(faces).ravel().tolist()
     run.motion["poses"] = np.round(run.motion["poses"], digits).tolist()
     run.motion["qpos"] = np.round(run.motion["qpos"], digits).tolist()
+    run.frames = [
+        [round(v, digits) if isinstance(v, float) else v for v in row]
+        for row in run.frames
+    ]
     return run
