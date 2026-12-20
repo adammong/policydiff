@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="compare.css">
+<title>PolicyDiff · Compare</title>
+<div id="root" data-classic>
+  <p role="status">Loading demo…</p>
+  <a href="classic.html">Open classic viewer</a>
+</div>
+<script type="application/json" id="recordings"></script>
+<script type="module">
+  const params = new URLSearchParams(location.search);
+  const demos = DEMO_SOURCES;
+  const key = params.get("demo");
+  const demo = Object.hasOwn(demos, key) ? key : "demo";
+  const root = document.getElementById("root");
+  if (params.has("url")) {
+    location.replace("classic.html" + location.search + location.hash);
+  } else {
+    root.dataset.demo = demo;
+    root.querySelector("a").href = "classic.html?demo=" + demo;
+    try {
+      const response = await fetch(demos[demo]);
+      if (!response.ok) throw Error("HTTP " + response.status);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      // Static hosts may already have decoded the gzip response.
+      const data = bytes[0] === 31 && bytes[1] === 139
+        ? await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text()
+        : new TextDecoder().decode(bytes);
+      document.getElementById("recordings").textContent = data;
+      await import("./compare.js");
+    } catch (error) {
+      root.querySelector('[role=status]').textContent = "Could not load demo. " + error.message;
+    }
+  }
+</script>
+</html>

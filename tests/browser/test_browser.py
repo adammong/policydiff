@@ -348,6 +348,9 @@ if __name__ == "__main__":
             p4.on("pageerror", lambda e: errors.append(e))
             p4.on("request", lambda req: requests.append(req.url))
             p4.goto(site_url)
+            p4.locator(".stage canvas").wait_for()
+            assert p4.get_by_label("Demo", exact=True).input_value() == "demo"
+            p4.get_by_role("link", name="Classic viewer").click()
             p4.wait_for_function("document.querySelectorAll('.heatRow').length === 3")
             p4.click("#peak")
             assert "302" in p4.inner_text("#frame")

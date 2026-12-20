@@ -728,6 +728,11 @@ nav h1,
 nav h1 {
   max-width: 100%;
 }
+nav h1 select {
+  max-width: 100%;
+  font: inherit;
+  letter-spacing: inherit;
+}
 nav span.desktop {
   white-space: nowrap;
 }

@@ -12,6 +12,10 @@ from urllib.parse import quote
 
 EXPECTED_ASSETS = (
     "index.html",
+    "classic.html",
+    "compare.js",
+    "compare.css",
+    "compare-LICENSE.txt",
     "app.js",
     "three.min.js",
     "viewer3d.js",
@@ -109,8 +113,35 @@ def verify_site(site_dir):
                     )
                     page.on("request", lambda req: requested_urls.append(req.url))
 
-                    # 1. Bundled Hopper demo loads cleanly with split assets & lazy arm.json.gz
-                    page.goto(base_url, wait_until="networkidle")
+                    # The public landing page must use Compare for every robot.
+                    page.goto(base_url)
+                    picker = page.get_by_label("Demo", exact=True)
+                    for count, kind in enumerate(("demo", "arm", "humanoid", "bimanual")):
+                        if kind != "demo":
+                            picker.select_option(kind)
+                            page.wait_for_url(f"**/?demo={kind}*")
+                        canvas = page.locator(".stage canvas")
+                        canvas.wait_for()
+                        assert canvas.evaluate("c => !!c.getContext('webgl2')")
+                        assert picker.input_value() == kind
+                        assert sum(u.endswith(".json.gz") for u in requested_urls) == count
+                        page.get_by_role("button", name="Analyze", exact=True).click()
+                        page.locator(".inspector").wait_for()
+                        page.get_by_role("button", name="Play", exact=True).click()
+                        page.get_by_role("button", name="Pause", exact=True).click()
+                        page.get_by_role("button", name="Overlay", exact=True).click()
+                        page.get_by_role("button", name="Split", exact=True).click()
+                        assert f"demo={kind}" in page.url or kind == "demo"
+
+                    page.get_by_role("link", name="Classic viewer").click()
+                    page.wait_for_function(
+                        "() => document.querySelectorAll('.heatRow').length === 16"
+                    )
+                    assert page.input_value("#changeRobot") == "bimanual"
+                    requested_urls.clear()
+
+                    # Classic still supports the original analysis and import flows.
+                    page.goto(base_url + "classic.html", wait_until="networkidle")
                     page.wait_for_function(
                         "() => document.querySelectorAll('.heatRow').length === 3"
                     )
