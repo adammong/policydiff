@@ -210,11 +210,12 @@ def render_comparison(inputs, *, classic=False):
 
 
 # Demos a split-asset site lazily loads. Hopper and UR5e are also inlined by render();
-# the larger humanoid and bimanual demos ship only with export-site.
+# the larger humanoid, quadruped and bimanual demos ship only with export-site.
 SITE_DEMOS = {
     "demo": "episodes.json",
     "arm": "arm.json.gz",
     "humanoid": "humanoid.json.gz",
+    "quadruped": "quadruped.json.gz",
     "bimanual": "bimanual.json.gz",
 }
 

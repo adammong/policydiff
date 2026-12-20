@@ -62,9 +62,10 @@ import "./style.css";
 const demo = document.getElementById("root")?.dataset.demo;
 const demos = [
   ["demo", "Hopper"],
+  ["humanoid", "Unitree G1 · Crowded plaza"],
+  ["quadruped", "Unitree Go2 · Obstacle course"],
+  ["bimanual", "ALOHA · Cluttered assembly"],
   ["arm", "UR5e · Tracking"],
-  ["humanoid", "Unitree G1 · Squat"],
-  ["bimanual", "ALOHA · Bar handover"],
 ];
 const episodes: Episode[] = JSON.parse(
   document.getElementById("recordings")!.textContent!,
@@ -87,10 +88,7 @@ function defaultState(ep: Episode) {
   const close = firstClose(ep);
   return {
     signal: (close?.column ?? 1) - 1,
-    frame:
-      close?.row ??
-      { arm: 58, humanoid: 95, bimanual: 205 }[demo ?? ""] ??
-      null,
+    frame: close?.row ?? { arm: 58 }[demo ?? ""] ?? null,
   };
 }
 
@@ -1393,7 +1391,7 @@ function App() {
               >
                 {(!ep.signals || ep.model) && (
                   <Replay3D
-                    humanoid={demo === "humanoid"}
+                    episode={ep}
                     model={ep.model}
                     poses={ep.runs.map(
                       (run, i) =>

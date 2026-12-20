@@ -22,6 +22,7 @@ EXPECTED_ASSETS = (
     "episodes.json",
     "arm.json.gz",
     "humanoid.json.gz",
+    "quadruped.json.gz",
     "bimanual.json.gz",
     "three-LICENSE.txt",
 )
@@ -116,7 +117,9 @@ def verify_site(site_dir):
                     # The public landing page must use Compare for every robot.
                     page.goto(base_url)
                     picker = page.get_by_label("Demo", exact=True)
-                    for count, kind in enumerate(("demo", "arm", "humanoid", "bimanual")):
+                    for count, kind in enumerate(
+                        ("demo", "arm", "humanoid", "quadruped", "bimanual")
+                    ):
                         if kind != "demo":
                             picker.select_option(kind)
                             page.wait_for_url(f"**/?demo={kind}*")
@@ -152,13 +155,13 @@ def verify_site(site_dir):
                     assert any(u.endswith("/three.min.js") for u in requested_urls)
                     assert any(u.endswith("/viewer3d.js") for u in requested_urls)
                     assert any(u.endswith("/app.js") for u in requested_urls)
-                    for lazy in ("arm", "humanoid", "bimanual"):
+                    for lazy in ("arm", "humanoid", "quadruped", "bimanual"):
                         assert not any(
                             u.endswith(f"/{lazy}.json.gz") for u in requested_urls
                         ), lazy
                     assert page.eval_on_selector_all(
                         "#changeRobot option", "os => os.map(o => o.value)"
-                    ) == ["demo", "arm", "humanoid", "bimanual"]
+                    ) == ["demo", "arm", "humanoid", "quadruped", "bimanual"]
 
                     # 2. Privacy notice is visible in header and Import modal
                     privacy = page.locator("#privacyNotice")
@@ -195,10 +198,26 @@ def verify_site(site_dir):
                     assert page.evaluate("ep.model.geoms.length") == 20
                     assert page.locator(".heatRow output").nth(2).inner_text() == "0.324 rad"
 
-                    # 4b. Humanoid and bimanual demos load lazily from the picker
+                    # 4b. Humanoid, quadruped and bimanual demos load lazily from the picker
                     for kind, title, joints, outcomes in (
-                        ("humanoid", "Unitree G1 · Squat", 29, ["Completed", "Fell"]),
-                        ("bimanual", "ALOHA · Bar handover", 16, ["Placed", "Dropped"]),
+                        (
+                            "humanoid",
+                            "Unitree G1 · Crowded plaza",
+                            29,
+                            ["Reached goal", "Fell"],
+                        ),
+                        (
+                            "quadruped",
+                            "Unitree Go2 · Obstacle course",
+                            12,
+                            ["Collision", "Reached (collision)"],
+                        ),
+                        (
+                            "bimanual",
+                            "ALOHA · Cluttered assembly",
+                            16,
+                            ["Placed (2/2)", "Collision (1/2)"],
+                        ),
                     ):
                         page.select_option("#changeRobot", kind)
                         page.wait_for_function(

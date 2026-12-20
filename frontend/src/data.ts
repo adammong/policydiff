@@ -1,14 +1,22 @@
 export type Frame = number[];
-// The three bundled articulated demos use MuJoCo mesh and box geometry.
+// Bundled articulated demos support all six MuJoCo geom kinds.
 export type DemoModel = {
   bodies: number;
+  parents?: number[];
+  joints?: { name: string; body: number; unit: string; column: number }[];
   meshes: Record<string, { vertices: number[]; faces: number[] }>;
   geoms: ({
     body: number;
     quat: number[];
     pos: number[];
     color: number[];
-  } & ({ kind: "mesh"; mesh: string } | { kind: "box"; size: number[] }))[];
+  } & (
+    | { kind: "mesh"; mesh: string }
+    | {
+        kind: "box" | "sphere" | "ellipsoid" | "cylinder" | "capsule";
+        size: number[];
+      }
+  ))[];
 };
 export type Run = {
   motion?: { poses: number[][][] };
@@ -480,7 +488,7 @@ export function bookmarkFragment(b: Bookmark): string {
   return "#" + params.toString();
 }
 
-const FAILURE_OUTCOME = /fail|terminat|crash|fall|abort|error|collision/i;
+const FAILURE_OUTCOME = /fail|terminat|crash|fall|fell|drop|abort|error|collision/i;
 const MILESTONE_DELAY_SECONDS = 0.5;
 
 export function isScored(ep: Episode): boolean {

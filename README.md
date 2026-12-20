@@ -4,7 +4,7 @@
 
 Compare two robot policies on the same task. Replay recordings side by side, find where their actions diverge, and flag regressions in CI.
 
-**[Try it in your browser →](https://adammong.github.io/policydiff/)** Compare SAC and TD3 on Hopper, a UR5e arm with delayed commands, a Unitree G1 humanoid that falls mid-squat, and an ALOHA bimanual handover that drops the bar.
+**[Try it in your browser →](https://adammong.github.io/policydiff/)** Compare SAC and TD3 on Hopper, two pretrained Unitree G1 RL policies in a crowded plaza, two pretrained Unitree Go2 RL policies on an obstacle course, a cluttered two-stage ALOHA bimanual assembly task, and a UR5e arm with delayed commands.
 
 ## Quickstart
 
