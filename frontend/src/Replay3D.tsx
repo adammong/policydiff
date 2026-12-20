@@ -1,14 +1,65 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import * as T from "three";
-import type { Frame } from "./data";
+import type { Frame, DemoModel } from "./data";
 
 type Pose = {
   frames: Frame[];
+  model?: DemoModel;
+  humanoid: boolean;
+  poses: (number[][] | undefined)[];
   ended?: boolean[];
   overlay: boolean;
   reset: number;
 };
-function createStage(canvas: HTMLCanvasElement) {
+
+function transform(
+  obj: T.Object3D,
+  position: number[],
+  rotation = position,
+  offset = 3,
+) {
+  obj.position.fromArray(position);
+  const [w, x, y, z] = rotation.slice(offset);
+  obj.quaternion.set(x, y, z, w).normalize();
+}
+
+function articulatedRig(model: DemoModel, tint: number) {
+  const root = new T.Group();
+  // MuJoCo's vertical axis is Z. The replay stage uses Y.
+  root.rotation.x = -Math.PI / 2;
+  const bodies = Array.from({ length: model.bodies }, () => new T.Group());
+  root.add(...bodies);
+  const parts = model.geoms.map((g) => {
+    let geometry: T.BufferGeometry;
+    if (g.kind === "box") {
+      const [x, y, z] = g.size;
+      geometry = new T.BoxGeometry(2 * x, 2 * y, 2 * z);
+    } else {
+      const mesh = model.meshes[g.mesh];
+      geometry = new T.BufferGeometry();
+      geometry.setAttribute(
+        "position",
+        new T.Float32BufferAttribute(mesh.vertices, 3),
+      );
+      geometry.setIndex(mesh.faces);
+      geometry.computeVertexNormals();
+    }
+    const [r, gc, b] = g.color;
+    const color = new T.Color()
+      .setRGB(r, gc, b, T.SRGBColorSpace)
+      .lerp(new T.Color(tint), 0.15);
+    const part = new T.Mesh(
+      geometry,
+      new T.MeshStandardMaterial({ color, roughness: 0.52, metalness: 0.18 }),
+    );
+    transform(part, g.pos, g.quat, 0);
+    part.castShadow = part.receiveShadow = true;
+    bodies[g.body].add(part);
+    return part;
+  });
+  return { root, bodies, parts };
+}
+function createStage(canvas: HTMLCanvasElement, model?: DemoModel) {
   const scene = canvas.parentElement!;
   const renderer = new T.WebGLRenderer({ canvas, antialias: true });
   renderer.setPixelRatio(Math.min(2, devicePixelRatio));
@@ -60,22 +111,29 @@ function createStage(canvas: HTMLCanvasElement) {
   floor.rotation.x = -Math.PI / 2;
   floor.receiveShadow = true;
   stage.add(floor);
-  const rigs = [0x80b6fb, 0xf4996a].map((color) => {
-    const mat = new T.MeshStandardMaterial({
-      color,
-      metalness: 0.11,
-      roughness: 0.34,
-    });
-    return [0.05, 0.05, 0.04, 0.06].map((r, j) => {
-      const mesh = new T.Mesh(
-        new T.CapsuleGeometry(r, [0.4, 0.45, 0.5, 0.39][j], 12, 32),
-        mat,
-      );
-      mesh.castShadow = mesh.receiveShadow = true;
-      stage.add(mesh);
-      return mesh;
-    });
-  });
+  const colors = [0x80b6fb, 0xf4996a];
+  const robots = model
+    ? colors.map((color) => articulatedRig(model, color))
+    : [];
+  robots.forEach((robot) => stage.add(robot.root));
+  const rigs = model
+    ? []
+    : colors.map((color) => {
+        const mat = new T.MeshStandardMaterial({
+          color,
+          metalness: 0.11,
+          roughness: 0.34,
+        });
+        return [0.05, 0.05, 0.04, 0.06].map((r, j) => {
+          const mesh = new T.Mesh(
+            new T.CapsuleGeometry(r, [0.4, 0.45, 0.5, 0.39][j], 12, 32),
+            mat,
+          );
+          mesh.castShadow = mesh.receiveShadow = true;
+          stage.add(mesh);
+          return mesh;
+        });
+      });
   let yaw = 0.42,
     tilt = 0.26,
     distance = 3.7,
@@ -88,10 +146,27 @@ function createStage(canvas: HTMLCanvasElement) {
     if (canvas.clientWidth !== w || canvas.clientHeight !== h)
       renderer.setSize(w, h);
     const { frames: fs, overlay } = pose;
+    robots.forEach(({ bodies, parts }, k) => {
+      const positions = pose!.poses[k]!;
+      bodies.forEach((body, i) => transform(body, positions[i]));
+      const ghost = overlay && k === 1;
+      parts.forEach(({ material }) => {
+        if (material.transparent !== ghost) {
+          material.transparent = ghost;
+          material.opacity = ghost ? 0.5 : 1;
+          material.depthWrite = !ghost;
+          material.needsUpdate = true;
+        }
+      });
+    });
     renderer.setScissorTest(true);
     let count = overlay ? 1 : 2;
     for (let j = 0; j < count; j++) {
-      let origin = overlay ? (fs[0][0] + fs[1][0]) / 2 : fs[j][0] - 0.2;
+      let origin = model
+        ? 0
+        : overlay
+          ? (fs[0][0] + fs[1][0]) / 2
+          : fs[j][0] - 0.2;
       map.offset.x = origin / 2;
       let dist =
         distance *
@@ -99,13 +174,17 @@ function createStage(canvas: HTMLCanvasElement) {
           ? Math.max(1.1, Math.abs(fs[0][0] - fs[1][0]) * 0.5 + 0.65)
           : 1);
       camera.aspect = w / count / h;
+      if (model) dist = distance * Math.max(1, 1 / camera.aspect);
       camera.updateProjectionMatrix();
       camera.position.set(
         dist * Math.sin(yaw) * Math.cos(tilt),
         0.78 + dist * Math.sin(tilt),
         dist * Math.cos(yaw) * Math.cos(tilt),
       );
-      camera.lookAt(0, 0.78, 0);
+      const center = pose.humanoid ? 0.61 : model ? 0.43 : 0.78;
+      camera.position.y += center - 0.78;
+      camera.lookAt(0, center, 0);
+      robots.forEach(({ root }, k) => (root.visible = overlay || j === k));
       rigs.forEach((rig, k) => {
         const mat = rig[0].material as T.MeshStandardMaterial;
         const isEnded = Boolean(pose!.ended?.[k]);
@@ -151,9 +230,9 @@ function createStage(canvas: HTMLCanvasElement) {
   return {
     draw(next: Pose) {
       if (next.reset !== pose?.reset) {
-        yaw = 0.42;
+        yaw = model ? -0.45 : 0.42;
         tilt = 0.26;
-        distance = 3.7;
+        distance = next.humanoid ? 3.2 : model ? 2.65 : 3.7;
       }
       pose = next;
       renderWorld();
@@ -165,10 +244,12 @@ function createStage(canvas: HTMLCanvasElement) {
         canvas.onlostpointercapture =
         canvas.onwheel =
           null;
-      rigs.flat().forEach((m) => {
-        m.geometry.dispose();
-        m.material.dispose();
-      });
+      [...rigs.flat(), ...robots.flatMap((robot) => robot.parts)].forEach(
+        (m) => {
+          m.geometry.dispose();
+          m.material.dispose();
+        },
+      );
       floor.geometry.dispose();
       floor.material.dispose();
       map.dispose();
@@ -178,19 +259,19 @@ function createStage(canvas: HTMLCanvasElement) {
   };
 }
 
-export function Hopper(pose: Pose) {
+export function Replay3D(pose: Pose) {
   const canvas = useRef<HTMLCanvasElement>(null);
   const stage = useRef<ReturnType<typeof createStage> | null>(null);
   const [error, setError] = useState(false);
   useLayoutEffect(() => {
     try {
-      stage.current = createStage(canvas.current!);
+      stage.current = createStage(canvas.current!, pose.model);
     } catch (e) {
       console.error(e);
       setError(true);
     }
     return () => stage.current?.dispose();
-  }, []);
+  }, [pose.model]);
   useLayoutEffect(() => stage.current?.draw(pose), [pose]);
   if (error)
     return (

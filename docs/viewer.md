@@ -21,6 +21,8 @@ policydiff export-site site_dir pair.json
 policydiff check pair.json --tolerance 5
 ```
 
+With no input recording, `policydiff export-site site_dir` opens Compare with a demo picker above the replay. Choose **Classic viewer** for joint heatmaps, file imports and evaluation summaries. Links with `?url=` and sites exported with a custom recording still open Classic directly.
+
 Exports embed both the demos and the requested data by default; pass `--no-demos` to omit the bundled demos, or use `export-site` to write split static assets. A site lazily loads `arm.json.gz` and the humanoid and bimanual demos (`humanoid.json.gz`, `bimanual.json.gz`), which only ship with `export-site`. Keep exports private when recordings are sensitive. The check command prints paired B minus A returns and duration differences. It exits 1 if any B return drops more than the tolerance in absolute reward units, 0 on pass and 2 for an input error. The demo has one lower return at seed 7. This is a screening threshold, not a significance test. Logs without rewards default to zero and cannot establish a reward regression.
 
 ## Notebooks (JupyterLab, Classic Notebook, VS Code, Colab)

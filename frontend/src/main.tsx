@@ -48,7 +48,7 @@ import {
   type SyncMode,
   type Warp,
 } from "./sync";
-import { Hopper } from "./Hopper";
+import { Replay3D } from "./Replay3D";
 import {
   Header,
   Recordings,
@@ -59,6 +59,13 @@ import {
 } from "./Review";
 import "./style.css";
 
+const demo = document.getElementById("root")?.dataset.demo;
+const demos = [
+  ["demo", "Hopper"],
+  ["arm", "UR5e · Tracking"],
+  ["humanoid", "Unitree G1 · Squat"],
+  ["bimanual", "ALOHA · Bar handover"],
+];
 const episodes: Episode[] = JSON.parse(
   document.getElementById("recordings")!.textContent!,
 );
@@ -80,7 +87,10 @@ function defaultState(ep: Episode) {
   const close = firstClose(ep);
   return {
     signal: (close?.column ?? 1) - 1,
-    frame: close?.row ?? null,
+    frame:
+      close?.row ??
+      { arm: 58, humanoid: 95, bimanual: 205 }[demo ?? ""] ??
+      null,
   };
 }
 
@@ -1108,7 +1118,23 @@ function App() {
                 <PanelLeft />
               </button>
             )}
-            <h1>{ep.task || "Hopper"}</h1>
+            {demo ? (
+              <h1>
+                <select
+                  aria-label="Demo"
+                  value={demo}
+                  onChange={(e) => location.assign("?demo=" + e.target.value)}
+                >
+                  {demos.map(([id, title]) => (
+                    <option key={id} value={id}>
+                      {title}
+                    </option>
+                  ))}
+                </select>
+              </h1>
+            ) : (
+              <h1>{ep.task || "Hopper"}</h1>
+            )}
             <span className="desktop">Seed {ep.seed}</span>
             <select
               className="mobile"
@@ -1205,11 +1231,14 @@ function App() {
             )}
             <div className="ml-auto" />
             {document.getElementById("root")?.hasAttribute("data-classic") && (
-              <a href="/classic" aria-label="Classic viewer">
+              <a
+                href={demo ? "classic.html?demo=" + demo : "/classic"}
+                aria-label="Classic viewer"
+              >
                 Classic<span className="wide"> viewer ↗</span>
               </a>
             )}
-            {!ep.signals && (
+            {(!ep.signals || ep.model) && (
               <>
                 <button
                   title="Reset camera"
@@ -1362,8 +1391,16 @@ function App() {
                     : undefined
                 }
               >
-                {!ep.signals && (
-                  <Hopper
+                {(!ep.signals || ep.model) && (
+                  <Replay3D
+                    humanoid={demo === "humanoid"}
+                    model={ep.model}
+                    poses={ep.runs.map(
+                      (run, i) =>
+                        run.motion?.poses[
+                          Math.min(rows[i], run.frames.length - 1)
+                        ],
+                    )}
                     frames={hopperFrames}
                     ended={ended}
                     overlay={overlay}
@@ -1414,6 +1451,7 @@ function App() {
                         )}
                       </figcaption>
                       {ep.signals &&
+                        !ep.model &&
                         (isEnded ? (
                           <div className="text-center">
                             <span>{name}</span>

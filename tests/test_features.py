@@ -2241,9 +2241,14 @@ const panelStatus = k => byId.get('c' + k).parentElement.previousElementSibling.
 
         index_html = (site_dir / "index.html").read_text(encoding="utf8")
         self.assertLess(len(index_html), 20_000)
-        self.assertIn('<script src="three.min.js"></script>', index_html)
-        self.assertIn('<script src="viewer3d.js"></script>', index_html)
-        self.assertIn('<script src="app.js"></script>', index_html)
+        for name in ("compare.js", "compare.css", "compare-LICENSE.txt"):
+            self.assertTrue((site_dir / name).is_file())
+        self.assertIn('import("./compare.js")', index_html)
+        self.assertIn('href="compare.css"', index_html)
+        classic = (site_dir / "classic.html").read_text(encoding="utf8")
+        self.assertIn('<script src="three.min.js"></script>', classic)
+        self.assertIn('<script src="viewer3d.js"></script>', classic)
+        self.assertIn('<script src="app.js"></script>', classic)
         self.assertIn('"demo": "episodes.json"', index_html)
         self.assertIn('"arm": "arm.json.gz"', index_html)
         self.assertNotIn("shoulder_pan_joint", index_html)

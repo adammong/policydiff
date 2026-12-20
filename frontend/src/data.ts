@@ -1,5 +1,17 @@
 export type Frame = number[];
+// The three bundled articulated demos use MuJoCo mesh and box geometry.
+export type DemoModel = {
+  bodies: number;
+  meshes: Record<string, { vertices: number[]; faces: number[] }>;
+  geoms: ({
+    body: number;
+    quat: number[];
+    pos: number[];
+    color: number[];
+  } & ({ kind: "mesh"; mesh: string } | { kind: "box"; size: number[] }))[];
+};
 export type Run = {
+  motion?: { poses: number[][][] };
   name: string;
   score: number;
   outcome: string;
@@ -7,6 +19,7 @@ export type Run = {
   has_rewards?: boolean;
 };
 export type Episode = {
+  model?: DemoModel;
   gripperEvents?: { row: number; run: number; label: string; column: number }[];
   seed: number;
   task?: string;

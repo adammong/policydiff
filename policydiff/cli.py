@@ -243,13 +243,26 @@ def render_site(out_dir, *, path=None, episodes=None, demos=True):
         sources["initial"] = "initial.json"
     html = (ROOT / "index.html").read_text(encoding="utf8")
     sources_js = json.dumps(sources).replace("<", r"\u003c")
+    demo_site = demos and not path and episodes is None
+    picker = ""
+    if demo_site:
+        for name in ("compare.css", "compare.js", "compare-LICENSE.txt"):
+            (out / name).write_bytes((ROOT / name).read_bytes())
+        template = (ROOT / "site.html").read_text(encoding="utf8")
+        (out / "index.html").write_text(
+            template.replace("DEMO_SOURCES", sources_js), encoding="utf8"
+        )
+        picker = (
+            'const selectedDemo=new URLSearchParams(location.search).get("demo");'
+            'if(Object.hasOwn(sources,selectedDemo))sources.initial=selectedDemo;'
+        )
     scripts = (
-        f"<script>const demo=null,armDemo=null,initial=null,sources={sources_js};</script>"
+        f"<script>const demo=null,armDemo=null,initial=null,sources={sources_js};{picker}</script>"
         '<script src="three.min.js"></script>'
         '<script src="viewer3d.js"></script>'
         '<script src="app.js"></script>'
     )
-    (out / "index.html").write_text(
+    (out / ("classic.html" if demo_site else "index.html")).write_text(
         html.replace(
             '<script>const demo=DATA_HERE;</script><script src="app.js"></script>',
             scripts,
