@@ -5,6 +5,7 @@ import importlib.metadata
 import importlib.util
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -6122,8 +6123,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
             release_step['env'],
             {'GH_TOKEN': '${{ github.token }}', 'TAG_NAME': '${{ github.ref_name }}'},
         )
-        self.assertIn('gh release create "$TAG_NAME" dist/*', release_step['run'])
-        self.assertIn('gh release upload "$TAG_NAME" dist/*', release_step['run'])
+        self.assertIn('gh release create "$TAG_NAME" "${files[@]}"', release_step['run'])
+        self.assertIn('gh release upload "$TAG_NAME" "${files[@]}"', release_step['run'])
 
         for job_name, job in jobs.items():
             for step in job['steps']:
@@ -6149,7 +6150,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 '[project]\nname = "policydiff"\nversion = "1.2.3"\n',
                 encoding='utf-8',
             )
-            env_base = {'PATH': ''}
+            env_base = {k: v for k, v in os.environ.items() if k != 'TAG_NAME'}
 
             ok = subprocess.run(
                 [sys.executable, '-c', script],
