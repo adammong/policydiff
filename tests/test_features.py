@@ -5912,3 +5912,316 @@ class TorchScriptRunnerEdgeCaseTests(unittest.TestCase):
             runner.reset()
             np.testing.assert_array_equal(runner(obs), first)
 
+
+class ReleaseWorkflowTests(unittest.TestCase):
+    REPO_ROOT = Path(__file__).resolve().parent.parent
+    RELEASE_WORKFLOW = REPO_ROOT / '.github' / 'workflows' / 'release.yml'
+    CI_WORKFLOW = REPO_ROOT / '.github' / 'workflows' / 'ci.yml'
+    DEVELOPMENT_DOC = REPO_ROOT / 'docs' / 'development.md'
+
+    @staticmethod
+    def _extract_run_blocks(text):
+        lines = text.splitlines()
+        blocks = []
+        i = 0
+        while i < len(lines):
+            stripped = lines[i].lstrip()
+            if stripped.startswith('run:'):
+                indent = len(lines[i]) - len(stripped)
+                rest = stripped[len('run:'):].strip()
+                if rest in ('|', '|-', '>', '>-'):
+                    block_lines = []
+                    i += 1
+                    while i < len(lines):
+                        line = lines[i]
+                        if not line.strip():
+                            block_lines.append('')
+                            i += 1
+                            continue
+                        if len(line) - len(line.lstrip()) <= indent:
+                            break
+                        block_lines.append(line)
+                        i += 1
+                    blocks.append('\n'.join(block_lines))
+                    continue
+                if rest:
+                    blocks.append(rest)
+            i += 1
+        return blocks
+
+    @staticmethod
+    def _extract_version_check_script(text):
+        marker = "python - <<'EOF'"
+        start = text.index(marker) + len(marker)
+        end = text.index('\n          EOF', start)
+        import textwrap
+
+        return textwrap.dedent(text[start:end].lstrip('\n'))
+
+    def test_release_workflow_unconditional_contract(self):
+        self.assertTrue(self.RELEASE_WORKFLOW.is_file())
+        text = self.RELEASE_WORKFLOW.read_text(encoding='utf-8')
+        ci_text = self.CI_WORKFLOW.read_text(encoding='utf-8')
+
+        for expected in (
+            '- "v*"',
+            'PIP_DISABLE_PIP_VERSION_CHECK: "1"',
+            'group: release-${{ github.ref }}',
+            'cancel-in-progress: false',
+            'TAG_NAME: ${{ github.ref_name }}',
+            'GH_TOKEN: ${{ github.token }}',
+            'tomllib',
+            'python -m build',
+            'twine check dist/*',
+            'working-directory: /tmp',
+            'policydiff ${TAG_NAME#v}',
+            'actions/upload-artifact@v4',
+            'if-no-files-found: error',
+            'actions/download-artifact@v4',
+            'pypa/gh-action-pypi-publish@release/v1',
+            'https://test.pypi.org/legacy/',
+            'https://test.pypi.org/p/policydiff',
+            'https://pypi.org/p/policydiff',
+            'id-token: write',
+            'contents: write',
+            'name: testpypi',
+            'name: pypi',
+            '--repo "$GITHUB_REPOSITORY"',
+            '--verify-tag',
+            '--generate-notes',
+            '--clobber',
+            '--prerelease',
+        ):
+            with self.subTest(expected=expected):
+                self.assertIn(expected, text)
+
+        for forbidden in (
+            'PYPI_API_TOKEN',
+            'TEST_PYPI_API_TOKEN',
+            'secrets.',
+            'password:',
+            '__token__',
+        ):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, text)
+
+        run_blocks = self._extract_run_blocks(text)
+        self.assertGreaterEqual(len(run_blocks), 5)
+        for block in run_blocks:
+            self.assertNotIn('${{ github.ref_name }}', block)
+            self.assertNotIn('${{', block)
+
+        smoke_start = ci_text.index('      - name: Smoke-test the CLI\n')
+        smoke_end = ci_text.index('      - uses: actions/upload-artifact@v4', smoke_start)
+        ci_smoke_commands = [
+            line.strip()
+            for line in ci_text[smoke_start:smoke_end].splitlines()
+            if line.strip().startswith(('/tmp/wheel-env/', 'test -s '))
+        ]
+        self.assertGreaterEqual(len(ci_smoke_commands), 7)
+        for cmd in ci_smoke_commands:
+            with self.subTest(smoke_cmd=cmd):
+                self.assertIn(cmd, text)
+
+    def test_release_workflow_yaml_structure(self):
+        try:
+            import yaml
+        except ImportError:
+            self.skipTest('PyYAML not installed')
+
+        data = yaml.safe_load(self.RELEASE_WORKFLOW.read_text(encoding='utf-8'))
+        triggers = data['on'] if 'on' in data else data[True]
+        self.assertEqual(triggers, {'push': {'tags': ['v*']}})
+        self.assertEqual(data['permissions'], {'contents': 'read'})
+        self.assertEqual(data['env'], {'PIP_DISABLE_PIP_VERSION_CHECK': '1'})
+        self.assertEqual(
+            data['concurrency'],
+            {'group': 'release-${{ github.ref }}', 'cancel-in-progress': False},
+        )
+
+        jobs = data['jobs']
+        self.assertEqual(
+            list(jobs.keys()),
+            ['build', 'publish-testpypi', 'publish-pypi', 'github-release'],
+        )
+
+        build = jobs['build']
+        self.assertNotIn('needs', build)
+        self.assertEqual(build['runs-on'], 'ubuntu-latest')
+        self.assertEqual(build['timeout-minutes'], 15)
+        self.assertEqual(build['permissions'], {'contents': 'read'})
+
+        upload_steps = [
+            s for s in build['steps'] if s.get('uses') == 'actions/upload-artifact@v4'
+        ]
+        self.assertEqual(len(upload_steps), 1)
+        self.assertEqual(
+            upload_steps[0]['with'],
+            {'name': 'dist', 'path': 'dist/', 'if-no-files-found': 'error'},
+        )
+
+        smoke_steps = [
+            s for s in build['steps'] if s.get('name') == 'Smoke-test the CLI'
+        ]
+        self.assertEqual(len(smoke_steps), 1)
+        self.assertEqual(smoke_steps[0]['working-directory'], '/tmp')
+        self.assertEqual(smoke_steps[0]['env'], {'TAG_NAME': '${{ github.ref_name }}'})
+
+        testpypi = jobs['publish-testpypi']
+        self.assertEqual(testpypi['needs'], 'build')
+        self.assertEqual(testpypi['runs-on'], 'ubuntu-latest')
+        self.assertEqual(testpypi['timeout-minutes'], 10)
+        self.assertEqual(
+            testpypi['environment'],
+            {'name': 'testpypi', 'url': 'https://test.pypi.org/p/policydiff'},
+        )
+        self.assertEqual(testpypi['permissions'], {'id-token': 'write'})
+        self.assertEqual(
+            testpypi['steps'][0]['uses'], 'actions/download-artifact@v4'
+        )
+        self.assertEqual(
+            testpypi['steps'][0]['with'], {'name': 'dist', 'path': 'dist/'}
+        )
+        self.assertEqual(
+            testpypi['steps'][1]['uses'], 'pypa/gh-action-pypi-publish@release/v1'
+        )
+        self.assertEqual(
+            testpypi['steps'][1]['with'],
+            {'repository-url': 'https://test.pypi.org/legacy/'},
+        )
+
+        pypi = jobs['publish-pypi']
+        self.assertEqual(pypi['needs'], 'publish-testpypi')
+        self.assertEqual(pypi['runs-on'], 'ubuntu-latest')
+        self.assertEqual(pypi['timeout-minutes'], 10)
+        self.assertEqual(
+            pypi['environment'],
+            {'name': 'pypi', 'url': 'https://pypi.org/p/policydiff'},
+        )
+        self.assertEqual(pypi['permissions'], {'id-token': 'write'})
+        self.assertEqual(pypi['steps'][0]['uses'], 'actions/download-artifact@v4')
+        self.assertEqual(pypi['steps'][0]['with'], {'name': 'dist', 'path': 'dist/'})
+        self.assertEqual(
+            pypi['steps'][1]['uses'], 'pypa/gh-action-pypi-publish@release/v1'
+        )
+        self.assertNotIn('with', pypi['steps'][1])
+
+        release = jobs['github-release']
+        self.assertEqual(release['needs'], 'publish-pypi')
+        self.assertEqual(release['runs-on'], 'ubuntu-latest')
+        self.assertEqual(release['timeout-minutes'], 10)
+        self.assertEqual(release['permissions'], {'contents': 'write'})
+        self.assertEqual(
+            release['steps'][0]['uses'], 'actions/download-artifact@v4'
+        )
+        self.assertEqual(
+            release['steps'][0]['with'], {'name': 'dist', 'path': 'dist/'}
+        )
+        release_step = release['steps'][1]
+        self.assertEqual(
+            release_step['env'],
+            {'GH_TOKEN': '${{ github.token }}', 'TAG_NAME': '${{ github.ref_name }}'},
+        )
+        self.assertIn('gh release create "$TAG_NAME" dist/*', release_step['run'])
+        self.assertIn('gh release upload "$TAG_NAME" dist/*', release_step['run'])
+
+        for job_name, job in jobs.items():
+            for step in job['steps']:
+                if 'run' in step:
+                    with self.subTest(job=job_name, step=step.get('name')):
+                        self.assertNotIn('${{ github.ref_name }}', step['run'])
+
+    def test_release_tag_version_check_script(self):
+        script = self._extract_version_check_script(
+            self.RELEASE_WORKFLOW.read_text(encoding='utf-8')
+        )
+        self.assertIn('tomllib.load', script)
+        self.assertIn('tag.startswith("v")', script)
+        self.assertIn('tag_version != version', script)
+
+        try:
+            import tomllib  # noqa: F401
+        except ImportError:
+            self.skipTest('tomllib requires Python 3.11+')
+
+        with TemporaryDirectory() as tmp:
+            (Path(tmp) / 'pyproject.toml').write_text(
+                '[project]\nname = "policydiff"\nversion = "1.2.3"\n',
+                encoding='utf-8',
+            )
+            env_base = {'PATH': ''}
+
+            ok = subprocess.run(
+                [sys.executable, '-c', script],
+                cwd=tmp,
+                env={**env_base, 'TAG_NAME': 'v1.2.3'},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn('v1.2.3', ok.stdout)
+
+            mismatch = subprocess.run(
+                [sys.executable, '-c', script],
+                cwd=tmp,
+                env={**env_base, 'TAG_NAME': 'v1.2.4'},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertIn('1.2.4', mismatch.stderr)
+            self.assertIn('1.2.3', mismatch.stderr)
+
+            no_prefix = subprocess.run(
+                [sys.executable, '-c', script],
+                cwd=tmp,
+                env={**env_base, 'TAG_NAME': '1.2.3'},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(no_prefix.returncode, 0)
+            self.assertIn("start with 'v'", no_prefix.stderr)
+
+            empty = subprocess.run(
+                [sys.executable, '-c', script],
+                cwd=tmp,
+                env={**env_base, 'TAG_NAME': ''},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(empty.returncode, 0)
+            self.assertIn("start with 'v'", empty.stderr)
+
+            (Path(tmp) / 'pyproject.toml').write_text(
+                '[project]\nname = "policydiff"\nversion = "1.2.3rc1"\n',
+                encoding='utf-8',
+            )
+            prerelease_ok = subprocess.run(
+                [sys.executable, '-c', script],
+                cwd=tmp,
+                env={**env_base, 'TAG_NAME': 'v1.2.3rc1'},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(prerelease_ok.returncode, 0, prerelease_ok.stderr)
+
+    def test_release_documentation_in_development_guide(self):
+        doc = self.DEVELOPMENT_DOC.read_text(encoding='utf-8')
+        self.assertIn('## Releasing', doc)
+        for token in (
+            'adammong/policydiff',
+            'release.yml',
+            'pypi.org',
+            'test.pypi.org',
+            'testpypi',
+            'pypi',
+            '#26',
+            'pyproject.toml',
+            'git tag vX.Y.Z',
+            'GITHUB_TOKEN',
+            'pages.yml',
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, doc)
+
+

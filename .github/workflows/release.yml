@@ -1,0 +1,170 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and smoke-test wheel
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify tag matches package version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          python - <<'EOF'
+          import os
+          import sys
+          import tomllib
+          from pathlib import Path
+
+          tag = os.environ.get("TAG_NAME", "")
+          if not tag.startswith("v"):
+              print(f"Error: release tag '{tag}' must start with 'v'", file=sys.stderr)
+              sys.exit(1)
+
+          with Path("pyproject.toml").open("rb") as f:
+              version = tomllib.load(f)["project"]["version"]
+
+          tag_version = tag[1:]
+          if tag_version != version:
+              print(
+                  f"Error: release tag '{tag}' (version '{tag_version}') does not match "
+                  f"pyproject.toml project.version '{version}'",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          print(f"Verified tag '{tag}' matches pyproject.toml version '{version}'")
+          EOF
+      - name: Build wheel and sdist
+        run: |
+          python -m pip install build twine
+          python -m build
+          twine check dist/*
+      - name: Install the wheel outside the checkout
+        run: |
+          python -m venv /tmp/wheel-env
+          /tmp/wheel-env/bin/pip install dist/*.whl
+      - name: Smoke-test the CLI
+        working-directory: /tmp
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          EXPECTED_VERSION="policydiff ${TAG_NAME#v}"
+          ACTUAL_VERSION="$(/tmp/wheel-env/bin/policydiff --version)"
+          if [ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" ]; then
+            echo "Error: expected version '$EXPECTED_VERSION', got '$ACTUAL_VERSION'" >&2
+            exit 1
+          fi
+          echo "$ACTUAL_VERSION"
+          /tmp/wheel-env/bin/policydiff diff --stat
+          /tmp/wheel-env/bin/policydiff compare --html /tmp/compare.html
+          test -s /tmp/compare.html
+          /tmp/wheel-env/bin/policydiff export /tmp/demo.html
+          /tmp/wheel-env/bin/policydiff export /tmp/arm.html --arm
+          /tmp/wheel-env/bin/policydiff test "$GITHUB_WORKSPACE/examples/suite.json" || [ $? -eq 1 ]
+          test -s /tmp/demo.html && test -s /tmp/arm.html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish-testpypi:
+    name: Publish to TestPyPI
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/policydiff
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Publish package distributions to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: publish-testpypi
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/policydiff
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Publish package distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish-pypi
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          files=(dist/*)
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "Error: no distribution files found in dist/" >&2
+            exit 1
+          fi
+          VERSION_BASE="${TAG_NAME#v}"
+          VERSION_BASE="${VERSION_BASE%%+*}"
+          release_flags=()
+          if [[ "$VERSION_BASE" =~ (a|b|rc)[0-9]+(\.post[0-9]+)?(\.dev[0-9]+)?$ || "$VERSION_BASE" =~ \.dev[0-9]+$ ]]; then
+            release_flags+=(--prerelease)
+          fi
+          if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG_NAME" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --generate-notes \
+              --title "$TAG_NAME" \
+              ${release_flags[@]+"${release_flags[@]}"}
+          fi
