@@ -99,3 +99,4 @@ dialog pre{white-space:pre}
 @container(max-width:360px){.tb:has(#align:not([hidden])){flex-wrap:wrap}.tb:has(#align:not([hidden])) #sig{flex:1 0 100%}}
 .verdict p{max-width:none;flex:1 1 320px}#about{max-width:125ch}.about{max-width:none}
 @container(min-width:681px){.sg{grid-template-columns:150px minmax(0,1fr) 96px 96px 66px}}
+.happened,.verdict p{overflow-wrap:anywhere}.chip small{overflow:hidden;text-overflow:ellipsis}

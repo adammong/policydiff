@@ -8,14 +8,16 @@ positions, and says which ones it used.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Iterator, Sequence
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from .recorder import Run
-from .ros_topics import TopicSpec, extract_spec, normalize_msg_type, parse_field_spec
+from .ros_topics import TopicSpec, extract_spec, normalize_msg_type, open_mcap, parse_field_spec
 
 JOINT_STATE = "sensor_msgs/msg/JointState"
 TRAJECTORY = "trajectory_msgs/msg/JointTrajectory"
@@ -26,7 +28,7 @@ GENERIC_NAME = re.compile(r"[\d_\-]*|rosbag2?|bag|data|episode|recording|my_bag(
 
 def friendly_name(path: str | Path) -> str:
     """Name a bag after its folder when the file itself is called something like 0_0."""
-    p = Path(path)
+    p = Path(os.path.abspath(path))  # "." and ".." have no name of their own
     stem = p.stem if p.is_file() else p.name
     # rosbag2 splits a bag called NAME into NAME/NAME_0, NAME/NAME_1 and so on.
     if re.fullmatch(re.escape(p.parent.name) + r"_\d+", stem) and p.parent.name:
@@ -43,23 +45,27 @@ def friendly_name(path: str | Path) -> str:
 def _open_topics(path: Path, adapter: str):
     """Return ({topic: (type, message count)}, read(topics)) for an MCAP file or a rosbag."""
     if adapter == "ros2_mcap":
-        from mcap.reader import make_reader
         from mcap_ros2.decoder import DecoderFactory
 
-        with path.open("rb") as fh:
-            summary = make_reader(fh).get_summary()
         topics: dict[str, tuple[str, int]] = {}
-        if summary is not None:
-            counts = summary.statistics.channel_message_counts if summary.statistics else {}
-            for cid, channel in summary.channels.items():
-                schema = summary.schemas.get(channel.schema_id)
-                kind = normalize_msg_type(schema.name) if schema is not None and schema.name else ""
-                seen = topics.get(channel.topic, (kind, 0))[1]
-                topics[channel.topic] = (kind, seen + counts.get(cid, 0))
+
+        def add(channel, schema, count: int) -> None:
+            kind = normalize_msg_type(schema.name) if schema is not None and schema.name else ""
+            topics[channel.topic] = (kind, topics.get(channel.topic, (kind, 0))[1] + count)
+
+        with path.open("rb") as fh:
+            reader, summary = open_mcap(fh)
+            if summary is not None:
+                counts = summary.statistics.channel_message_counts
+                for cid, channel in summary.channels.items():
+                    add(channel, summary.schemas.get(channel.schema_id), counts.get(cid, 0))
+            else:
+                for schema, channel, _message in reader.iter_messages(log_time_order=False):
+                    add(channel, schema, 1)
 
         def read(names: Sequence[str]) -> Iterator[tuple[int, str, Any]]:
             with path.open("rb") as fh:
-                reader = make_reader(fh, decoder_factories=[DecoderFactory()])
+                reader, _summary = open_mcap(fh, decoder_factories=[DecoderFactory()])
                 for _schema, channel, message, msg in reader.iter_decoded_messages(topics=list(names)):
                     yield message.log_time, channel.topic, msg
 
@@ -83,14 +89,27 @@ def _open_topics(path: Path, adapter: str):
     return topics, read
 
 
-def _first(read, topic: str) -> Any:
-    return next((msg for _t, _name, msg in read([topic])), None)
+def _empty(msg: Any, kind: str) -> bool:
+    """True for a message that commands nothing, such as the empty trajectory that cancels a goal."""
+    if kind == TRAJECTORY:
+        return not len(msg.points)
+    if kind in ARRAYS:
+        return not len(msg.data)
+    if kind == JOINT_STATE:
+        return not (len(msg.position) or len(msg.velocity) or len(msg.effort))
+    return False
+
+
+def _first(read, topic: str, kind: str = "") -> Any:
+    """The first message on a topic; with ``kind``, the first that is not empty."""
+    return next((msg for _t, _name, msg in read([topic]) if not _empty(msg, kind)), None)
 
 
 def find_command_specs(topics, read, state_topic: str, joints: Sequence[str]):
     """Pick the topics that carry position commands for these joints.
 
     Returns (specs, topics left out because another topic already commands the same joints).
+    Trajectories come before joint states, and wider ones before narrower ones.
     Named joints win over number arrays, whose order a bag does not record.
     """
     known, named, arrays = set(joints), [], []
@@ -98,21 +117,24 @@ def find_command_specs(topics, read, state_topic: str, joints: Sequence[str]):
         if topic == state_topic or not count:
             continue
         if kind == TRAJECTORY:
-            msg = _first(read, topic)
+            msg = _first(read, topic, kind)
             names = {str(n) for n in msg.joint_names} if msg is not None else set()
-            if names & known and len(msg.points) and len(msg.points[0].positions):
-                named.append((count, topic, names, TopicSpec(topic, "positions")))
+            if names & known and len(msg.points[0].positions):
+                rank = (0, -len(names & known), -count, topic)
+                named.append((rank, names, TopicSpec(topic, "positions")))
         elif kind == JOINT_STATE and COMMAND_WORDS.search(topic):
-            msg = _first(read, topic)
+            msg = _first(read, topic, kind)
             names = {str(n) for n in msg.name} if msg is not None else set()
             if names and names <= known and len(msg.position) == len(names):
-                named.append((count, topic, names, TopicSpec(topic, "position")))
+                rank = (1, -len(names), -count, topic)
+                named.append((rank, names, TopicSpec(topic, "position")))
         elif kind in ARRAYS and COMMAND_WORDS.search(topic):
-            arrays.append(TopicSpec(topic, "data"))
+            if _first(read, topic, kind) is not None:
+                arrays.append(TopicSpec(topic, "data"))
     specs, taken, skipped = [], set(), []
-    for _count, topic, names, spec in sorted(named, key=lambda n: (-n[0], n[1])):
+    for _rank, names, spec in sorted(named, key=lambda n: n[0]):
         if names & taken:
-            skipped.append(topic)
+            skipped.append(spec.topic)
             continue
         specs.append(spec)
         taken |= names
@@ -120,6 +142,16 @@ def find_command_specs(topics, read, state_topic: str, joints: Sequence[str]):
     if specs:
         return specs, skipped + [s.topic for s in arrays]
     return arrays, skipped
+
+
+def _with_position_field(spec: TopicSpec, kind: str, msg: Any) -> TopicSpec:
+    """A topic chosen without a field means its positions, as when it is detected."""
+    if spec.field is None:
+        if kind == TRAJECTORY and len(msg.points[0].positions):
+            return replace(spec, field="positions")
+        if kind == JOINT_STATE and len(msg.position):
+            return replace(spec, field="position")
+    return spec
 
 
 def read_run(
@@ -162,15 +194,29 @@ def read_run(
         if skipped:
             notes.append(f"left out {', '.join(skipped)} (use --action TOPIC to choose)")
     kinds = {t: k for t, (k, _n) in topics.items()}
+    firsts = {t: _first(read, t, kinds[t]) for t in {s.topic for s in specs}}
+    silent = sorted(t for t, msg in firsts.items() if msg is None)
+    if silent:
+        raise ValueError(f"Every message on {', '.join(silent)} is empty, so there is no command to read")
+    if actions:
+        specs = [_with_position_field(s, kinds[s.topic], firsts[s.topic]) for s in specs]
     by_topic: dict[str, list[TopicSpec]] = {}
     for spec in specs:
         by_topic.setdefault(spec.topic, []).append(spec)
+    # A topic that names these joints can start late: until then they hold their measured position.
+    holdable: dict[str, list[str]] = {}
+    for topic, chosen_specs in by_topic.items():
+        keys = [k for spec in chosen_specs for k in extract_spec(firsts[topic], kinds[topic], spec)]
+        if set(keys) <= set(joints):
+            holdable[topic] = keys
     latest: dict[str, dict[str, float]] = {}
+    began: dict[str, int] = {}
     run, times, early = Run(name, source), [], 0
     started = first_time = None
     state_spec = TopicSpec(state_topic, "position")
     for stamp, topic, msg in read([state_topic, *(t for t in by_topic if t != state_topic)]):
-        if topic in by_topic:
+        if topic in by_topic and not _empty(msg, kinds[topic]):
+            began.setdefault(topic, stamp)
             values: dict[str, float] = {}
             for spec in by_topic[topic]:
                 values.update(extract_spec(msg, kinds[topic], spec))
@@ -178,14 +224,15 @@ def read_run(
         if topic != state_topic:
             continue
         first_time = stamp if first_time is None else first_time
-        if len(latest) < len(by_topic):
+        if not latest or any(t not in latest and t not in holdable for t in by_topic):
             early += 1  # nothing has been commanded yet
             continue
         started = stamp if started is None else started
         state = extract_spec(msg, JOINT_STATE, state_spec)
         action: dict[str, float] = {}
         for chosen in by_topic:
-            for key, value in latest[chosen].items():
+            current = latest[chosen] if chosen in latest else {k: state[k] for k in holdable[chosen]}
+            for key, value in current.items():
                 if key in action:
                     raise ValueError(f"Two --action topics both set {key!r}. Choose one of them")
                 action[key] = value
@@ -194,7 +241,15 @@ def read_run(
     if len(times) < 2:
         raise ValueError(f"The chosen command topics have no overlap with {state_topic!r} in {path}")
     if early and started - first_time > 5e7:
-        notes.append(f"starts {(started - first_time) * 1e-9:.1f} s in, at the first command")
+        note = f"starts {(started - first_time) * 1e-9:.1f} s in, at the first command"
+        last = max((t for t in by_topic if t not in holdable), key=began.get, default=None)
+        if last and began[last] - min(began.values()) > 5e7:
+            note += f" from {last}"
+        notes.append(note)
+    for topic in holdable:
+        if began[topic] - started > 5e7:
+            at = (began[topic] - started) * 1e-9
+            notes.append(f"{topic} sends its first command at {at:.1f} s; until then its joints use the measured position")
     steps = [(b - a) * 1e-9 for a, b in zip(times, times[1:])]
     gaps = [g for g in steps if g > max(1.0, 20 * sorted(steps)[len(steps) // 2])]
     if gaps:

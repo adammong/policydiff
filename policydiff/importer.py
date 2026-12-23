@@ -37,6 +37,7 @@ from .adapters import (
 from .artifacts import Issue, check, check_pair, validate
 from .ros_commands import fallback_note, friendly_name, read_run
 from .recorder import FORMAT_VERSION, Run, _validate_dt, _write_json
+from .ros_topics import open_mcap
 from .simreal import tracking
 from .tabular import resample_samples
 
@@ -1222,18 +1223,40 @@ def _select_episode_ref(
     )
 
 
-def _lacks_episode(adapter, path: Path, episode_arg: str | int) -> bool:
-    """True when a file holds a single run that ``--episode`` doesn't name."""
-    if adapter.name == "native":
-        return False
-    refs = adapter.episodes(path)
-    if len(refs) != 1:
-        return False
-    try:
-        _select_episode_ref(refs, episode_arg, path)
-    except ValueError:
-        return True
-    return False
+_ROS_ADAPTERS = ("ros2_mcap", "rosbag")
+
+
+def _pair_episode_args(
+    sides: list[tuple[Any, Path]], episode: str | int
+) -> tuple[list[str | int | None], bool]:
+    """``--episode`` for each of two inputs, and whether it was read as a number.
+
+    None means that input doesn't take it. A bag's JointState topics are not numbered
+    episodes, so a bag is one run unless ``--episode`` names one of its topics.
+    """
+    raw = str(episode).strip()
+    named = [
+        a.name in _ROS_ADAPTERS
+        and (raw.startswith("/") or any(str(r.id) == raw for r in a.episodes(p)))
+        for a, p in sides
+    ]
+    if any(named):
+        return [episode if a.name in _ROS_ADAPTERS else None for a, _ in sides], False
+    counts = [
+        1 if a.name in _ROS_ADAPTERS
+        else len(_read_native_payload(p) if a.name == "native" else a.episodes(p))
+        for a, p in sides
+    ]
+    args: list[str | int | None] = []
+    for (a, p), count, other in zip(sides, counts, reversed(counts)):
+        # "1:0" also picks a run inside a native file, so that file keeps it.
+        if count == 1 and other > 1 and not (a.name == "native" and ":" in raw):
+            args.append(None)
+            continue
+        if a.name in _ROS_ADAPTERS:
+            _select_episode_ref(a.episodes(p)[:1], episode, p)
+        args.append(episode)
+    return args, True
 
 
 def _median_positive_dt(times: list[float]) -> float:
@@ -1317,7 +1340,7 @@ def _extract_raw_mcap(
     path: Path, ref: EpisodeRef, field_mapping: FieldMapping | None
 ) -> tuple[Run, list[float]]:
     mcap_decoder = _require_extra("mcap_ros2.decoder", "logs", "the 'ros2_mcap' adapter")
-    mcap_reader = _require_extra("mcap.reader", "logs", "the 'ros2_mcap' adapter")
+    _require_extra("mcap.reader", "logs", "the 'ros2_mcap' adapter")
     topic = ref.meta.get("topic")
     if topic is None:
         topic = ref.id if isinstance(ref.id, str) and ref.id.startswith("/") else "/joint_states"
@@ -1326,7 +1349,7 @@ def _extract_raw_mcap(
     state_fields = field_mapping.state if field_mapping is not None else None
     action_fields = field_mapping.action if field_mapping is not None else None
     with path.open("rb") as fh:
-        reader = mcap_reader.make_reader(fh, decoder_factories=[mcap_decoder.DecoderFactory()])
+        reader, _summary = open_mcap(fh, decoder_factories=[mcap_decoder.DecoderFactory()])
         for _schema, _channel, message, msg in reader.iter_decoded_messages(topics=[topic]):
             names = list(msg.name)
             if len(set(names)) != len(names) or not names:
@@ -1567,6 +1590,15 @@ _ROLE_PREFIXES = (
     re.compile(r"(state|obs|observation|position|pos|q)[._]", re.I),
     re.compile(r"(action|act|command|cmd|ctrl)[._]", re.I),
 )
+# Prefixes that mean the same thing. Any other two different prefixes may name different quantities.
+_SAME_PREFIX = {
+    "obs": "state",
+    "observation": "state",
+    "position": "pos",
+    "act": "action",
+    "command": "action",
+    "cmd": "action",
+}
 
 
 def _drop_role_prefixes(
@@ -1578,7 +1610,21 @@ def _drop_role_prefixes(
     new_a, new_b, dropped = [], [], []
     for prefix, sa, sb in zip(_ROLE_PREFIXES, ep_a["signals"], ep_b["signals"]):
         ca, cb = ([prefix.sub("", n, count=1) if prefix.match(n) else n for n in s] for s in (sa, sb))
-        if set(sa) != set(sb) and set(ca) == set(cb) and len(set(ca)) == len(sa) == len(sb):
+        ma, mb = (
+            {
+                c: _SAME_PREFIX.get(m.group(1).lower(), m.group(1).lower())
+                for n, c in zip(s, cut)
+                if (m := prefix.match(n))
+            }
+            for s, cut in ((sa, ca), (sb, cb))
+        )
+        if (
+            set(sa) != set(sb)
+            and set(ca) == set(cb)
+            and len(set(ca)) == len(sa) == len(sb)
+            and not all(re.fullmatch(r"\[?\d+\]?", n) for n in ca)
+            and all(ma[n] == mb[n] for n in ma.keys() & mb.keys())
+        ):
             found = {m.group() for n in [*sa, *sb] if (m := prefix.match(n))}
             dropped.extend(sorted(found))
             sa, sb = ca, cb
@@ -1586,7 +1632,41 @@ def _drop_role_prefixes(
         new_b.append(list(sb))
     if not dropped:
         return ep_a, ep_b, []
+    # A saved rename applies to both groups of both files, so it must give these same names.
+    renames = _changed_names((ep_a, ep_b), (new_a, new_b))
+    for ep, new in ((ep_a, new_a), (ep_b, new_b)):
+        if [[renames.get(n, n) for n in g] for g in ep["signals"]] != new:
+            return ep_a, ep_b, []
     return {**ep_a, "signals": new_a}, {**ep_b, "signals": new_b}, dropped
+
+
+def _changed_names(
+    episodes: tuple[dict[str, Any], dict[str, Any]], new_signals: tuple[list, list]
+) -> dict[str, str]:
+    return {
+        old: new
+        for ep, groups in zip(episodes, new_signals)
+        for before, after in zip(ep["signals"], groups)
+        for old, new in zip(before, after)
+        if old != new
+    }
+
+
+def _record_renames(saved_map: ImportMapping, renames: dict[str, str]) -> None:
+    """Save renames keyed by the names in the files, which is what a replay starts from."""
+    fm = saved_map.ensure_field_mapping()
+    for old, new in renames.items():
+        base, unit = _split_unit(old)
+        raw = next((k for k, v in fm.renames.items() if v == base), base)
+        spec = fm.units.get(raw) or fm.units.get(base)
+        if unit and spec is not None and spec.unit == unit:  # the map added this label
+            old, new = base, _split_unit(new)[0]
+        sources = [k for k, v in fm.renames.items() if v == old] or [old]
+        if old not in sources and old in fm.units:
+            # Keyed by the file's name, so a signal of the other group doesn't pick the unit up too.
+            moved = fm.units.pop(old)
+            fm.units.update(dict.fromkeys(sources, moved))
+        fm.renames.update(dict.fromkeys(sources, new))
 
 
 def _unnamed_hint(ep_a: dict[str, Any], ep_b: dict[str, Any]) -> str | None:
@@ -1650,25 +1730,26 @@ def _apply_mapping_to_native_episode(
             raw_state = dict(zip(state_names, row[1 : 1 + n_state]))
             raw_action = dict(zip(action_names, row[1 + n_state : 1 + n_state + n_action]))
             jpeg = base64.b64decode(row[-1]) if row[-1] is not None else None
-            combined = {**raw_state, **raw_action}
+            from_state = {**raw_action, **raw_state}
+            from_action = {**raw_state, **raw_action}
             if field_mapping.state is not None:
-                missing = [k for k in field_mapping.state if k not in combined]
+                missing = [k for k in field_mapping.state if k not in from_state]
                 if missing:
                     raise ValueError(f"Unknown native state field(s): {', '.join(missing)}")
-                state = {k: combined[k] for k in field_mapping.state}
+                state = {k: from_state[k] for k in field_mapping.state}
             else:
                 state = raw_state
             if field_mapping.action is not None:
-                missing = [k for k in field_mapping.action if k not in combined]
+                missing = [k for k in field_mapping.action if k not in from_action]
                 if missing:
                     raise ValueError(f"Unknown native action field(s): {', '.join(missing)}")
-                action = {k: combined[k] for k in field_mapping.action}
+                action = {k: from_action[k] for k in field_mapping.action}
             else:
                 action = raw_action
             state, action = field_mapping.apply(state, action)
             run.log(state, action, reward=reward, jpeg=jpeg)
         rebuilt = run.data(run_data["outcome"])
-        for key in ("timestamps", "motion", "skeleton"):
+        for key in ("has_rewards", "time_origin", "timestamps", "motion", "skeleton"):
             if key in run_data:
                 rebuilt[key] = run_data[key]
         new_schema = run.schema
@@ -1742,9 +1823,10 @@ def _load_one_side(
     if len(refs) > 1 and episode_arg is None:
         avail = ", ".join(_episode_label(r) for r in refs[:8])
         more = f", ..." if len(refs) > 8 else ""
+        choice = "/topic" if adapter.name in _ROS_ADAPTERS else "N"
         print(
             f"  selected episode {_episode_label(chosen_ref)!r} "
-            f"(available: {avail}{more}; use --episode N to choose another)",
+            f"(available: {avail}{more}; use --episode {choice} to choose another)",
             file=stream,
         )
     chosen_ref = copy.deepcopy(chosen_ref)
@@ -1759,12 +1841,28 @@ def _load_one_side(
     ep_task = task_override if task_override is not None else chosen_ref.task
     if task_override is None and ep_task == path.stem:
         ep_task = friendly_name(path)
-    ros = adapter.name in ("ros2_mcap", "rosbag")
-    if actions and not ros:
-        raise ValueError("--action chooses ROS topics. Use --map to choose columns in other formats")
-    if ros and (actions or mapping is None or (mapping.state is None and mapping.action is None)):
+    ros = adapter.name in _ROS_ADAPTERS
+    detect = mapping is None or mapping.action is None
+    missed = None  # why the actions of a ROS bag are not commands
+
+    def note(run: Run) -> None:
+        run.has_rewards = False
+        if detect:
+            print(f"  {run.name}: {missed or fallback_note(run)}", file=stream)
+
+    if ros and (actions or detect):
         topic = chosen_ref.meta.get("topic") or str(chosen_ref.id)
         found = read_run(path, adapter.name, topic, chosen_ref.name, chosen_ref.source, actions)
+        if found is not None and not actions and mapping is not None and mapping.state is not None:
+            # "velocity" and the like select JointState fields, which a command recording lacks.
+            names = {n for group in found[0].schema for n in group}
+            unread = [k for k in mapping.state if k not in names]
+            if unread:
+                missed = (
+                    f"the map's state asks for {', '.join(unread)}, so the commands were not read "
+                    "(add action to the map, or use --action TOPIC)"
+                )
+                found = None
         if found is not None:
             ros_run, ros_times, notes = found
             print(f"  {ros_run.name}: {'; '.join(notes)}", file=stream)
@@ -1783,9 +1881,7 @@ def _load_one_side(
     try:
         loaded_run, loaded_dt = adapter.load(path, chosen_ref, mapping=mapping)
         if ros:
-            loaded_run.has_rewards = False
-            if mapping is None or mapping.action is None:
-                print(f"  {loaded_run.name}: {fallback_note(loaded_run)}", file=stream)
+            note(loaded_run)
         return (
             _episode_from_run(loaded_run, loaded_dt, seed=chosen_ref.seed, task=ep_task),
             False,
@@ -1795,9 +1891,7 @@ def _load_one_side(
             raise
         raw_run, raw_times = _extract_raw_irregular(adapter, path, chosen_ref, mapping)
         if ros:
-            raw_run.has_rewards = False
-            if mapping is None or mapping.action is None:
-                print(f"  {raw_run.name}: {fallback_note(raw_run)}", file=stream)
+            note(raw_run)
         inferred_dt = _median_positive_dt(raw_times)
         return (
             _episode_from_run(
@@ -1995,6 +2089,8 @@ def import_recordings(
         mode = "Detected" if auto else "Using adapter for"
         print(f"{mode} {label}: {adp.name} ({p})", file=out)
         resolved.append((adp, auto))
+    if actions and not any(adp.name in _ROS_ADAPTERS for adp, _ in resolved):
+        raise ValueError("--action chooses ROS topics. Use --map to choose columns in other formats")
 
     # --- Single input path (paired native file OR single-run recording) ---
     if len(paths) == 1:
@@ -2144,11 +2240,11 @@ def import_recordings(
     name_b = names[1] if names is not None else None
 
     # A bag usually holds one run, while a dataset holds many: --episode then picks from the dataset only.
-    episode_a = episode_b = episode
+    episode_a = episode_b = None
+    numbered = False
     if episode is not None:
-        episode_a, episode_b = (
-            None if _lacks_episode(x, p, episode) and not _lacks_episode(y, q, episode) else episode
-            for x, p, y, q in ((adp_a, paths[0], adp_b, paths[1]), (adp_b, paths[1], adp_a, paths[0]))
+        (episode_a, episode_b), numbered = _pair_episode_args(
+            [(adp_a, paths[0]), (adp_b, paths[1])], episode
         )
     ep_a, native_a = _load_one_side(
         paths[0],
@@ -2174,7 +2270,7 @@ def import_recordings(
     )
 
     for side, chosen, ep, other in (("A", episode_a, ep_a, ep_b), ("B", episode_b, ep_b, ep_a)):
-        if episode is not None and chosen is None:
+        if numbered and chosen is None:
             print(f"  {side} holds a single run, so --episode {episode} applies to the other file", file=out)
             ep["seed"] = other["seed"]
 
@@ -2230,9 +2326,22 @@ def import_recordings(
             applied_fixes.append(f"trimmed {lt.samples} leading sample(s) from A")
 
     if yes or interactive_mode:
-        ep_a, ep_b, dropped = _drop_role_prefixes(ep_a, ep_b)
+        cut_a, cut_b, dropped = _drop_role_prefixes(ep_a, ep_b)
         if dropped:
-            applied_fixes.append(f"matched signal names without {', '.join(map(repr, dropped))}")
+            listed = ", ".join(map(repr, dropped))
+            accept = yes
+            if not accept:
+                try:
+                    accept = _ask_yes_no(f"\nMatch signal names without {listed}?", default=True)
+                except _PromptEOF:
+                    print("\nInput ended (EOF); leaving signal names as they are.", file=out)
+            if accept:
+                _record_renames(
+                    saved_map,
+                    _changed_names((ep_a, ep_b), (cut_a["signals"], cut_b["signals"])),
+                )
+                ep_a, ep_b = cut_a, cut_b
+                applied_fixes.append(f"matched signal names without {listed}")
 
     issues = check_pair(ep_a, ep_b)
     errors = [i for i in issues if i.severity == "error"]
@@ -2273,6 +2382,10 @@ def import_recordings(
             ep_a, ep_b, issues, dt_override=effective_dt
         )
         applied_fixes.extend(auto_applied)
+        if "reordered B's signal columns to match A" in auto_applied:
+            saved_map.reorder = True
+        if any(fix.startswith("resampled") for fix in auto_applied):
+            saved_map.dt = float(ep_a["dt"])
         issues = check_pair(ep_a, ep_b)
         errors = [i for i in issues if i.severity == "error"]
         warnings = [i for i in issues if i.severity == "warning"]

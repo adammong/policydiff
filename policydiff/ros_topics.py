@@ -140,6 +140,26 @@ class TopicSpec:
     point_index: int = 0
 
 
+def open_mcap(fh: Any, **options: Any) -> tuple[Any, Any]:
+    """Return (reader, summary) for an MCAP file.
+
+    The summary and each part of it are optional. Without all of it, the summary is None
+    and the reader goes front to back, because the indexed one would fail.
+    """
+    from mcap.reader import NonSeekingReader, make_reader
+
+    summary = make_reader(fh).get_summary()
+    fh.seek(0)
+    counts = summary.statistics.channel_message_counts if summary is not None and summary.statistics else {}
+    if (
+        counts
+        and set(counts) <= set(summary.channels)
+        and all(c.schema_id in summary.schemas for c in summary.channels.values() if c.schema_id)
+    ):
+        return make_reader(fh, **options), summary
+    return NonSeekingReader(fh, **options), None
+
+
 def normalize_msg_type(msg_type: str) -> str:
     """Normalize ROS message type strings (e.g. 'sensor_msgs/JointState')."""
     if not isinstance(msg_type, str) or not msg_type.strip():
@@ -1398,7 +1418,6 @@ def ros2_mcap_topics(
             "Pass either 'rate_hz' or 'clock_topic', not both; "
             "rate_hz samples a fixed grid while clock_topic uses message timestamps"
         )
-    from mcap.reader import make_reader
     from mcap_ros2.decoder import DecoderFactory
 
     state_specs = parse_mapping(state)
@@ -1411,7 +1430,7 @@ def ros2_mcap_topics(
         }
     )
     with open(path, "rb") as stream:
-        reader = make_reader(stream, decoder_factories=[DecoderFactory()])
+        reader, _summary = open_mcap(stream, decoder_factories=[DecoderFactory()])
         events = [
             (
                 message.log_time,

@@ -47,6 +47,7 @@ from .tabular import (
     _validate_fps,
     resample_samples,
 )
+from .ros_commands import COMMAND_WORDS
 from .rosbags_adapter import ros1_bag, ros2_db3, rosbag
 from .runners import (
     CallableRunner,
@@ -57,7 +58,7 @@ from .runners import (
     evaluate_runners,
     same_input_actions,
 )
-from .ros_topics import ros2_mcap_topics
+from .ros_topics import open_mcap, ros2_mcap_topics
 
 _MCAP_MAGIC = b"\x89MCAP0\r\n"
 _PARQUET_MAGIC = b"PAR1"
@@ -2282,6 +2283,11 @@ def _extract_joint_state_group(
     return out
 
 
+def _topic_order(topic: str) -> tuple[bool, bool, str]:
+    """Put the measured joint states ahead of command and leader topics."""
+    return bool(COMMAND_WORDS.search(topic)), topic != "/joint_states", topic
+
+
 class Ros2McapAdapter:
     """Adapter for ROS 2 MCAP recordings (CDR JointState messages)."""
 
@@ -2303,23 +2309,16 @@ class Ros2McapAdapter:
         mcap_decoder = _require_extra(
             "mcap_ros2.decoder", self.extra, f"the {self.name!r} adapter"
         )
-        mcap_reader = _require_extra(
+        _require_extra(
             "mcap.reader", self.extra, f"the {self.name!r} adapter"
         )
         p = Path(path)
         joint_topics: dict[str, dict[str, Any]] = {}
         all_topics: dict[str, dict[str, Any]] = {}
         with p.open("rb") as fh:
-            reader = mcap_reader.make_reader(
-                fh, decoder_factories=[mcap_decoder.DecoderFactory()]
-            )
-            summary = reader.get_summary()
-            if summary is not None and summary.channels:
-                counts = (
-                    summary.statistics.channel_message_counts
-                    if summary.statistics is not None
-                    else {}
-                )
+            reader, summary = open_mcap(fh, decoder_factories=[mcap_decoder.DecoderFactory()])
+            if summary is not None:
+                counts = summary.statistics.channel_message_counts
                 for ch_id, channel in summary.channels.items():
                     schema = summary.schemas.get(channel.schema_id)
                     schema_name = schema.name if schema is not None else ""
@@ -2331,12 +2330,8 @@ class Ros2McapAdapter:
                     all_topics[channel.topic] = info
                     if schema_name == "sensor_msgs/msg/JointState":
                         joint_topics[channel.topic] = info
-            if not all_topics:
-                fh.seek(0)
-                reader = mcap_reader.make_reader(
-                    fh, decoder_factories=[mcap_decoder.DecoderFactory()]
-                )
-                for schema, channel, _message, _ros_msg in reader.iter_decoded_messages():
+            else:
+                for schema, channel, _message in reader.iter_messages(log_time_order=False):
                     topic = channel.topic
                     schema_name = schema.name if schema is not None else ""
                     info = all_topics.setdefault(
@@ -2354,7 +2349,7 @@ class Ros2McapAdapter:
                 source="Hardware",
                 meta=dict(selected[topic]),
             )
-            for topic in sorted(selected)
+            for topic in sorted(selected, key=_topic_order)
         ]
 
     def load(
@@ -2375,7 +2370,7 @@ class Ros2McapAdapter:
         mcap_decoder = _require_extra(
             "mcap_ros2.decoder", self.extra, f"the {self.name!r} adapter"
         )
-        mcap_reader = _require_extra(
+        _require_extra(
             "mcap.reader", self.extra, f"the {self.name!r} adapter"
         )
         field_mapping = load_mapping(mapping)
@@ -2393,9 +2388,7 @@ class Ros2McapAdapter:
         state_fields = field_mapping.state if field_mapping is not None else None
         action_fields = field_mapping.action if field_mapping is not None else None
         with Path(path).open("rb") as fh:
-            reader = mcap_reader.make_reader(
-                fh, decoder_factories=[mcap_decoder.DecoderFactory()]
-            )
+            reader, _summary = open_mcap(fh, decoder_factories=[mcap_decoder.DecoderFactory()])
             for _schema, _channel, message, msg in reader.iter_decoded_messages(
                 topics=[topic]
             ):
@@ -2455,28 +2448,30 @@ def _apply_mapping_to_run(
         raw_state = dict(zip(state_names, row[1 : 1 + n_state]))
         raw_action = dict(zip(action_names, row[1 + n_state : 1 + n_state + n_action]))
         jpeg = base64.b64decode(row[-1]) if row[-1] is not None else None
-        combined = {**raw_state, **raw_action}
+        # A joint can be in both groups, so each selection looks in its own group first.
+        from_state = {**raw_action, **raw_state}
+        from_action = {**raw_state, **raw_action}
         if field_mapping.state is not None:
-            missing = [k for k in field_mapping.state if k not in combined]
+            missing = [k for k in field_mapping.state if k not in from_state]
             if missing:
                 raise ValueError(
                     f"Unknown state field(s): {', '.join(missing)}"
                 )
-            state = {k: combined[k] for k in field_mapping.state}
+            state = {k: from_state[k] for k in field_mapping.state}
         else:
             state = raw_state
         if field_mapping.action is not None:
-            missing = [k for k in field_mapping.action if k not in combined]
+            missing = [k for k in field_mapping.action if k not in from_action]
             if missing:
                 raise ValueError(
                     f"Unknown action field(s): {', '.join(missing)}"
                 )
-            action = {k: combined[k] for k in field_mapping.action}
+            action = {k: from_action[k] for k in field_mapping.action}
         else:
             action = raw_action
         state, action = field_mapping.apply(state, action)
         out.log(state, action, reward=reward, jpeg=jpeg)
-    for attr in ("motion", "skeleton", "resampled", "episode", "seed"):
+    for attr in ("has_rewards", "time_origin", "motion", "skeleton", "resampled", "episode", "seed"):
         if hasattr(run, attr):
             setattr(out, attr, getattr(run, attr))
     return out
@@ -2536,7 +2531,7 @@ class RosbagAdapter:
                 source="Hardware",
                 meta=dict(selected[topic]),
             )
-            for topic in sorted(selected)
+            for topic in sorted(selected, key=_topic_order)
         ]
 
     def load(
