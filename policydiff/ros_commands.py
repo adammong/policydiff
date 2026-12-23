@@ -253,6 +253,7 @@ def read_run(
         if waits and max(waits.values()) - first_command > 5e7:
             note += f" from {owner[max(waits, key=waits.get)]}"
         notes.append(note)
+    ended: dict[str, str] = {}
     for topic, keys in began.items():
         late = {k: t for k, t in keys.items() if t - started > 5e7}
         if late:
@@ -264,7 +265,11 @@ def read_run(
                 notes.append(f"{topic} sends its first command at {at:.1f} s; until then its joints use the measured position")
         stamps = sent[topic]
         if len(stamps) > 1 and last - stamps[-1] > max(1e9, 20 * (stamps[-1] - stamps[0]) / (len(stamps) - 1)):
-            notes.append(f"{topic} sends its last command at {(stamps[-1] - started) * 1e-9:.1f} s, which is held to the end")
+            ended[topic] = f"{(stamps[-1] - started) * 1e-9:.1f} s"
+    if len(ended) == len(by_topic) > 1 and len(set(ended.values())) == 1:
+        notes.append(f"the last commands come at {ended[topic]} and are held to the end")
+    else:
+        notes += [f"{t} sends its last command at {at}, which is held to the end" for t, at in ended.items()]
     steps = [(b - a) * 1e-9 for a, b in zip(times, times[1:])]
     gaps = [g for g in steps if g > max(1.0, 20 * sorted(steps)[len(steps) // 2])]
     if gaps:
