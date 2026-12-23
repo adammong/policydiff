@@ -55,10 +55,10 @@ policydiff policies baseline.pt candidate.onnx
 policydiff policies baseline.pt candidate.onnx --info baseline.yaml candidate.yaml --add-to pair.json.gz -o pair-with-models.json.gz
 ```
 
-This prints both models' parameters, precision, inputs, outputs and training steps, then lines up their layers and marks what is the same, changed or only in one. `--json` prints everything. `--add-to` stores both summaries in a recording, which the review page then shows in its Model tab.
+This prints both models' parameters, precision, inputs, outputs and training steps, then lines up their layers and marks what is the same, changed or only in one. `--json` prints everything. `--add-to` stores both summaries in a recording, which the new review page in `mockup/` then shows in its Model tab. The viewer that `policydiff compare` opens doesn't show it yet.
 
 - **Formats**. TorchScript, PyTorch checkpoints, safetensors, ONNX (`onnx` extra), and Orbax, msgpack and npz (`weights` or `jax` extra). A folder can hold sharded safetensors, or one ONNX file per part of a policy.
-- **Safety**. Model code is never run and pickled objects are never built. PyTorch and safetensors files are read from their index, so size doesn't matter much. An ONNX file is loaded whole, unless its weights are stored in a separate file.
+- **Safety**. Model code is never run. PyTorch files are read by an allow-list: the classes they name are never imported, and very large or endlessly nested files are refused. PyTorch and safetensors files are read from their index, so size doesn't matter much. An ONNX file is loaded whole, unless its weights are stored in a separate file.
 - **Connections**. ONNX and most TorchScript files say how their parts connect. Checkpoints and safetensors hold names and sizes only.
 - **Training steps** appear when a checkpoint saves them (for example `iter` or `global_step`), with their unit. Iterations, environment steps and epochs aren't comparable. An `--info` file can add them:
 

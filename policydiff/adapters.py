@@ -478,7 +478,7 @@ def resample(run, timestamps, *, dt, method="linear", action_method="zoh"):
         output_samples=len(result.frames),
         source_irregular=source_irregular,
     )
-    for attr in ("episode", "seed", "outcome"):
+    for attr in ("episode", "seed", "outcome", "policy"):
         if hasattr(run, attr):
             setattr(result, attr, getattr(run, attr))
     return result
@@ -695,23 +695,25 @@ class NativeAdapter:
                 raw_action = dict(zip(_HOPPER_ACTION, row[12:15]))
                 jpeg = None
             if field_mapping is not None:
-                combined = {**raw_state, **raw_action}
+                # A joint can be in both groups, so each selection looks in its own group first.
+                from_state = {**raw_action, **raw_state}
+                from_action = {**raw_state, **raw_action}
                 if field_mapping.state is not None:
-                    missing = [k for k in field_mapping.state if k not in combined]
+                    missing = [k for k in field_mapping.state if k not in from_state]
                     if missing:
                         raise ValueError(
                             f"Unknown native state field(s): {', '.join(missing)}"
                         )
-                    state = {k: combined[k] for k in field_mapping.state}
+                    state = {k: from_state[k] for k in field_mapping.state}
                 else:
                     state = raw_state
                 if field_mapping.action is not None:
-                    missing = [k for k in field_mapping.action if k not in combined]
+                    missing = [k for k in field_mapping.action if k not in from_action]
                     if missing:
                         raise ValueError(
                             f"Unknown native action field(s): {', '.join(missing)}"
                         )
-                    action = {k: combined[k] for k in field_mapping.action}
+                    action = {k: from_action[k] for k in field_mapping.action}
                 else:
                     action = raw_action
                 state, action = field_mapping.apply(state, action)
@@ -724,6 +726,8 @@ class NativeAdapter:
             result.skeleton = run_data["skeleton"]
         if "resampling" in run_data:
             result.resampling = run_data["resampling"]
+        if "policy" in run_data:
+            result.policy = run_data["policy"]
         return result, float(ep["dt"])
 
 
