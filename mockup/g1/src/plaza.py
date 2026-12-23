@@ -5,7 +5,7 @@ REPO=str(G.parents[1]);sys.path[:0]=[REPO,REPO+'/examples'];sys.dont_write_bytec
 import example_humanoid as X
 from core import *
 from planner import Planner,Walker,WALK,SLOW
-W=G/'weights'
+W=ASSETS/'weights'
 class SonicWalker:
     name='SONIC'
     def __init__(s): s.t=Sonic(W/'sonic',2);s.w=Walker(Planner(W/'sonic/planner_sonic.onnx',2));s.def_xml=DEFAULT.astype(np.float32)

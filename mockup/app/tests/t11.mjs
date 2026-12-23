@@ -4,7 +4,7 @@ await a.ev("$('[data-l=video]').click();playing=false;seek(195)");await a.sleep(
 const v=()=>a.ev('return [cam2.yaw,cam2.tilt,cam2.zoom]'),v0=await v();const r=await a.ev("const r=$('#gl2').getBoundingClientRect();return [r.x+r.width/2,r.y+r.height/2]");
 const m=(type,x,y,b=1)=>a.send('Input.dispatchMouseEvent',{type,x,y,button:'left',buttons:b,clickCount:1});await m('mousePressed',...r);for(let i=1;i<6;i++)await m('mouseMoved',r[0]+i*20,r[1]+i*6);await m('mouseReleased',r[0]+100,r[1]+30,0);ok('drag rotates',(await v())[0]!==v0[0]);await a.sleep(500);await a.shot('camera-rotated',false);
 await a.ev("$('#gl2').dispatchEvent(new MouseEvent('dblclick'))");ok('double-click resets',JSON.stringify(await v())===JSON.stringify(v0));
-await a.ev("$('#gl2').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}))");ok('keys rotate',(await v())[0]!==v0[0]);
+await a.ev("$('#gl2').blur();$('#gl2').dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowLeft',bubbles:true}))");ok('keys rotate',(await v())[0]!==v0[0]);
 console.log('draws/s',await a.ev('let n=0,s=performance.now();while(performance.now()-s<1000){t=n%300;draw();n++}return n'));
 await a.ev("pick(cmp.eps[1]);playing=false;seek(215)");await a.sleep(300);await a.shot('camera-smolvla',false);
 await a.ev("location.hash='so101'");await a.sleep(1500);ok('plain camera example shows two photos',await a.ev("return $('#gl2').hidden&&!$('#ia').hidden&&!$('#ib').hidden&&$('#ib').naturalWidth>0"));await a.shot('so101',false);

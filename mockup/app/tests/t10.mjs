@@ -14,7 +14,7 @@ export default async (a, p) => {
   await a.ev("$('#zres').click()"); ok('reset', JSON.stringify(await view()) === JSON.stringify(v0));
   await a.ev("$('#split').click()"); await a.shot('overlay', false); await a.ev("$('#split').click()");
   await a.ev("setLens('video')"); await a.sleep(200); await a.shot('camera', false); await a.ev("setLens('poses')"); await a.shot('poses', false); await a.ev("setLens('space')");
-  for (const [i, t] of [[1, 215], [2, 300]]) { await a.ev(`pick(cmp.eps[${i}]);playing=false;seek(${t})`); await a.sleep(300); await a.shot('trial' + i, false); }
+  for (const [i, t] of [[1, 215]]) { await a.ev(`pick(cmp.eps[${i}]);playing=false;seek(${t})`); await a.sleep(300); await a.shot('trial' + i, false); }
   console.log('draws/s', await a.ev('let n=0,s=performance.now();while(performance.now()-s<1000){t=n%300;draw();n++}return n'));
   for (const id of ['humanoid', 'quadruped', 'bimanual', 'arm', 'so101']) { await a.ev(`location.hash='${id}'`); await a.sleep(1300); ok(id, await a.ev('return playing'), await a.ev('return lens')); if (id === 'humanoid') await a.shot(id, false); }
   await a.size(390, 800, true); await a.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 2 }); await a.go(p, '#simreal'); await a.sleep(1800); await a.ev('playing=false;seek(195)'); await a.shot('phone', false);

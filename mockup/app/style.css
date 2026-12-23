@@ -73,3 +73,15 @@ dialog pre{white-space:pre}
 @container(max-width:680px){.how{bottom:auto;top:46px}}
 .space canvas[data-mouse]:focus-visible{outline:none}.how{transition:opacity .4s}.how.used{opacity:0}@media(prefers-reduced-motion:reduce){.how{transition:none}}
 .video canvas{width:100%;height:100%;cursor:grab;touch-action:pan-y}.video canvas[data-mouse]:focus-visible{outline:none}.video canvas:focus-visible{outline-offset:-3px}@container(max-width:680px){.video .how{top:auto;bottom:10px}}
+
+.about{color:var(--soft);font-size:14.5px;margin-top:3px;max-width:100ch;text-wrap:pretty}.clearline{margin:0}#clearSlots{margin-top:12px}a{color:inherit;text-underline-offset:3px}
+.legend{display:inline-flex;align-items:center;gap:7px;font-size:13px;white-space:nowrap}.legend i{width:16px;height:2px;background:var(--bad)}.camreset{position:absolute;right:14px;bottom:12px;z-index:2;background:#1a1920d9;padding:3px 10px}
+#eps.more{mask-image:linear-gradient(90deg,#000 calc(100% - 56px),#0003)}#eps.less{mask-image:linear-gradient(90deg,#0003,#000 56px)}#eps.more.less{mask-image:linear-gradient(90deg,#0003,#000 56px,#000 calc(100% - 56px),#0003)}
+#exMenu .row canvas{height:112px}dialog pre{white-space:pre-wrap}.verdict[hidden]~#eps:not([hidden]){margin-top:12px}
+#vRev{display:flex;flex-direction:column}#vRev[hidden]{display:none}#vRev>*{min-width:0}
+@media(max-height:480px){#vRev #panel{order:-1;margin:10px 0 4px!important}#vRev h1{margin-top:10px}}
+@container(max-width:900px){.legend{display:none}}
+@container(max-width:680px){.about{font-size:14px}.about,.happened{line-height:1.42}}
+@container(max-width:360px){.top{gap:5px}.top .btn{padding-inline:7px;font-size:14px}.brand{font-size:17px}#exBtn svg{margin-left:4px}}
+@media(forced-colors:active){.chip[aria-pressed=true],.lens>button[aria-selected=true]{outline:2px solid Highlight;outline-offset:-2px}.lens>button{border-color:Canvas}.play{border:1px solid ButtonText}.play svg{fill:ButtonText}}
+@container(max-width:680px){#vRev .about{order:3;margin-top:14px}}@container(max-width:360px){#vRev h1{font-size:21px;margin-top:12px}.happened{font-size:14.5px;margin-top:5px}}

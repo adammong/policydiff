@@ -10,7 +10,7 @@ def pack(name,eps):
     raw=json.dumps(eps,separators=(',',':'),ensure_ascii=False).encode();z=gzip.compress(raw,9,mtime=0);(OUT/f'{name}.json.gz').write_bytes(z);print(name,round(len(z)/1e6,2),'MB')
 def finish(m,run,poses,attribution,outcome):
     shrink(attach_model(run,m,poses,action_unit='rad',attribution=attribution),max_faces=700,digits=3);o=run.data(outcome);o.pop('source',None);o['source']='MuJoCo';mo=run.motion
-    o['motion']=dict(poses=mo['poses']);return o
+    o['motion']=dict(poses=mo['poses'],qpos=np.round(np.array(poses)[:,:36],4).tolist());return o
 def episode(task,seed,label,dt,m,A,B,extra=None): return dict(format=1,task=task,seed=seed,label=label,dt=dt,signals=A[0].schema,model=A[0].model,runs=[A[1],B[1]],**(extra or {}))
 # ---------------- shoves
 def shove(kicks=(1.5,2.,2.5,3.)):
@@ -22,9 +22,9 @@ def shove(kicks=(1.5,2.,2.5,3.)):
             plaza.shoves=lambda v:[(4.,v)];m,sc,rows,r=walk(0,cls,k,18.);n=[m.actuator(j).name for j in range(29)];run=Run('RL Lab 29-DoF' if cls is LabWalker else 'SONIC');prev=rows[0]['dist'];done=False
             for w in rows:
                 q,v=w['qpos'],w['qvel'];down=q[2]<X.FALL_HEIGHT;rew=(-.5 if down else .2)+8*(prev-w['dist'])+(5 if r['reached'] is not None and not done and w['t']>=r['reached'] else 0);done=done or(r['reached'] is not None and w['t']>=r['reached']);prev=w['dist']
-                run.log({'pelvis height':float(q[2]),'goal distance':w['dist'],'forward speed':float(v[0]),'sideways speed':float(v[1]),'lateral offset':float(q[1]),'cmd vx':float(w['cmd'][0]),'cmd vy':float(w['cmd'][1]),'cmd wz':float(w['cmd'][2]),**{a:float(q[7+j]) for j,a in enumerate(n)}},{a:float(w['target'][j]) for j,a in enumerate(n)},float(rew))
+                run.log({'pelvis height':float(q[2]),'goal distance':w['dist'],'forward speed':float(v[0]),'sideways speed':float(v[1]),'lateral offset':float(q[1]),**{a:float(q[7+j]) for j,a in enumerate(n)}},{'command forward':float(w['cmd'][0]),'command sideways':float(w['cmd'][1]),'command turn':float(w['cmd'][2]),**{a:float(w['target'][j]) for j,a in enumerate(n)}},float(rew))
             out='Fell' if r['fell'] else 'Reached goal' if r['reached'] else 'Time limit';print('shove',k,run.name,out,r);got.append((run,finish(m,run,[w['qpos'] for w in rows],'Unitree G1 model: Unitree, BSD-3-Clause. Policies: unitree_rl_lab, Apache-2.0; NVIDIA GEAR-SONIC, NVIDIA Open Model License.',out)))
-        eps.append(episode('Unitree G1, shove test',i,f'{k:g} m/s shove',.06,m,*got))
+        eps.append(episode('Unitree G1, shove test',i,f'{k:g} m/s shove',.06,m,*got,dict(push=dict(t=4.,dir=[0,1]))))
     pack('humanoid',eps)
 # ---------------- learning to stand
 UPS=[(157,234),(490,598),(780,852),(1084,1177),(2005,2099),(2376,2491)]

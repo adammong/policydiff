@@ -1,7 +1,9 @@
 """Shared Unitree G1 physics and the two tracker policies, following each project's own observation code."""
-import re, numpy as np, mujoco as mj, onnxruntime as ort, torch
+import os, re, numpy as np, mujoco as mj, onnxruntime as ort, torch
 from pathlib import Path
-G=Path(__file__).resolve().parents[1];MENAGERIE=G/'code/mujoco_menagerie/unitree_g1'
+G=Path(__file__).resolve().parents[1]
+ASSETS=Path(os.environ.get('G1_ASSETS',G))  # holds code/ and weights/
+MENAGERIE=ASSETS/'code/mujoco_menagerie/unitree_g1'
 A5020,A14,A22,A4010=.003609725,.010177520,.025101925,.00425;W=10*2*3.1415926535
 LEG=['hip_pitch','hip_roll','hip_yaw','knee','ankle_pitch','ankle_roll'];ARM=['shoulder_pitch','shoulder_roll','shoulder_yaw','elbow','wrist_roll','wrist_pitch','wrist_yaw']
 JOINTS=[f'{s}_{j}' for s in('left','right') for j in LEG]+['waist_yaw','waist_roll','waist_pitch']+[f'{s}_{j}' for s in('left','right') for j in ARM]
@@ -91,18 +93,29 @@ class Sonic:
         return DEFAULT+s.scale*s.act[I2M]
 def clip(path):
     z=np.load(path,allow_pickle=False);return np.concatenate([z['body_pos_w'][:,0],z['body_quat_w'][:,0],z['joint_pos']],1).astype(float)
-def flat(): m=mj.MjModel.from_xml_path(str(MENAGERIE/'scene.xml'));m.opt.timestep=.002;return m
+def flat():
+    """Bare floor and the G1 with capsule hands, shins and feet, so every visible part can touch the ground."""
+    s=mj.MjSpec.from_file(str(MENAGERIE/'g1_mjlab.xml'));s.worldbody.add_geom(name='floor',type=mj.mjtGeom.mjGEOM_PLANE,size=[0,0,.05],contype=1,conaffinity=1,condim=3,friction=[1,.005,.0001])
+    for b in s.bodies:
+        for g in b.geoms:
+            if g.name!='floor' and (g.contype or g.conaffinity): g.contype=1;g.conaffinity=1
+    for j in JOINTS:
+        n=next(x.name for x in s.joints if x.name.startswith(j));s.add_actuator(name=n,target=n,trntype=mj.mjtTrn.mjTRN_JOINT)
+    m=s.compile();m.opt.timestep=.002;return m
+def lowest(m,d):
+    """Height of the lowest visible point of the robot."""
+    z=1e9
+    for i in range(m.ngeom):
+        if m.geom_bodyid[i]>0 and m.geom_type[i]==mj.mjtGeom.mjGEOM_MESH and not m.geom_contype[i]:
+            k=m.geom_dataid[i];v=m.mesh_vert[m.mesh_vertadr[k]:m.mesh_vertadr[k]+m.mesh_vertnum[k]];z=min(z,(v@d.geom_xmat[i].reshape(3,3)[2]).min()+d.geom_xpos[i,2])
+    return float(z)
 def start(m,q):
-    """Put the robot in a reference pose, lifted just clear of the floor."""
-    d=mj.MjData(m);d.qpos[:36]=q
-    for _ in range(60):
-        mj.mj_forward(m,d);low=min([c.dist for c in d.contact[:d.ncon]],default=0)
-        if low>-.002:break
-        d.qpos[2]-=low
-    return d
+    """Put the robot in a reference pose with its lowest visible point resting on the floor."""
+    d=mj.MjData(m);d.qpos[:36]=q;mj.mj_forward(m,d);d.qpos[2]-=lowest(m,d);mj.mj_forward(m,d);return d
 def track(m,pol,ref,seconds,noise=None):
-    d=start(m,ref[0]);v=velocities(ref);d.qvel[:3]=v[0,:3];d.qvel[3:6]=mat(ref[0,3:7]).T@v[0,3:6];d.qvel[6:35]=v[0,6:]
-    if noise is not None:d.qpos[7:36]+=noise.normal(size=29)*.03
+    q0=ref[0].copy()
+    if noise is not None:q0[7:]+=noise.normal(size=29)*.03
+    d=start(m,q0);v=velocities(ref);d.qvel[:3]=v[0,:3];d.qvel[3:6]=mat(ref[0,3:7]).T@v[0,3:6];d.qvel[6:35]=v[0,6:]
     pol.reset(ref);out=[]
     for f in range(int(seconds*50)):
         out.append(d.qpos.copy());d.ctrl[:29]=pol(d.qpos,d.qvel,f)

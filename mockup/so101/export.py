@@ -48,7 +48,10 @@ def real_cube(k, m, Q, at):
         elif t <= off: c = h
         elif t < off + fall: u = (t - off) / fall; c = blend(drop, rest, u); c[0][2] = drop[0][2] + (rest[0][2] - drop[0][2]) * u * u
         else: c = rest
-        out.append(np.concatenate([c[0], quat(c[1])]))
+        # Keep every corner of the cube above the table, or above the basket floor inside it.
+        bx, by, _, bw, bl, _ = S['basket'][k]; floor = .002 if abs(c[0][0] - bx) < bw / 2 and abs(c[0][1] - by) < bl / 2 else 0
+        p3 = c[0].copy(); p3[2] = max(p3[2], floor + np.abs(c[1][2]).sum() * s / 2)
+        out.append(np.concatenate([p3, quat(c[1])]))
     return np.array(out)
 
 
@@ -99,7 +102,7 @@ for n, (k, label, tuned) in enumerate(((0, 'π0.5 commands', True), (1, 'SmolVLA
             if source == 'Hardware': pic = Image.open(io.BytesIO(base64.b64decode(ep['runs'][k]['frames'][2 * t][-1])))
             frames.append([0, *[round(float(v), 3) for v in state], round(z, 4), *[round(float(v), 3) for v in F[2 * t, 6:]], pic and shrink(pic)])
         attach_model(run, m, rows, groups=[2]); done = ok or source == 'Hardware'
-        runs.append(dict(name=name, source=source, outcome='Cube in basket' if done else 'Cube not in basket', score=0, has_rewards=False, frames=frames, motion=dict(poses=[[[round(v, 4) for v in x] for x in q] for q in run.motion['poses']])))
+        runs.append(dict(name=name, source=source, outcome='Cube in basket' if done else 'Cube not in basket', score=0, has_rewards=False, frames=frames, motion=dict(poses=[[[round(v, 4) for v in x] for x in q] for q in run.motion['poses']], qpos=np.round(rows, 4).tolist())))
     if model is None:
         model = run.model
         for key in model['meshes']:
@@ -108,6 +111,6 @@ for n, (k, label, tuned) in enumerate(((0, 'π0.5 commands', True), (1, 'SmolVLA
         print('bodies', model['bodies'], 'geoms', len(model['geoms']), {g['kind'] for g in model['geoms']}, 'triangles', sum(len(x['faces']) for x in model['meshes'].values()) // 3)
     how = 'in the basket' if ok else 'dropped' if held > 15 else 'not picked up'
     print(label, 'sim cube:', how, 'end', np.round(sim[-1, 6:9], 3), 'lifted frames', held, 'fingertip mm mean', round(err.mean(), 1), 'max', round(err.max(), 1), 'at grasp', round(err[GRAB[k]], 1))
-    eps.append(dict(format=1, task='SO-101, sim vs real', seed=n, dt=dt * 2, label=label, shot=SHOT, view=dict(yaw=-.2, tilt=.62, zoom=.92, pan=[.03, -.17, .13]),
+    eps.append(dict(format=1, task='SO-101, sim vs real', seed=n, dt=dt * 2, label=label, shot=SHOT, view=dict(yaw=-.2, tilt=.62, zoom=1.12, pan=[.03, -.08, .1]),
                     info=[f'Simulated cube: {how}', f'Fingertips {err.mean():.0f} mm apart on average'], signals=[names + ['Fingertip height'], acts], model=model, runs=runs))
 z = gzip.compress(json.dumps(eps, separators=(',', ':'), ensure_ascii=False).encode(), 9, mtime=0); open(OUT, 'wb').write(z); print('MB', round(len(z) / 1e6, 2))
