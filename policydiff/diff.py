@@ -921,7 +921,7 @@ def run(args):
             if any(r.get("unscored") for r in rows):
                 print(
                     "Reward checks cannot run on episodes without rewards. "
-                    "Re-import with --reward or drop return metrics from the suite.",
+                    "Record rewards with these runs, or drop return metrics from the suite.",
                     file=sys.stderr,
                 )
         if any(not r["passed"] and not r.get("unscored") for r in rows):

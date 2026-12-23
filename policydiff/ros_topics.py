@@ -140,6 +140,26 @@ class TopicSpec:
     point_index: int = 0
 
 
+def open_mcap(fh: Any, **options: Any) -> tuple[Any, Any]:
+    """Return (reader, summary) for an MCAP file.
+
+    The summary and each part of it are optional. Without all of it, the summary is None
+    and the reader goes front to back, because the indexed one would fail.
+    """
+    from mcap.reader import NonSeekingReader, make_reader
+
+    summary = make_reader(fh).get_summary()
+    fh.seek(0)
+    counts = summary.statistics.channel_message_counts if summary is not None and summary.statistics else {}
+    if (
+        counts
+        and set(counts) <= set(summary.channels)
+        and all(c.schema_id in summary.schemas for c in summary.channels.values() if c.schema_id)
+    ):
+        return make_reader(fh, **options), summary
+    return NonSeekingReader(fh, **options), None
+
+
 def normalize_msg_type(msg_type: str) -> str:
     """Normalize ROS message type strings (e.g. 'sensor_msgs/JointState')."""
     if not isinstance(msg_type, str) or not msg_type.strip():
@@ -371,6 +391,11 @@ def _ordered_joints(
     return list(selected)
 
 
+def _has_values(msg: Any, field: str) -> bool:
+    values = getattr(msg, field, None)  # a list from MCAP, a numpy array from rosbags
+    return values is not None and len(values) > 0
+
+
 def _extract_joint_state(
     msg: Any,
     *,
@@ -384,7 +409,7 @@ def _extract_joint_state(
         fields = [
             f
             for f in ("position", "velocity", "effort")
-            if len(getattr(msg, f, ()) or ()) > 0
+            if _has_values(msg, f)
         ]
         if not fields:
             raise ValueError("JointState has no position, velocity, or effort values")
@@ -395,7 +420,7 @@ def _extract_joint_state(
                 f"Unsupported JointState field: {field!r} "
                 "(expected position, velocity, or effort)"
             )
-        if len(getattr(msg, canonical, ()) or ()) == 0:
+        if not _has_values(msg, canonical):
             raise ValueError(f"JointState field {canonical!r} is empty")
         fields = [canonical]
 
@@ -417,11 +442,11 @@ def _extract_joint_state(
 def _trajectory_point_values(point: Any, canonical: str) -> list[Any]:
     if canonical == "effort":
         vals = getattr(point, "effort", None)
-        if not vals:
+        if vals is None or not len(vals):
             vals = getattr(point, "efforts", None)
-        return list(vals) if vals else []
+        return list(vals) if vals is not None else []
     vals = getattr(point, canonical, None)
-    return list(vals) if vals else []
+    return list(vals) if vals is not None else []
 
 
 def _extract_joint_trajectory(
@@ -1393,7 +1418,6 @@ def ros2_mcap_topics(
             "Pass either 'rate_hz' or 'clock_topic', not both; "
             "rate_hz samples a fixed grid while clock_topic uses message timestamps"
         )
-    from mcap.reader import make_reader
     from mcap_ros2.decoder import DecoderFactory
 
     state_specs = parse_mapping(state)
@@ -1406,7 +1430,7 @@ def ros2_mcap_topics(
         }
     )
     with open(path, "rb") as stream:
-        reader = make_reader(stream, decoder_factories=[DecoderFactory()])
+        reader, _summary = open_mcap(stream, decoder_factories=[DecoderFactory()])
         events = [
             (
                 message.log_time,
