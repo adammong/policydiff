@@ -38,7 +38,7 @@ No policy was trained here, and no policy runs live in the SO-101 scene.
 
 - SO-101 footage and telemetry: see [`walkthrough/so101/SOURCES.md`](../walkthrough/so101/SOURCES.md), Apache-2.0. Robot model: The Robot Studio, Apache-2.0.
 - [unitree_rl_lab](https://github.com/unitreerobotics/unitree_rl_lab), Apache-2.0. G1 model from MuJoCo Menagerie, BSD-3-Clause.
-- [GEAR-SONIC](https://huggingface.co/nvidia/GEAR-SONIC), NVIDIA Open Model License. Check its terms before publishing the `humanoid` recording.
+- [GEAR-SONIC](https://huggingface.co/nvidia/GEAR-SONIC), [NVIDIA Open Model License](https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/), which claims no rights over outputs such as the `humanoid` recording. The weights are not included.
 - [ImitationLab-G1](https://huggingface.co/GeorgiaTech/ImitationLab-G1), CC BY-NC 4.0, following a LAFAN1 clip whose terms have not been checked. `getup.json.gz` is ignored by git for this reason.
 - The ROBOTIS bags state no licence, so `groot.json.gz` is ignored by git too.
 
