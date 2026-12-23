@@ -251,6 +251,20 @@ class Onnx(Temp):
                         {"mean": (1, 4), "a.weight": (2, 4), "a.bias": (2,)}, [("obs", 4)], [("y", 2)])
         self.assertEqual(got["facts"]["parameters"]["value"], 10)
 
+    def test_silu_and_separate_encoders(self):
+        nodes, weights = [], {}
+        for name in ("robot", "human"):
+            for i, (n_in, n_out) in enumerate(((4, 3), (3, 2))):
+                w = f"module.encoders.{name}.module.{i}"
+                weights |= {w + ".weight": (n_out, n_in), w + ".bias": (n_out,)}
+                nodes.append(("Gemm", [f"{name}{i}" if i else "obs", w + ".weight", w + ".bias"], [f"{name}g{i}"], f"/{name}{i}", {"transB": 1}))
+                if not i:
+                    nodes += [("Sigmoid", [f"{name}g0"], [f"{name}s"], f"/{name}s"), ("Mul", [f"{name}g0", f"{name}s"], [f"{name}1"], f"/{name}m")]
+        nodes.append(("Concat", ["robotg1", "humang1"], ["y"], "/c", {"axis": 1}))
+        got = self.save(nodes, weights, [("obs", 4)], [("y", 4)])
+        self.assertEqual(ops(got), {f"encoders.{n}": ["Linear", "SiLU", "Linear"] for n in ("robot", "human")})
+        self.assertNotIn("output", got)  # both give the output
+
     def test_a_folder_holds_one_part_per_file(self):
         node = [("Gemm", ["obs", "w"], ["y"], "/Gemm", {"transB": 1})]
         for name in ("encoder.onnx", "decoder.onnx"):

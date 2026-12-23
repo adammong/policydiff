@@ -15,6 +15,8 @@ Browser tests need Google Chrome and Node. After building, run them from `app/`:
 
 ```bash
 node tests/drive.mjs ../site/index.html tests/run1 tests/t13.mjs
+python3 tests/model_cases.py cases.json   # run from the repository root, with policydiff installed
+CASES=cases.json node tests/drive.mjs ../site/index.html tests/run1 tests/t18.mjs   # page and command must agree
 ```
 
 ## Examples

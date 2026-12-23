@@ -354,13 +354,27 @@ def _layers(tensors: Iterable[Tensor]) -> list[dict[str, Any]]:
     return layers
 
 
+def _split_names(names: Iterable[list[str]]) -> set[str]:
+    """Top-level names that only hold separate networks, such as encoders.robot and encoders.human."""
+    inside: dict[str, dict[str, set[str]]] = {}
+    for n in names:
+        if len(n) > 1:
+            inside.setdefault(n[0], {}).setdefault(n[1] if len(n) > 2 else "", set()).add(".".join(n[2:-1]))
+    return {
+        top for top, kids in inside.items()
+        if len(kids) > 1 and all(kid and not kid.isdigit() and len(owners) > 1 for kid, owners in kids.items())
+    }
+
+
 def _named_parts(tensors: list[Tensor]) -> list[Part]:
     """Group a plain list of tensors into parts by the first name that tells them apart."""
-    rows = [(t.name.split("."), t) for t in tensors]
+    rows = [([p for p in t.name.split(".")[:-1] if p != "module"] + [t.name.split(".")[-1]], t) for t in tensors]
     while len(rows) > 1 and all(len(n) > 2 for n, _ in rows) and len({n[0] for n, _ in rows}) == 1 and not any(n[1].isdigit() for n, _ in rows):
         rows = [(n[1:], t) for n, t in rows]
     if len(rows) > 1 and all(re.fullmatch(r"\d+", n[0]) for n, _ in rows):
         return [Part("network", _blocks(rows))]
+    split = _split_names(n for n, _ in rows)
+    rows = [([f"{n[0]}.{n[1]}", *n[2:]] if n[0] in split else n, t) for n, t in rows]
     parts: dict[str, list] = {}
     for names, t in rows:
         parts.setdefault(names[0] if len(names) > 1 else "other", []).append((names[1:] or names, t))
@@ -454,13 +468,22 @@ def _onnx(path: Path) -> tuple[list[Tensor], list[Part], str | None, dict[str, i
     same = {}  # Identity and Transpose copies of a weight
     last: dict[str, dict[str, Any]] = {}  # tensor -> the linear layer that made it, waiting for its bias
 
+    def pieces(name: str) -> list[str]:
+        own = [p for p in name.split(".") if p and p != "module"]
+        while len(own) > 2 and own[0] in ("model", "_orig_mod"):
+            own = own[1:]
+        return own
+
+    split = _split_names(pieces(n) for n in init if "::" not in n)
+    halves: dict[str, tuple[str, dict[str, Any]]] = {}  # sigmoid output -> (its input, its layer)
+
     def part_of(node, weights: list[str]) -> str:
         for name in weights:
             if "::" not in name and "." in name:
-                pieces = [p for p in name.split(".")[:-1] if p]
-                while len(pieces) > 1 and pieces[0] in ("module", "model", "_orig_mod"):
-                    pieces = pieces[1:]
-                return "network" if pieces[0].isdigit() else pieces[0]
+                own = pieces(name)
+                if own[0] in split:
+                    return f"{own[0]}.{own[1]}"
+                return "network" if own[0].isdigit() else own[0]
         scope = [p for p in node.name.split("/") if p][:-1]
         return re.split(r"[.\[]", scope[0])[0] if scope else "network"
 
@@ -507,7 +530,13 @@ def _onnx(path: Path) -> tuple[list[Tensor], list[Part], str | None, dict[str, i
             into = set().union(*(flows.get(i, set()) for i in node.input), set())
             name = ACTIVATIONS.get(kind.lower())
             if name and len(into) == 1 and next(iter(into)) in parts:
-                parts[next(iter(into))].layers.append({"op": name})
+                layer = {"op": name}
+                parts[next(iter(into))].layers.append(layer)
+                if kind == "Sigmoid":
+                    halves[node.output[0]] = (node.input[0], layer)
+            for x, y in (node.input, node.input[::-1]) if kind == "Mul" and len(node.input) == 2 else ():
+                if x in halves and halves[x][0] == y:
+                    halves[x][1]["op"] = "SiLU"  # exported as x * sigmoid(x)
             for out in node.output:
                 flows[out] = into
     for part in parts.values():
@@ -556,8 +585,8 @@ def _describe(path: Path) -> dict[str, Any]:
             found, own, output, dims = _onnx(f)
             tensors += [Tensor(f"{f.name}:{t.name}", t.dtype, t.shape) for t in found]
             if len(files) > 1:  # separate files don't say how they connect
-                merged = Part(f.stem, [layer for p in own for layer in p.layers])
-                own, output, dims = [merged] if merged.layers else [], None, {}
+                own = [Part(f"{f.stem} {p.id}" if len(own) > 1 else f.stem, p.layers) for p in own]
+                output, dims = None, {}
             parts += own
     elif suffix in (".npz", ".msgpack") or path.is_dir():
         from .artifacts import weights
@@ -821,8 +850,10 @@ def show_fact(key: str, fact: dict[str, Any] | None) -> str:
         total = sum(value.values()) or 1
         text = ", ".join(t if len(value) == 1 else f"{t} {n / total:.0%}" for t, n in sorted(value.items(), key=lambda v: -v[1]))
     elif key == "file_size":
-        text = next(f"{value / s:.1f} {u}" for s, u in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB"), (1, "bytes")) if value >= s or s == 1)
+        text = next((f"{value / s:.1f} {u}" for s, u in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")) if value >= s), f"{value} bytes")
     else:
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
         text = f"{value:,}" if isinstance(value, (int, float)) else value
         text += f" {unit}" if unit else ""
     return text + (" (typed in)" if fact.get("from") == "you" else "")
@@ -852,7 +883,8 @@ def as_text(a: dict[str, Any], b: dict[str, Any]) -> str:
         note = {"same": "same", "changed": "changed"}.get(f["status"], "")
         x, y = f["a"], f["b"]
         if f["key"] == "parameters" and x and y and x["value"] != y["value"] and x["value"]:
-            note = f"{y['value'] / x['value'] - 1:+.0%}"
+            times = y["value"] / x["value"]
+            note = f"{times:.0f} times" if times >= 10 else f"{times - 1:+.0%}"
         rows.append((LABELS.get(f["key"], f["key"].replace("_", " ").capitalize()), show_fact(f["key"], x), show_fact(f["key"], y), note))
     for part in result["parts"]:
         rows.append(None)

@@ -1,6 +1,6 @@
 # Plan: compare the models behind two policies
 
-Status: planned. Starts after [#148](https://github.com/adammong/policydiff/pull/148) merges.
+Status: steps 1 to 4 are built. Step 5, grouping large vision-language models, is next. This is the plan as it was written, so small details differ from the result. [Compare the models](../integrations.md#compare-the-models) describes what was built.
 
 PolicyDiff shows how two policies behave. This adds what they are: size, inputs, training and structure. It has two parts:
 
@@ -133,14 +133,8 @@ Each step works on its own.
 
 Measuring speed or memory use, comparing training curves, reading models inside the browser, or explaining why behaviour differs.
 
-## Decisions needed
+## Decisions
 
-1. **Where the page work goes.** Recommended: the new page from #148 only, not the current React viewer. It avoids building this twice, but `policydiff compare` won't show it until the new page replaces the old one.
-2. **What the first PR covers.** Recommended: steps 1 to 4, with step 5 separate.
-3. **Exported reports.** Recommended: include model info, with a checkbox to leave it out.
-
-## Before starting
-
-- [ ] #148 merged, and this branch rebased onto `main`
-- [ ] The three decisions above
-- [ ] Check which example policies we can summarise. Go2 is confirmed, and the summary doesn't include weights
+1. **Where the page work goes.** The new page from #148 only, not the current React viewer. `policydiff compare` won't show it until the new page replaces the old one.
+2. **What the first PR covers.** Steps 1 to 4, with step 5 separate.
+3. **Exported reports.** They include model info, with a checkbox to leave it out.

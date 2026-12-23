@@ -43,9 +43,32 @@ policydiff import run_a.csv run_b.parquet -o pair.json.gz --names Baseline Candi
 - **Commands in ROS bags**. A `JointState` message holds what the robot measured, so the importer looks elsewhere for what the policy asked for: `JointTrajectory` topics first, then `JointState` topics with a name such as `command` or `leader`, then number arrays. Within the first two kinds, a topic covering more joints wins over one covering fewer. It prints the topics it used and starts the recording at the first command; a controller that names its joints and starts later holds their measured positions until then. Choose the topics yourself with `--action TOPIC[:FIELD]`, repeated for each topic; without a field, a trajectory or joint state topic gives its positions. When a bag has no command topic, the actions are the measured motor effort and the importer says so.
 - **Measured joints in ROS bags**. A bag with several `JointState` topics uses `/joint_states`, or else the first topic whose name doesn't suggest a command. Pick another with `--episode /topic/name`. A `--map` file that sets only `state` still reads the commands, unless it selects a `JointState` field such as `velocity`, which leaves the actions as measured effort or velocity.
 - **Different formats**. The two inputs can be in different formats, for example a ROS bag and a LeRobot dataset. `--yes` matches columns such as `state.elbow` and `action.elbow` with a bag's `elbow`, and an interactive session asks first. It does not match names that are only numbers (`state_0`), or two prefixes that may mean different things, such as `q_` and `pos_`. ALOHA HDF5 files and number arrays don't name their joints, so list the names under `renames` in a `--map` file. When only one input holds several episodes, `--episode` picks from that one, and the other takes its seed. A bag counts as one run however many topics it has. `--action` applies to the bag side only. If one side was recorded at a much lower rate, pass its interval with `--dt` so the comparison doesn't fill in samples that were never recorded.
+- **Model info**. Add `--policies MODEL_A MODEL_B` to store the size and structure of the models behind the two runs, and `--policy-info A.yaml B.yaml` for details a file can't hold, such as `training_time`, `hardware` or `dataset`. Use `-` to leave one out. See [Compare the models](#compare-the-models).
 - **Interactive fixes**. When stdin is a TTY (and neither `--yes`, `--non-interactive`, nor a fully-resolving `--map` skips prompts), `policydiff import` walks through each issue using stdlib prompts: resampling rate mismatches and irregular timestamps to a shared `dt`, confirming or overriding `(task, seed)` pairing, converting mismatched units, fuzzy-renaming mismatched signals with `difflib.get_close_matches()`, reordering B's signals to match A, prompting for missing units, and estimating clock lag with `tracking()` before offering to trim the leading offset. Pass `--robot PATH` (URDF, or MJCF/xacro/SDF with `.[sim]`) to check state signal names against movable robot joints during the walkthrough.
 - **Saved mapping files**. At the end of an interactive session (or whenever `--save-map PATH` is supplied), choices are saved to `policydiff-map.yaml` (when PyYAML is installed) or `policydiff-map.json` (dependency-free fallback). Re-run with `--map PATH` to replay `state`/`action` selection, `renames`, `units`, `dt`, `reorder`, `lag_trim`, `task`, and `seed` deterministically with no prompts.
 - **Safety checks and CI**. Non-TTY stdin (and `--non-interactive`) never prompts. If unresolved issues remain (such as `dt_mismatch`, `irregular_timestamps`, `signal_order_mismatch`, `signal_name_mismatch`, or `unmatched_episode_key`), `policydiff import` prints each issue with its code, location, message, and fix suggestion and exits with code `2` without writing output. Pass `--yes` to apply safe automatic fixes only (resampling, unambiguous signal reordering and dropping `state.`/`action.` style prefixes, which `--save-map` records along with a resampling `dt`); ambiguous name mismatches, pairing mismatches, and unfixable errors still exit `2`.
+
+## Compare the models
+
+```bash
+policydiff policies baseline.pt candidate.onnx
+policydiff policies baseline.pt candidate.onnx --info baseline.yaml candidate.yaml --add-to pair.json.gz -o pair-with-models.json.gz
+```
+
+This prints both models' parameters, precision, inputs, outputs and training steps, then lines up their layers and marks what is the same, changed or only in one. `--json` prints everything. `--add-to` stores both summaries in a recording, which the review page then shows in its Model tab.
+
+- **Formats**. TorchScript, PyTorch checkpoints, safetensors, ONNX (`onnx` extra), and Orbax, msgpack and npz (`weights` or `jax` extra). A folder can hold sharded safetensors, or one ONNX file per part of a policy.
+- **Safety**. Model code is never run and pickled objects are never built. Only names, shapes and types are read from PyTorch, safetensors and ONNX files, so size doesn't matter much.
+- **Connections**. ONNX and most TorchScript files say how their parts connect. Checkpoints and safetensors hold names and sizes only.
+- **Training steps** appear when a checkpoint saves them (for example `iter` or `global_step`), with their unit. Iterations, environment steps and epochs aren't comparable. An `--info` file can add them:
+
+```yaml
+training_steps: {value: 200000000, unit: environment steps}
+training_time: 6 hours
+hardware: one RTX 4090
+```
+
+Counts are for the file you give. An export often leaves out parts used only in training, such as the critic. "Same" means the same shape, not the same weights; use `policydiff diff --weights` for those.
 
 The Python adapter APIs below remain available for custom pipelines.
 

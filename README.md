@@ -40,6 +40,8 @@ policydiff check pair.json --tolerance 5
 
 `policydiff import` auto-detects native JSON/JSON.gz, LeRobot parquet/dataset directories, ROS 2 MCAP, ROS 1/2 bags, HDF5, and CSV/TSV/Parquet logs. It validates pairing with `check_pair()` and exits with code 2 if issues are found unless you pass `--yes` to apply safe automatic fixes (resampling, signal reordering and matching prefixed names). For ROS bags it finds the topics holding the policy's commands, or takes them from `--action`. The Python adapter API remains available in the [integrations guide](docs/integrations.md).
 
+To see how the models themselves differ, run `policydiff policies baseline.pt candidate.onnx`. It compares their size, inputs and layers [without running them](docs/integrations.md#compare-the-models).
+
 The check exits with code 1 if any candidate return drops by more than five reward units. Use it only when both recordings include rewards.
 
 ## Guides

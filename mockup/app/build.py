@@ -5,7 +5,7 @@ PUBLIC='--public' in sys.argv;PRIVATE={'getup','groot'}
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 R='../../';rd=lambda p:open(p,encoding='utf8').read()
 esc=lambda s:s.replace('</script','<\\/script')
-three=esc(rd(R+'policydiff/three.min.js'));code='\n'.join(esc(rd(f)) for f in['shell.js','data.js','draw.js','world.js','app.js'])
+three=esc(rd(R+'policydiff/three.min.js'));code='\n'.join(esc(rd(f)) for f in['shell.js','data.js','model.js','draw.js','world.js','app.js'])
 head='<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><link rel="icon" href="data:,"><title>PolicyDiff</title><style>'+rd('fonts/embed.css')+rd('style.css')+'</style></head><body>\n'+rd('body.html')
 ids=['simreal','shelf','groot','humanoid','getup','quadruped','bimanual','arm','so101']
 skip=[i for i in ids if not os.path.exists(f'data/{i}.json.gz') or PUBLIC and i in PRIVATE];ids=[i for i in ids if i not in skip]
