@@ -1,7 +1,7 @@
 """Describe the model behind a policy: its size, inputs and structure.
 
-Only names, shapes and types are read, so a multi-gigabyte checkpoint takes a moment and
-little memory. No model code is run and no pickled object is ever built: unknown classes
+PyTorch and safetensors files are read from their index, so a multi-gigabyte checkpoint
+takes a moment and little memory. No model code is run and no pickled object is ever built: unknown classes
 in a PyTorch file become inert placeholders.
 """
 
