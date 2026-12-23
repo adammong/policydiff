@@ -12,3 +12,5 @@ __pycache__/
 app/data/getup.json.gz
 # Made from ROS bags that state no licence
 app/data/groot.json.gz
+# Drawn from the recordings, see README
+app/data/thumbs.json

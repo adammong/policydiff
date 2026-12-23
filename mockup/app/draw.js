@@ -4,7 +4,7 @@ function fit(c){const r=DPR(),w=c.clientWidth,h=c.clientHeight;if(!w||!h)return 
 const dim=(hex,f)=>'rgb('+[1,3,5].map(i=>Math.round(parseInt(hex.slice(i,i+2),16)*f))+')';
 const px=(i,n,w,p=5)=>p+(n>1?i/(n-1):0)*(w-2*p);
 function line(x,arr,n,w,Y,to=n-1){let pen=false;x.beginPath();const st=Math.max(1,Math.floor(n/(w*2)));for(let i=0;i<=to;i+=st){const v=arr[i];if(v==null){pen=false;continue}x[pen?'lineTo':'moveTo'](px(i,n,w),Y(v));pen=true}x.stroke()}
-function curve(c,ep,s,i){const f=fit(c);if(!f)return;const[x,w,h]=f,q=ep.series(s),n=ep.n,Y=v=>h-6-(v-q.lo)/(q.hi-q.lo||1)*(h-12);x.lineWidth=1.8;[1,0].forEach(k=>{x.strokeStyle=k?B:A;x.globalAlpha=.42;line(x,q.d[k],n,w,Y);if(i!=null){x.globalAlpha=1;line(x,q.d[k],n,w,Y,i)}});x.globalAlpha=1;if(i==null)return;x.strokeStyle=INK;x.lineWidth=1.2;x.beginPath();x.moveTo(px(i,n,w),0);x.lineTo(px(i,n,w),h);x.stroke();[0,1].forEach(k=>{const v=q.d[k][i];if(v==null)return;x.fillStyle=k?B:A;x.beginPath();x.arc(px(i,n,w),Y(v),3.6,0,7);x.fill()})}
+function curve(c,ep,s,i){const f=fit(c);if(!f)return;const[x,w,h]=f,q=ep.series(s),n=ep.n,Y=v=>h-6-(clamp(v,q.lo,q.hi)-q.lo)/(q.hi-q.lo||1)*(h-12);x.lineWidth=1.8;[1,0].forEach(k=>{x.strokeStyle=k?B:A;x.globalAlpha=.42;line(x,q.d[k],n,w,Y);if(i!=null){x.globalAlpha=1;line(x,q.d[k],n,w,Y,i)}});x.globalAlpha=1;if(i==null)return;x.strokeStyle=INK;x.lineWidth=1.2;x.beginPath();x.moveTo(px(i,n,w),0);x.lineTo(px(i,n,w),h);x.stroke();[0,1].forEach(k=>{const v=q.d[k][i];if(v==null)return;x.fillStyle=k?B:A;x.beginPath();x.arc(px(i,n,w),Y(v),3.6,0,7);x.fill()})}
 
 // ---------- articulated geometry shared by strips and the 3D view
 const T=THREE,geoCache=new WeakMap();

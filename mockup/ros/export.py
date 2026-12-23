@@ -25,8 +25,8 @@ def main(bags,menagerie,out):
                 if 'wheel' in n: continue
                 z[q[name(n)]]=v
                 if n.startswith('gripper'):
-                    for j in(2,3,4): 
-                        if n[:-1]+str(j) in q: z[q[n[:-1]+str(j)]]=v
+                    for j,sign in((2,-1),(3,-1),(4,1)):  # the model's linkage: joints 2 and 3 turn the other way
+                        if n[:-1]+str(j) in q: z[q[n[:-1]+str(j)]]=sign*v
             return z
         d=mj.MjData(m);d.qpos[:]=pose(X[0]);root=home[:7].copy();sim=[]
         for t in range(len(X)):

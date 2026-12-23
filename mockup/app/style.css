@@ -84,4 +84,18 @@ dialog pre{white-space:pre}
 @container(max-width:680px){.about{font-size:14px}.about,.happened{line-height:1.42}}
 @container(max-width:360px){.top{gap:5px}.top .btn{padding-inline:7px;font-size:14px}.brand{font-size:17px}#exBtn svg{margin-left:4px}}
 @media(forced-colors:active){.chip[aria-pressed=true],.lens>button[aria-selected=true]{outline:2px solid Highlight;outline-offset:-2px}.lens>button{border-color:Canvas}.play{border:1px solid ButtonText}.play svg{fill:ButtonText}}
-@container(max-width:680px){#vRev .about{order:3;margin-top:14px}}@container(max-width:360px){#vRev h1{font-size:21px;margin-top:12px}.happened{font-size:14.5px;margin-top:5px}}
+@container(max-width:360px){#vRev h1{font-size:21px;margin-top:12px}.happened{font-size:14.5px;margin-top:5px}}
+
+/* second test round */
+.tight{display:none}.sg.hd span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#exMenu .row img{order:-1;width:100%;height:112px;object-fit:cover;border-radius:6px;display:block}
+#credits{margin-top:14px;font-size:14px;color:var(--soft)}#creditT{white-space:pre-line;max-height:220px;overflow:auto}dialog .conv{margin-top:12px}dialog code{font-size:13px;overflow-wrap:anywhere}
+@container(max-width:680px){.video{grid-template-columns:1fr 1fr;grid-template-rows:none}.video.stack{grid-template-columns:1fr;grid-template-rows:1fr 1fr}.wide{display:none}.tight{display:inline}#align{flex:none}}
+@container(min-width:681px){.video.stack{grid-template-columns:1fr;grid-template-rows:1fr 1fr}}
+@container(max-width:360px){.lens{gap:10px;padding-inline:10px}.lens>button{font-size:14px}.read{font-size:12px}}
+@media(max-height:680px){#vRev #panel{order:-1;margin:10px 0 4px!important}#vRev h1{margin-top:10px}.in{padding-top:10px}}
+@media(max-height:480px){.in{padding-top:6px}.top .btn{min-height:32px;padding-block:3px}.lens{min-height:34px;padding-top:0}.lens>button{min-height:34px;padding:3px 0}.time{padding-block:4px 2px}.tb{margin-bottom:3px}.tb .btn,.tb select{min-height:32px}#gap{height:40px}.play{width:38px;height:38px}.marks{height:28px}.marks button{min-height:28px}#vRev #panel{margin-top:6px!important}}
+@media(pointer:coarse){input,select{font-size:16px}#zin,#zout{display:none}.how{animation:hint 1s 5s forwards}@keyframes hint{to{opacity:0}}}
+#about{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}#about.all{display:block}#moreAbout{font-size:13.5px;min-height:0}@media(pointer:coarse){#moreAbout{min-height:32px}}
+@container(max-width:360px){.tb:has(#align:not([hidden])){flex-wrap:wrap}.tb:has(#align:not([hidden])) #sig{flex:1 0 100%}}
+.verdict p{max-width:none;flex:1 1 320px}#about{max-width:125ch}.about{max-width:none}
+@container(min-width:681px){.sg{grid-template-columns:150px minmax(0,1fr) 96px 96px 66px}}
