@@ -1,0 +1,2 @@
+// This page with its data slot emptied, captured before anything changes. Exports refill the slot.
+const SHELL=(()=>{const slot='<!--DATA'+'-->',end='</'+'script>',body=document.body.innerHTML;return'<!doctype html>\n<html lang="en"><head>'+document.head.innerHTML+'</head><body>\n'+body.slice(0,body.indexOf(slot))+slot+'<'+'script id="three">'+document.getElementById('three').textContent+end+'<'+'script>'+document.currentScript.textContent+end+'</body></html>'})();

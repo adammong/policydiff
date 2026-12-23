@@ -1,0 +1,36 @@
+# Review app mockup
+
+A design draft of a new PolicyDiff front end: one offline HTML page with a home screen for your own recordings and a menu of examples.
+
+```bash
+python3 mockup/app/build.py   # writes mockup/site/index.html
+mockup/start.command          # serves it at http://localhost:8791
+```
+
+`app/` holds the page: `body.html`, `style.css`, and the scripts joined in the order `shell`, `data`, `draw`, `world`, `app`. Recordings go in `app/data/`. The build skips any that are missing.
+
+Browser tests need Google Chrome and Node. After building, run them from `app/`:
+
+```bash
+node tests/drive.mjs ../site/index.html tests/run1 tests/t12.mjs
+```
+
+## Examples
+
+| Recording | What it is | How it was made |
+|---|---|---|
+| `simreal` | A real SO-101 beside a MuJoCo replay of the same commands | `so101/export.py`. The desk, basket and cube were measured from the video. Joint offsets and motor settings were fitted to the recording. Fingertip friction was chosen by hand. The real cube's path between pick and drop is an estimate. |
+| `humanoid` | Unitree RL Lab and NVIDIA SONIC walking a G1 through the same shoves | `g1/src/export.py` |
+| `getup` | A G1 copying a recorded get-up after 5 and 30 minutes of training | `g1/src/export.py getup` |
+| Others | The demos already in this repository, and the SO-101 pick and place | Copied, with smaller camera images |
+
+No policy was trained here, and no policy runs live in the SO-101 scene.
+
+## Sources and licences
+
+- SO-101 footage and telemetry: see [`walkthrough/so101/SOURCES.md`](../walkthrough/so101/SOURCES.md), Apache-2.0. Robot model: The Robot Studio, Apache-2.0.
+- [unitree_rl_lab](https://github.com/unitreerobotics/unitree_rl_lab), Apache-2.0. G1 model from MuJoCo Menagerie, BSD-3-Clause.
+- [GEAR-SONIC](https://huggingface.co/nvidia/GEAR-SONIC), NVIDIA Open Model License. Check its terms before publishing the `humanoid` recording.
+- [ImitationLab-G1](https://huggingface.co/GeorgiaTech/ImitationLab-G1), CC BY-NC 4.0, following a LAFAN1 clip whose terms have not been checked. `getup.json.gz` is ignored by git for this reason.
+
+Model weights are not stored here. Re-recording means downloading them into `g1/weights/`, the third-party code into `g1/code/`, and the SO-101 model into `sim/`.
