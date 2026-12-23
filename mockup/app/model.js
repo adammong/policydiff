@@ -1,6 +1,6 @@
 // ---------- the models behind the policies
 // Lines up two models the way policydiff/policy_info.py does. Keep the two in step.
-const FACTS={parameters:'Parameters',precision:'Precision',inputs:'Inputs',outputs:'Outputs',activations:'Activations',file_size:'File size',training_steps:'Training steps',training_time:'Training time'};
+const FACTS={parameters:'Parameters',training_copies:'Training-only copies',precision:'Precision',inputs:'Inputs',outputs:'Outputs',activations:'Activations',file_size:'File size',training_steps:'Training steps',training_time:'Training time'};
 const ACTS=['ELU','ReLU','Tanh','SiLU','GELU','LeakyReLU','Sigmoid','Softplus','Mish','Softmax','CELU','SELU'];
 const isCount=v=>Number.isInteger(v)&&v>=0,sorted=o=>Array.isArray(o)?o.map(sorted):isObj(o)?Object.fromEntries(Object.keys(o).sort().map(k=>[k,sorted(o[k])])):o;
 const layerKey=x=>{const{name,...q}=x;return JSON.stringify(sorted(q))};
@@ -12,13 +12,15 @@ function alignLayers(a,b){if(a.length*b.length>4e6)throw Error('These models hav
  for(let i=a.length-1;i>=0;i--)for(let j=b.length-1;j>=0;j--){const s=score(i,j);best[i][j]=Math.max(best[i+1][j],best[i][j+1],s?best[i+1][j+1]+s:0)}
  const rows=[];let i=0,j=0;while(i<a.length||j<b.length){if(i<a.length&&j<b.length&&score(i,j)&&best[i][j]===best[i+1][j+1]+score(i,j))rows.push([a[i++],b[j++]]);else if(i<a.length&&(j===b.length||best[i][j]===best[i+1][j]))rows.push([a[i++],null]);else rows.push([null,b[j++]])}
  return{rows,alike:best[0][0]/(3*Math.max(a.length,b.length,1))}}
+// Files that list layers by name only can hold the same layers in another order.
+function anyOrder(rows){const spare=new Map,gone=new Set;rows.forEach(([x,y],n)=>{if(!x){const k=layerKey(y);spare.set(k,[...spare.get(k)||[],n])}});return rows.map(([x,y])=>{if(!y){const q=spare.get(layerKey(x));if(q?.length){const n=q.shift();gone.add(n);y=rows[n][1]}}return[x,y]}).filter((r,n)=>!gone.has(n))}
 const status=(x,y,same)=>!y?'only in A':!x?'only in B':same?'same':'changed';
 function compareModels(a,b){const pa=[...a.parts],pb=[...b.parts],pairs=[],take=(x,y)=>{pairs.push([x,y]);pa.splice(pa.indexOf(x),1);pb.splice(pb.indexOf(y),1)};
  for(const x of[...pa]){const y=pb.find(p=>p.id===x.id);if(y)take(x,y)}
  for(const role of[(m,p)=>p.id===m.output,(m,p)=>p.inputs?.length===1&&p.inputs[0]==='input']){const x=pa.find(p=>role(a,p)),y=pb.find(p=>role(b,p));if(x&&y&&alignLayers(x.layers,y.layers).alike>=.3)take(x,y)}
  pa.flatMap((x,i)=>pb.map((y,j)=>({s:alignLayers(x.layers,y.layers).alike,i,j,x,y}))).sort((p,q)=>q.s-p.s||p.i-q.i||p.j-q.j).forEach(({s,x,y})=>{if(s>=.5&&pa.includes(x)&&pb.includes(y))take(x,y)});
  const order=a.parts.map(x=>[x,pairs.find(p=>p[0]===x)?.[1]||null]);b.parts.forEach((y,n)=>{if(pairs.some(p=>p[1]===y))return;const prev=b.parts[n-1];order.splice(n?order.findIndex(p=>p[1]===prev)+1:0,0,[null,y])});
- const parts=order.map(([x,y])=>{const layers=alignLayers(x?.layers||[],y?.layers||[]).rows.map(([p,q])=>({a:p,b:q,status:status(p,q,p&&q&&layerKey(p)===layerKey(q))}));return{a:x,b:y,status:status(x,y,layers.every(r=>r.status==='same')),layers}});
+ const parts=order.map(([x,y])=>{const lined=alignLayers(x?.layers||[],y?.layers||[]).rows,layers=(x&&y&&!(x.inputs?.length&&y.inputs?.length)?anyOrder(lined):lined).map(([p,q])=>({a:p,b:q,status:status(p,q,p&&q&&layerKey(p)===layerKey(q))}));return{a:x,b:y,status:status(x,y,layers.every(r=>r.status==='same')),layers}});
  return{facts:factRows(a,b),parts}}
 function factsOf(p){if(!p)return{};const names=new Set,walk=L=>L.forEach(x=>{if(ACTS.includes(x.op))names.add(x.op);walk(x.layers||[])});p.parts.forEach(q=>walk(q.layers));return{...(names.size?{activations:{value:[...names].join(', '),from:'file'}}:{}),...p.facts}}
 function factRows(a,b){const A=factsOf(a),B=factsOf(b),own=k=>Object.hasOwn(A,k)||Object.hasOwn(B,k),keys=[...Object.keys(FACTS).filter(k=>own(k)||k==='training_steps'),...new Set([...Object.keys(A),...Object.keys(B)].filter(k=>!Object.hasOwn(FACTS,k)))];
@@ -43,7 +45,7 @@ function modelView(){const[a,b]=modelsOf(cmp),box=$('.body>.model'),[A,B]=cmp.si
  if(c?.parts.length){out.push(el('h3','','Structure'));
   const fed=p=>p.inputs?.length?'Takes '+p.inputs.map(i=>i==='input'?'the input':i).join(' and '):null,num1=p=>p.layers.reduce((s,x)=>s+(x.parameters||0),0);
   const card=(p,k)=>{const d=el('span','pc '+(p?'':'gone'));if(!p){d.append(span('soft',both?'None':''));return d}d.append(el('b',k?'cb':'ca',p.id),el('small','soft',`${plural(p.layers.length,'layer')}, ${brief(num1(p))} parameters`));if(fed(p))d.append(el('small','soft',fed(p)));return d};
-  c.parts.forEach(p=>{const d=el('details','part'),s=el('summary');s.append(card(p.a,0),card(p.b,1),tag(p.status));d.append(s);d.ontoggle=()=>{if(!d.open||d.children.length>1)return;const L=el('div','ly');p.layers.forEach(r=>{const cell=x=>{const c=span(x?'':'soft',x?layerText(x):p.a&&p.b?'–':'');if(x?.op==='Block'&&x.layers?.length)c.append(el('small','soft',x.layers.map(layerText).join(', ')));if(x?.name)c.append(el('small','soft',String(x.name)));return c};L.append(cell(r.a),cell(r.b),p.a&&p.b&&r.status!=='same'?tag(r.status):span(''))});d.append(L)};out.push(d)});
+  c.parts.forEach(p=>{const d=el('details','part'),s=el('summary');const T=tag(p.status);if(p.status==='changed'&&num1(p.a)&&num1(p.a)===num1(p.b))T.append(el('small','soft','Same parameter count'));s.append(card(p.a,0),card(p.b,1),T);d.append(s);d.ontoggle=()=>{if(!d.open||d.children.length>1)return;const L=el('div','ly');p.layers.forEach(r=>{const cell=x=>{const c=span(x?'':'soft',x?layerText(x):p.a&&p.b?'–':'');if(x?.op==='Block'&&x.layers?.length)c.append(el('small','soft',x.layers.map(layerText).join(', ')));if(x?.name)c.append(el('small','soft',String(x.name)));return c};L.append(cell(r.a),cell(r.b),p.a&&p.b&&r.status!=='same'?tag(r.status):span(''))});d.append(L)};out.push(d)});
   const dark=[a,b].map((m,k)=>m&&!m.parts.some(p=>p.inputs?.length)?cmp.sides[k]:null).filter(Boolean);if(dark.length)out.push(el('p','soft',`${dark.join(' and ')}: the file doesn’t say how its parts connect.`));
-  if(both)out.push(el('p','soft','Same means the same shape, not the same weights. A difference here doesn’t show what caused a difference in behaviour.'))}
+  if(both)out.push(el('p','soft','Same means the same shape, not the same weights. Two files can also name or merge the same layers differently. A difference here doesn’t show what caused a difference in behaviour.'))}
  box.replaceChildren(...out);box.scrollTop=0}

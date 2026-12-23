@@ -68,6 +68,10 @@ training_time: 6 hours
 hardware: one RTX 4090
 ```
 
+Files that hold only names list their layers by name, and two files can name or merge the same layers differently. When a part is marked changed but has the same parameter count, it may be the same design saved another way.
+
+Optimizer state is never counted. A training-only copy of a network, such as `target_encoder` beside `encoder`, is listed apart from the parameters.
+
 Counts are for the file you give. An export often leaves out parts used only in training, such as the critic. "Same" means the same shape, not the same weights; use `policydiff diff --weights` for those.
 
 The Python adapter APIs below remain available for custom pipelines.

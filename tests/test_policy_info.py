@@ -83,6 +83,18 @@ class Files(Temp):
         self.assertEqual(got["facts"]["parameters"]["value"], 280)
         self.assertNotIn("inputs", got["parts"][0])  # names alone don't say how parts connect
 
+    def test_a_block_split_between_shards_stays_whole(self):
+        names = [f"net.layers.{i}.{n}.weight" for i in range(4) for n in ("a", "b")]
+        for shard, part in (("model-1", names[:3]), ("model-2", names[3:])):
+            safetensors(self.dir / f"{shard}.safetensors", {n: ("F32", [4, 4]) for n in part})
+        layers = [x for p in describe(self.dir)["parts"] for x in p["layers"]]
+        self.assertEqual([(x["op"], x["count"]) for x in layers], [("Block", 4)])
+
+    def test_a_projection_named_embed_is_a_linear_layer(self):
+        got = describe(safetensors(self.dir / "m.safetensors", {
+            "predictor_embed.weight": ("F32", [384, 1024]), "predictor_embed.bias": ("F32", [384]), "token_embed.weight": ("F32", [50, 8])}))
+        self.assertEqual(sorted(x["op"] for p in got["parts"] for x in p["layers"]), ["Embedding", "Linear"])
+
     def test_a_folder_of_shards_is_one_model(self):
         safetensors(self.dir / "model-1.safetensors", mlp("actor", 3, 4))
         safetensors(self.dir / "model-2.safetensors", mlp("critic", 3, 1))
@@ -141,6 +153,38 @@ class Torch(Temp):
                 self.assertEqual(got["facts"]["precision"]["value"], {"float32": 16, "float16": 8})
                 self.assertEqual(got["facts"]["training_steps"], {"value": 1500, "unit": "iterations", "from": "file"})
                 self.assertEqual([p["id"] for p in got["parts"]], ["actor"])
+
+    def test_training_leftovers_are_not_part_of_the_model(self):
+        import torch
+
+        encoder, critic = torch.nn.Linear(4, 3), torch.nn.Linear(3, 1)
+        adam = torch.optim.Adam(encoder.parameters())
+        encoder(torch.ones(1, 4)).sum().backward()
+        adam.step()
+        torch.save({"encoder": encoder.state_dict(), "target_encoder": encoder.state_dict(), "critic": critic.state_dict(),
+                    "critic_target": critic.state_dict(), "target_head": {"weight": torch.zeros(5, 5)}, "opt": adam.state_dict(), "epoch": 7},
+                   self.dir / "jepa.pt")
+        got = describe(self.dir / "jepa.pt")
+        self.assertEqual([p["id"] for p in got["parts"]], ["critic", "encoder", "target_head"])  # nothing in the file matches target_head
+        self.assertEqual(got["facts"]["parameters"]["value"], 15 + 4 + 25)
+        self.assertEqual(got["facts"]["training_steps"]["unit"], "epochs")
+
+    def test_copies_with_their_own_weights_are_counted_apart(self):
+        import torch
+
+        torch.save({"_Qs": {"0.weight": torch.zeros(5, 8, 8)}, "_target_Qs": {"0.weight": torch.ones(5, 8, 8)}, "step": torch.tensor(3)}, self.dir / "q.pt")
+        facts = describe(self.dir / "q.pt")["facts"]
+        self.assertEqual((facts["parameters"]["value"], facts["training_copies"]["value"]), (320, 320))
+
+    def test_a_checkpoint_and_its_safetensors_export_are_the_same(self):
+        import torch
+
+        net = torch.nn.TransformerEncoder(torch.nn.TransformerEncoderLayer(8, 2, 16), 3)
+        torch.save(net.state_dict(), self.dir / "a.pt")
+        kinds = {k: ("F32", list(v.shape)) for k, v in sorted(net.state_dict().items())}
+        a, b = describe(self.dir / "a.pt"), describe(safetensors(self.dir / "b.safetensors", kinds))
+        self.assertEqual({p["status"] for p in compare(a, b)["parts"]}, {"same"})
+        self.assertEqual(a["facts"]["parameters"]["value"], sum(p.numel() for p in net.parameters()))
 
     def test_a_bare_module_saved_with_its_class(self):
         import torch
@@ -296,6 +340,14 @@ class Compare(unittest.TestCase):
         self.assertEqual([(p["a"], p["b"], p["status"]) for p in compare(a, b)["parts"]], [("actor", "pi", "same")])
         c = model([{"id": "pi", "layers": [{"op": "LSTM", "in": 3, "out": 9}]}], output="pi")
         self.assertEqual([p["status"] for p in compare({**a, "output": "actor"}, c)["parts"]], ["only in B", "only in A"])
+
+    def test_order_matters_only_when_the_file_records_it(self):
+        x, y = linear(4, 8), {"op": "Norm", "out": 4, "parameters": 4}
+        for inputs, want in ({}, "same"), ({"inputs": ["input"]}, "changed"):
+            a, b = model([{"id": "n", **inputs, "layers": [x, y]}]), model([{"id": "n", **inputs, "layers": [y, x]}])
+            got = compare(a, b)["parts"][0]
+            self.assertEqual(got["status"], want)
+        self.assertIn("changed, same parameter count", as_text(a, b))
 
     def test_an_added_layer_does_not_shift_the_rest(self):
         a, b = [linear(4, 8), linear(8, 2)], [linear(4, 8), linear(8, 8), linear(8, 2)]

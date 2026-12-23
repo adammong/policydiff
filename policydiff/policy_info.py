@@ -33,6 +33,8 @@ BUFFER = re.compile(
     r"(^|[._])(running_(mean|var)(_std)?|num_batches_tracked|obs_rms|value_mean_std|inv_freq|position_ids|causal_mask"
     r"|(obs_|actor_obs_|critic_obs_)?normalizer)([._]|$)"
 )
+# A slow-moving copy of another network, kept only for training: target_encoder, critic_target, ema_model.
+COPY = re.compile(r"(?:^|(?<=_))(target|ema|teacher|momentum)_|_(target|ema)$")
 ACTIVATIONS = {
     n.lower(): n
     for n in ("ELU", "ReLU", "Tanh", "SiLU", "GELU", "LeakyReLU", "Sigmoid", "Softplus", "Mish", "Softmax", "CELU", "SELU")
@@ -189,11 +191,22 @@ def _torch_legacy(fh) -> Any:
     return _ShapeUnpickler(fh).load()
 
 
+def _without_optimizers(raw: Any, depth: int = 0) -> Any:
+    """Drop optimizer state, whatever it is called. It can hold several numbers per weight."""
+    if not isinstance(raw, dict) or depth > 20:
+        return raw
+    return {
+        k: _without_optimizers(v, depth + 1) for k, v in raw.items()
+        if not (isinstance(v, dict) and "state" in v and "param_groups" in v)
+    }
+
+
 def _state_tensors(raw: Any) -> list[Tensor]:
     from .artifacts import _unwrap_state_dict
 
     if isinstance(raw, _Inert):
         raw = raw.state
+    raw = _without_optimizers(raw)
     found = _unwrap_state_dict(raw, is_tensor=lambda v: isinstance(v, _TensorRef))
     return [Tensor(k, v.dtype, v.shape, v.key) for k, v in found.items()]
 
@@ -317,7 +330,7 @@ def _script_flow(text: str, children: set[str], parts: list[Part]) -> str | None
 # --- layers from tensor names --------------------------------------------------------------
 
 
-def _layers(tensors: Iterable[Tensor]) -> list[dict[str, Any]]:
+def _layers(tensors: Iterable[Tensor], label: str = "") -> list[dict[str, Any]]:
     """Turn tensors that share a name prefix, such as x.weight and x.bias, into layers."""
     groups: dict[str, dict[str, Tensor]] = {}
     for t in tensors:
@@ -326,7 +339,7 @@ def _layers(tensors: Iterable[Tensor]) -> list[dict[str, Any]]:
     layers = []
     for owner, own in groups.items():
         size = sum(t.size for t in own.values())
-        weight, short = own.get("weight"), owner.rsplit(".", 1)[-1].lower()
+        weight, short = own.get("weight"), (owner or label).rsplit(".", 1)[-1].lower()
         recurrent = [t for leaf, t in own.items() if re.fullmatch(r"weight_ih_l\d+(_reverse)?", leaf)]
         if recurrent:
             hidden = own.get("weight_hh_l0", recurrent[0]).shape[-1]
@@ -341,7 +354,7 @@ def _layers(tensors: Iterable[Tensor]) -> list[dict[str, Any]]:
             continue
         if len(weight.shape) == 2:
             op, (n_out, n_in) = "Linear", weight.shape
-            if "embed" in short or short in ("wte", "wpe"):
+            if "bias" not in own and ("embed" in short or short in ("wte", "wpe")):
                 op, n_out, n_in = "Embedding", weight.shape[1], weight.shape[0]
             layer = {"op": op, "in": n_in, "out": n_out}
         elif len(weight.shape) in (3, 4, 5):
@@ -352,6 +365,32 @@ def _layers(tensors: Iterable[Tensor]) -> list[dict[str, Any]]:
             layer = {"op": "Weights", "shape": list(weight.shape)}
         layers.append({**layer, "parameters": size})
     return layers
+
+
+def _natural(name: str) -> list[tuple[int, str]]:
+    return [(int(s), "") if s.isdigit() else (-1, s) for s in name.split(".")]
+
+
+def _without_copies(tensors: list[Tensor]) -> tuple[list[Tensor], int]:
+    """Leave out training-only copies of another network in the same file, and count what was left out.
+
+    A name such as target_encoder is only a hint: every tensor must have a twin of the same shape.
+    """
+    shapes = {t.name: t.shape for t in tensors}
+    groups: dict[str, bool] = {}
+    member: dict[str, str] = {}
+    for t in tensors:
+        pieces = t.name.split(".")
+        for i, piece in enumerate(pieces[:-1]):
+            twin = "student" + piece[7:] if piece.startswith("teacher") else COPY.sub("", piece)
+            if twin and twin != piece:
+                prefix = ".".join(pieces[: i + 1])
+                same = shapes.get(".".join([*pieces[:i], twin, *pieces[i + 1 :]])) == t.shape
+                groups[prefix] = groups.get(prefix, True) and same
+                member[t.name] = prefix
+                break
+    copies = {name for name, prefix in member.items() if groups[prefix]}
+    return [t for t in tensors if t.name not in copies], sum(t.size for t in tensors if t.name in copies)
 
 
 def _split_names(names: Iterable[list[str]]) -> set[str]:
@@ -369,7 +408,7 @@ def _split_names(names: Iterable[list[str]]) -> set[str]:
 def _named_parts(tensors: list[Tensor]) -> list[Part]:
     """Group a plain list of tensors into parts by the first name that tells them apart."""
     rows = [([p for p in t.name.split(".")[:-1] if p != "module"] + [t.name.split(".")[-1]], t) for t in tensors]
-    while len(rows) > 1 and all(len(n) > 2 for n, _ in rows) and len({n[0] for n, _ in rows}) == 1 and not any(n[1].isdigit() for n, _ in rows):
+    while len(rows) > 1 and all(len(n) > 1 for n, _ in rows) and any(len(n) > 2 for n, _ in rows) and len({n[0] for n, _ in rows}) == 1 and not any(n[1].isdigit() for n, _ in rows):
         rows = [(n[1:], t) for n, t in rows]
     if len(rows) > 1 and all(re.fullmatch(r"\d+", n[0]) for n, _ in rows):
         return [Part("network", _blocks(rows))]
@@ -380,10 +419,10 @@ def _named_parts(tensors: list[Tensor]) -> list[Part]:
         parts.setdefault(names[0] if len(names) > 1 else "other", []).append((names[1:] or names, t))
     if set(parts) <= {"weight", "bias", "other"}:
         return [Part("network", _blocks(rows))]
-    return [Part(name, _blocks(own)) for name, own in parts.items()]
+    return [Part(name, _blocks(own, name)) for name, own in parts.items()]
 
 
-def _blocks(rows: list[tuple[list[str], Tensor]]) -> list[dict[str, Any]]:
+def _blocks(rows: list[tuple[list[str], Tensor]], label: str = "") -> list[dict[str, Any]]:
     """Layers in order, with runs of identical numbered blocks stored once and counted."""
     out: list[dict[str, Any]] = []
     i = 0
@@ -394,7 +433,7 @@ def _blocks(rows: list[tuple[list[str], Tensor]]) -> list[dict[str, Any]]:
             j = i + 1
             while j < len(rows) and rows[j][0][:-1] == names[:-1]:
                 j += 1
-            out += _layers(Tensor(".".join(n), t.dtype, t.shape, t.shared) for n, t in rows[i:j])
+            out += _layers((Tensor(".".join(n), t.dtype, t.shape, t.shared) for n, t in rows[i:j]), label)
             i = j
             continue
         head, blocks = names[:at], []
@@ -441,9 +480,8 @@ def _safetensors(path: Path) -> list[Tensor]:
         shape = tuple(info["shape"])
         if not all(isinstance(n, int) and n >= 0 for n in shape):
             raise ValueError(f"tensor {name} has a bad shape")
-        found.append((info["data_offsets"][0], Tensor(name, _SAFE_TYPES.get(info["dtype"], info["dtype"].lower()), shape)))
-    # The index is sorted by name, so 10 comes before 2. Put numbered layers back in order.
-    return [t for _, t in sorted(found, key=lambda f: [(int(s), "") if s.isdigit() else (-1, s) for s in f[1].name.split(".")])]
+        found.append(Tensor(name, _SAFE_TYPES.get(info["dtype"], info["dtype"].lower()), shape))
+    return found
 
 
 # --- ONNX --------------------------------------------------------------------------------------
@@ -573,7 +611,7 @@ def describe(path: str | Path) -> dict[str, Any]:
 
 
 def _describe(path: Path) -> dict[str, Any]:
-    suffix, steps, output, dims = path.suffix.lower(), None, None, {}
+    suffix, steps, output, dims, copies = path.suffix.lower(), None, None, {}, 0
     files = _files(path) if path.is_dir() else [path]
     if files and files[0].suffix.lower() == ".safetensors":
         kind = "safetensors"
@@ -606,7 +644,9 @@ def _describe(path: Path) -> dict[str, Any]:
     unique = {t.shared if t.shared is not None else (t.name,): t for t in reversed(tensors)}
     tensors = [t for t in tensors if unique[t.shared if t.shared is not None else (t.name,)] is t]
     if parts is None:
-        tensors = [t for t in tensors if t.dtype != "bool" and not BUFFER.search(t.name)]
+        tensors = [t for t in tensors if t.dtype not in ("bool", "int64", "int32", "int16") and not BUFFER.search(t.name)]
+        # Formats store tensors in different orders, and a sharded model cuts blocks in half. Order by name instead.
+        tensors, copies = _without_copies(sorted(tensors, key=lambda t: _natural(t.name)))
         parts = _named_parts(tensors)
     if not tensors:
         raise ValueError("it holds no weights")
@@ -619,6 +659,8 @@ def _describe(path: Path) -> dict[str, Any]:
         return {"value": value, **extra, "from": "file"}
 
     facts = {"parameters": fact(sum(types.values())), "precision": fact(types), "file_size": fact(size, unit="bytes")}
+    if copies:
+        facts["training_copies"] = fact(copies, unit="parameters, not counted above")
     first = {p.id: next((x["in"] for x in p.layers if "in" in x), None) for p in parts}
     taken = dims.get("input") or max((first[p.id] or 0 for p in parts if p.inputs == ["input"]), default=0)
     if taken:
@@ -654,6 +696,7 @@ def _in_order(parts: list[Part]) -> list[Part]:
 
 LABELS = {
     "parameters": "Parameters",
+    "training_copies": "Training-only copies",
     "precision": "Precision",
     "inputs": "Inputs",
     "outputs": "Outputs",
@@ -671,7 +714,7 @@ def with_info(policy: dict[str, Any], path: str | Path) -> dict[str, Any]:
     facts = dict(policy["facts"])
     for key, value in config(Path(path)).items():
         given = value if isinstance(value, dict) else {"value": value}
-        if key in ("parameters", "precision", "inputs", "outputs", "file_size"):
+        if key in ("parameters", "training_copies", "precision", "inputs", "outputs", "file_size"):
             raise ValueError(f"{Path(path).name}: {key!r} is read from the model file, so it can't be typed in")
         value = given.get("value")
         if isinstance(value, bool) or not isinstance(value, (str, int, float)) or set(given) - {"value", "unit"}:
@@ -758,6 +801,22 @@ def align(a: list[dict], b: list[dict]) -> tuple[list[tuple[dict | None, dict | 
     return rows, best[0][0] / (3 * max(len(a), len(b), 1))
 
 
+def _any_order(rows: list[tuple[dict | None, dict | None]]) -> list[tuple[dict | None, dict | None]]:
+    """Also pair identical layers that sit in different places, for files that list layers by name only."""
+    spare: dict[str, list[int]] = {}
+    for n, (x, y) in enumerate(rows):
+        if x is None:
+            spare.setdefault(_key(y), []).append(n)
+    gone, out = set(), []
+    for x, y in rows:
+        if y is None and spare.get(_key(x)):
+            n = spare[_key(x)].pop(0)
+            gone.add(n)
+            y = rows[n][1]
+        out.append((x, y))
+    return [r for n, r in enumerate(out) if n not in gone]
+
+
 def _status(x: Any, y: Any, same: bool) -> str:
     return "only in A" if y is None else "only in B" if x is None else "same" if same else "changed"
 
@@ -800,6 +859,8 @@ def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         order.insert(at, (None, y))
     for x, y in order:
         lined = align(x["layers"] if x else [], y["layers"] if y else [])[0]
+        if x and y and not (x.get("inputs") and y.get("inputs")):
+            lined = _any_order(lined)
         layers = [{"a": p, "b": q, "status": _status(p, q, bool(p and q) and _key(p) == _key(q))} for p, q in lined]
         rows.append({
             "a": x and x["id"], "b": y and y["id"],
@@ -876,6 +937,11 @@ def show_layer(layer: dict[str, Any] | None) -> str:
     return text + (f", {layer['depth']} deep" if "depth" in layer else "")
 
 
+def _same_size(part: dict[str, Any]) -> bool:
+    a, b = (_count([r[k] for r in part["layers"] if r[k]]) for k in "ab")
+    return a == b > 0
+
+
 def as_text(a: dict[str, Any], b: dict[str, Any]) -> str:
     result = compare(a, b)
     rows: list[tuple[str, ...] | None] = [("", a["file"], b["file"], "")]
@@ -889,7 +955,7 @@ def as_text(a: dict[str, Any], b: dict[str, Any]) -> str:
     for part in result["parts"]:
         rows.append(None)
         name = part["a"] or part["b"]
-        rows.append((name, part["a"] or "none", part["b"] or "none", part["status"]))
+        rows.append((name, part["a"] or "none", part["b"] or "none", part["status"] + (", same parameter count" if part["status"] == "changed" and _same_size(part) else "")))
         for layer in part["layers"]:
             rows.append(("", "  " + show_layer(layer["a"]), "  " + show_layer(layer["b"]), "" if layer["status"] == "same" else layer["status"]))
     widths = [min(44, max(len(r[i]) for r in rows if r)) for i in range(3)]
