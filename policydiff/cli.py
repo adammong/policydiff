@@ -402,11 +402,12 @@ def main():
         "--version", action="version", version=f"%(prog)s {get_version()}"
     )
     cmd = parser.add_subparsers(dest="command")
-    from . import diff, importer, parity, revisions
+    from . import diff, importer, parity, policy_info, revisions
 
     diff.register(cmd)
     importer.register(cmd)
     parity.register(cmd)
+    policy_info.register(cmd)
     revisions.register(cmd)
     compare = cmd.add_parser("compare", help="Explore paired recordings in the React viewer")
     compare.add_argument("inputs", nargs="*", type=Path)
@@ -650,6 +651,8 @@ def main():
             return 0
         if args.command in ("diff", "doctor", "test"):
             return diff.run(args)
+        if args.command == "policies":
+            return policy_info.run(args)
         if args.command == "import":
             return importer.run(args)
         if args.command == "replay":

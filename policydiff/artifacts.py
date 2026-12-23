@@ -806,6 +806,12 @@ def _check_episode(ep, prefix=""):
                         None,
                     )
                 )
+            if "policy" in run:
+                from .policy_info import policy_problem
+
+                problem = policy_problem(run["policy"])
+                if problem:
+                    issues.append(Issue("invalid_policy", "error", f"{rloc}.policy", f"Model info: {problem}", None))
             frames = run.get("frames")
             if not isinstance(frames, list):
                 issues.append(

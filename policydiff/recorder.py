@@ -291,6 +291,7 @@ class Run:
             frames=self.frames,
             **({"has_rewards": False} if self.has_rewards is False else {}),
             **({"time_origin": origin} if origin is not None else {}),
+            **({"policy": self.policy} if getattr(self, "policy", None) is not None else {}),
             **({"motion": self.motion} if hasattr(self, "motion") else {}),
             **({"skeleton": self.skeleton} if hasattr(self, "skeleton") else {}),
             **(

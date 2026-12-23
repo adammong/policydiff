@@ -37,6 +37,7 @@ from .adapters import (
 )
 from .artifacts import Issue, check, check_pair, validate
 from .ros_commands import fallback_note, friendly_name, read_run
+from .policy_info import attach, load_policies
 from .recorder import FORMAT_VERSION, Run, _validate_dt, _write_json
 from .ros_topics import open_mcap
 from .simreal import tracking
@@ -1781,7 +1782,7 @@ def _apply_mapping_to_native_episode(
             state, action = field_mapping.apply(state, action)
             run.log(state, action, reward=reward, jpeg=jpeg)
         rebuilt = run.data(run_data["outcome"])
-        for key in ("has_rewards", "time_origin", "timestamps", "motion", "skeleton"):
+        for key in ("has_rewards", "time_origin", "policy", "timestamps", "motion", "skeleton"):
             if key in run_data:
                 rebuilt[key] = run_data[key]
         new_schema = run.schema
@@ -2115,6 +2116,8 @@ def import_recordings(
     non_interactive: bool = False,
     interactive: bool | None = None,
     stream: TextIO | None = None,
+    policies: list[str | Path] | None = None,
+    policy_info: list[str | Path] | None = None,
 ) -> int:
     """Import one paired/single recording or two single-run inputs into PolicyDiff JSON.
 
@@ -2131,6 +2134,10 @@ def import_recordings(
         raise ValueError(f"Expected {len(inputs)} run name(s) for --names, got {len(names)}")
     if dt is not None:
         dt = float(_validate_dt(dt))
+    if policy_info and not policies:
+        raise ValueError("--policy-info adds details to the models given with --policies")
+    # Read the models first, so a bad one stops the import before any questions are asked.
+    described = load_policies(policies, policy_info) if policies else None
 
     loaded_map = load_import_mapping(mapping)
     saved_map = _clone_import_mapping(loaded_map)
@@ -2301,6 +2308,8 @@ def import_recordings(
         payload = [
             e if "format" in e else {"format": FORMAT_VERSION, **e} for e in episodes
         ]
+        if described:
+            attach(payload, described)
         for ep in payload:
             validate(ep)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2490,6 +2499,8 @@ def import_recordings(
         print(f"Applied fix: {msg}", file=out)
 
     combined = _combine_pair(ep_a, ep_b)
+    if described:
+        attach([combined], described)
     validate(combined)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     _write_json(out_path, [combined])
@@ -2578,6 +2589,18 @@ def register(subparsers) -> None:
         metavar="TOPIC[:FIELD]",
         help="ROS topic holding the policy's commands, repeatable (default: detected)",
     )
+    imp.add_argument(
+        "--policies",
+        nargs="+",
+        metavar="MODEL",
+        help="Model file behind each run, to compare size and structure (- for none)",
+    )
+    imp.add_argument(
+        "--policy-info",
+        nargs="+",
+        metavar="FILE",
+        help="YAML or JSON file with each model's training details (- for none)",
+    )
 
 
 def run(args) -> int:
@@ -2597,4 +2620,6 @@ def run(args) -> int:
         robot=args.robot,
         save_map=args.save_map,
         non_interactive=args.non_interactive,
+        policies=args.policies,
+        policy_info=args.policy_info,
     )

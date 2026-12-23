@@ -2471,7 +2471,7 @@ def _apply_mapping_to_run(
             action = raw_action
         state, action = field_mapping.apply(state, action)
         out.log(state, action, reward=reward, jpeg=jpeg)
-    for attr in ("has_rewards", "time_origin", "motion", "skeleton", "resampled", "episode", "seed"):
+    for attr in ("has_rewards", "time_origin", "policy", "motion", "skeleton", "resampled", "episode", "seed"):
         if hasattr(run, attr):
             setattr(out, attr, getattr(run, attr))
     return out
