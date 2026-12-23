@@ -22,6 +22,8 @@ node tests/drive.mjs ../site/index.html tests/run1 tests/t13.mjs
 | `simreal` | A real SO-101 beside a MuJoCo replay of the same commands | `so101/export.py`. The desk, basket and cube were measured from the video. Joint offsets and motor settings were fitted to the recording. Fingertip friction was chosen by hand. The real cube's path between pick and drop is an estimate. |
 | `humanoid` | Unitree RL Lab and NVIDIA SONIC walking a G1 through the same shoves | `g1/src/export.py` |
 | `getup` | A G1 copying a recorded get-up after 5 and 30 minutes of training. Every clip starts flat on the floor. | `g1/src/export.py getup`. `getup_curve.py` gives the success rate at each checkpoint. |
+| `shelf` | GR00T N1.7 and π0.5 putting eye drops on a shelf with a real SO-101, 30 trials each | `ros/armnet.py`, from [ArmnetBench](https://huggingface.co/datasets/armnet/armnetbench_v01_lerobot_so101) (Apache-2.0). The replay shows measured joints, not a simulation. |
+| `groot` | Real ROS 2 bags of GR00T N1.7 on a ROBOTIS AI Worker beside a MuJoCo replay of its commands | `ros/export.py`, from [these bags](https://huggingface.co/datasets/RobotisSW/refilling_bottles_inference_20261113_180354_MCAP) and [ROBOTIS's models](https://github.com/ROBOTIS-GIT/robotis_mujoco_menagerie) (Apache-2.0). |
 | Others | The demos already in this repository, and the SO-101 pick and place | Copied, with smaller camera images |
 
 No policy was trained here, and no policy runs live in the SO-101 scene.
@@ -32,5 +34,6 @@ No policy was trained here, and no policy runs live in the SO-101 scene.
 - [unitree_rl_lab](https://github.com/unitreerobotics/unitree_rl_lab), Apache-2.0. G1 model from MuJoCo Menagerie, BSD-3-Clause.
 - [GEAR-SONIC](https://huggingface.co/nvidia/GEAR-SONIC), NVIDIA Open Model License. Check its terms before publishing the `humanoid` recording.
 - [ImitationLab-G1](https://huggingface.co/GeorgiaTech/ImitationLab-G1), CC BY-NC 4.0, following a LAFAN1 clip whose terms have not been checked. `getup.json.gz` is ignored by git for this reason.
+- The ROBOTIS bags state no licence, so `groot.json.gz` is ignored by git too.
 
 Model weights are not stored here. Re-recording means downloading them into `g1/weights/`, the third-party code into `g1/code/`, and the SO-101 model into `sim/`. Set `G1_ASSETS` to use a folder elsewhere that holds `weights/` and `code/`.

@@ -1,0 +1,14 @@
+// The ROS bag and ArmnetBench examples. Pass a CLI-imported bag as BAG=path to check that it opens too.
+import { resolve } from 'node:path';
+export default async (a, p) => {
+  const ok = (n, v, x) => console.log(v ? 'ok  ' : 'BAD ', n, x === undefined ? '' : JSON.stringify(x));
+  const info = "return [$('#title').innerText,$('#happened').innerText,$('#about').innerText,$$('.chip').length,$$('.chip')[0].innerText.replace(/\\n/g,' | '),playing,lens,$('#m1').innerText,$('#play').getBoundingClientRect().bottom<=innerHeight]";
+  await a.size(1440, 800); await a.go(p); await a.ev("$('#exBtn').click()"); await a.sleep(9000); ok('menu lists them', await a.ev("return $$('#exMenu .row').length>=8")); await a.shot('menu', false);
+  await a.ev("location.hash='shelf'"); await a.sleep(2000); console.log(await a.ev(info)); ok('outcomes match the labels', await a.ev("return cmp.eps.filter(e=>e.runs[1].outcome==='Success').length===21&&cmp.eps.filter(e=>e.runs[0].outcome==='Success').length===13"));
+  await a.ev('playing=false;seek(75)'); await a.shot('shelf', false); await a.ev("setLens('video')"); await a.sleep(400); await a.shot('shelf-camera', false); ok('both videos show', await a.ev("return $('#ia').naturalWidth>0&&$('#ib').naturalWidth>0"));
+  await a.ev("setLens('space');pick(cmp.eps[20]);playing=false;seek(60)"); await a.sleep(300); ok('trials without video hide the camera tab', await a.ev("return $('#t-video').hidden")); await a.shot('shelf-21', false);
+  await a.ev("location.hash='groot'"); await a.sleep(2500); console.log(await a.ev(info)); for (const t of [150, 400, 700]) { await a.ev(`playing=false;seek(${t})`); await a.sleep(200); await a.shot('groot' + t, false); }
+  console.log('gripper', await a.ev("return cmp.eps.map(e=>{const q=e.series(e.primary),i=q.peak;return [e.label,'real',q.d[0][i],'sim',q.d[1][i],'command',e.sigs.find(s=>s.g===1&&s.raw===e.primary.raw).at(e.runs[0],i)]})")); console.log('draws/s', await a.ev('let n=0,s=performance.now();while(performance.now()-s<1000){t=n%700;draw();n++}return n'));
+  if (process.env.BAG) { await a.ev("location.hash=''"); await a.sleep(400); await a.ev('aim=null'); const { result: { root } } = await a.send('DOM.getDocument'); const { result: { nodeId } } = await a.send('DOM.querySelector', { nodeId: root.nodeId, selector: '#file' }); await a.send('DOM.setFileInputFiles', { nodeId, files: [resolve(process.env.BAG)] }); await a.sleep(3500); ok('a bag imported with the CLI opens', await a.ev('return !!ep'), await a.ev(info)); await a.shot('bag', false); }
+  await a.size(390, 844, true); for (const id of ['shelf', 'groot']) { await a.go(p, '#' + id); await a.sleep(1800); ok('phone ' + id, await a.ev("return document.documentElement.scrollWidth<=390&&$('#play').getBoundingClientRect().bottom<=innerHeight")); await a.shot('p-' + id, false); }
+};

@@ -30,7 +30,10 @@ class Ep{
   this.delta=this.runs[1].score-this.runs[0].score;this.primary=this.sigs.find(s=>s.raw===meta.primary)||this.sigs[0];this.notes=store.get(this.key)||[]}
  get mark(){return this._mark??=this.runs.map(r=>r.frames.length+':'+[r.frames[0],r.frames.at(-1)].map(f=>f.filter(isNum).reduce((s,v)=>(s*31+v*1e3)%1e9,7).toFixed(2))).join('|')}
  get key(){return this.mark+'#'+this.task+'#'+this.seed+'#'+this.runs.map(r=>r.name).join('|')+(this.dup?'#'+this.dup:'')}
- thrFor(s){return this.thrs[this.sigs.indexOf(s)]??=this.base??autoThr(this.span(s))}
+ thrFor(s){return this.thrs[this.sigs.indexOf(s)]??=this.base??autoThr(Math.max(this.span(s),this.quiet(s)))}
+ // A sensor that barely moves next to the others in its group is mostly noise, so its range counts as at least 5% of the widest.
+ quiet(s){return(this.quiets??={})[s.g]??=.05*Math.max(0,...this.sigs.filter(q=>q.g===s.g).map(q=>{const r=this.series(q);return r.hi>r.lo?r.hi-r.lo:0}))}
+ weight(s){const r=this.series(s),w=Math.max(r.hi-r.lo,this.quiet(s));return w>0?r.gap/w:0}
  span(s){const i=this.sigs.indexOf(s);let lo=1/0,hi=-1/0;(this.peers||[this]).forEach(e=>{const q=e.sigs[i];if(!q)return;const m=(e.spans??={})[i]??=(()=>{const r=e.series(q);return[r.lo,r.hi]})();lo=Math.min(lo,m[0]);hi=Math.max(hi,m[1])});return hi-lo}
  get thr(){return this.thrFor(this.primary)} set thr(v){this.thrs[this.sigs.indexOf(this.primary)]=v}
  get same(){return this._same??=this.runs[0].frames.length===this.runs[1].frames.length&&this.runs[0].frames.every((f,i)=>f.every((v,c)=>v===this.runs[1].frames[i][c]))}

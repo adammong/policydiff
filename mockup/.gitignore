@@ -10,3 +10,5 @@ __pycache__/
 *.log
 # Made with a CC BY-NC policy and LAFAN1 motion, so it stays out of the public repo
 app/data/getup.json.gz
+# Made from ROS bags that state no licence
+app/data/groot.json.gz
