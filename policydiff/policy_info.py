@@ -884,7 +884,7 @@ def as_text(a: dict[str, Any], b: dict[str, Any]) -> str:
         x, y = f["a"], f["b"]
         if f["key"] == "parameters" and x and y and x["value"] != y["value"] and x["value"]:
             times = y["value"] / x["value"]
-            note = f"{times:.0f} times" if times >= 10 else f"{times - 1:+.0%}"
+            note = f"{times:.0f} times" if times >= 10 else f"{times:.2g} times" if times >= 2 else f"{times - 1:+.0%}"
         rows.append((LABELS.get(f["key"], f["key"].replace("_", " ").capitalize()), show_fact(f["key"], x), show_fact(f["key"], y), note))
     for part in result["parts"]:
         rows.append(None)
