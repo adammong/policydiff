@@ -35,6 +35,7 @@ from .adapters import (
     get_adapter,
 )
 from .artifacts import Issue, check, check_pair, validate
+from .ros_commands import fallback_note, friendly_name, read_run
 from .recorder import FORMAT_VERSION, Run, _validate_dt, _write_json
 from .simreal import tracking
 from .tabular import resample_samples
@@ -1221,6 +1222,20 @@ def _select_episode_ref(
     )
 
 
+def _lacks_episode(adapter, path: Path, episode_arg: str | int) -> bool:
+    """True when a file holds a single run that ``--episode`` doesn't name."""
+    if adapter.name == "native":
+        return False
+    refs = adapter.episodes(path)
+    if len(refs) != 1:
+        return False
+    try:
+        _select_episode_ref(refs, episode_arg, path)
+    except ValueError:
+        return True
+    return False
+
+
 def _median_positive_dt(times: list[float]) -> float:
     if len(times) >= 2:
         diffs = [times[i + 1] - times[i] for i in range(len(times) - 1)]
@@ -1546,6 +1561,52 @@ def _resample_episode_dict(
     return out
 
 
+# Column prefixes that say "measured" or "commanded", which the two signal groups already say.
+# Torque prefixes are left out: a torque and a position command are different quantities.
+_ROLE_PREFIXES = (
+    re.compile(r"(state|obs|observation|position|pos|q)[._]", re.I),
+    re.compile(r"(action|act|command|cmd|ctrl)[._]", re.I),
+)
+
+
+def _drop_role_prefixes(
+    ep_a: dict[str, Any], ep_b: dict[str, Any]
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """Match names like ``state.elbow`` and ``elbow`` when dropping the prefix makes a whole group agree."""
+    if "signals" not in ep_a or "signals" not in ep_b:
+        return ep_a, ep_b, []
+    new_a, new_b, dropped = [], [], []
+    for prefix, sa, sb in zip(_ROLE_PREFIXES, ep_a["signals"], ep_b["signals"]):
+        ca, cb = ([prefix.sub("", n, count=1) if prefix.match(n) else n for n in s] for s in (sa, sb))
+        if set(sa) != set(sb) and set(ca) == set(cb) and len(set(ca)) == len(sa) == len(sb):
+            found = {m.group() for n in [*sa, *sb] if (m := prefix.match(n))}
+            dropped.extend(sorted(found))
+            sa, sb = ca, cb
+        new_a.append(list(sa))
+        new_b.append(list(sb))
+    if not dropped:
+        return ep_a, ep_b, []
+    return {**ep_a, "signals": new_a}, {**ep_b, "signals": new_b}, dropped
+
+
+def _unnamed_hint(ep_a: dict[str, Any], ep_b: dict[str, Any]) -> str | None:
+    """Explain a mismatch caused by a file that stores numbered columns instead of joint names."""
+    if "signals" not in ep_a or "signals" not in ep_b:
+        return None
+    for g, label in enumerate(("state", "action")):
+        sides = {"A": ep_a["signals"][g], "B": ep_b["signals"][g]}
+        numbered = [k for k, s in sides.items() if s and all(re.search(r"(\[\d+\]|[ _]\d+)$", n) for n in s)]
+        if len(numbered) == 1 and set(sides["A"]) != set(sides["B"]):
+            k = numbered[0]
+            other = sides["B" if k == "A" else "A"]
+            return (
+                f"{k} numbers its {label} signals ({sides[k][0]} to {sides[k][-1]}) instead of naming them, so "
+                f"PolicyDiff can't tell which joint is which. List them in a mapping file, for example "
+                f"renames: {{\"{sides[k][0]}\": \"{other[0]}\"}}, and pass it with --map."
+            )
+    return None
+
+
 def _reorder_episode_signals(
     ep: dict[str, Any], target_signals: list[list[str]]
 ) -> dict[str, Any]:
@@ -1631,6 +1692,7 @@ def _load_one_side(
     source: str | None,
     task_override: str | None,
     stream: TextIO,
+    actions: list[str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     refs = adapter.episodes(path) if adapter.name != "native" else None
     if adapter.name == "native":
@@ -1689,14 +1751,41 @@ def _load_one_side(
     if run_name is not None:
         chosen_ref.name = run_name
     elif chosen_ref.name is None:
-        chosen_ref.name = path.stem or str(chosen_ref.id)
+        chosen_ref.name = friendly_name(path) or str(chosen_ref.id)
     if source is not None:
         chosen_ref.source = source
     elif chosen_ref.source is None:
         chosen_ref.source = "Hardware"
     ep_task = task_override if task_override is not None else chosen_ref.task
+    if task_override is None and ep_task == path.stem:
+        ep_task = friendly_name(path)
+    ros = adapter.name in ("ros2_mcap", "rosbag")
+    if actions and not ros:
+        raise ValueError("--action chooses ROS topics. Use --map to choose columns in other formats")
+    if ros and (actions or mapping is None or (mapping.state is None and mapping.action is None)):
+        topic = chosen_ref.meta.get("topic") or str(chosen_ref.id)
+        found = read_run(path, adapter.name, topic, chosen_ref.name, chosen_ref.source, actions)
+        if found is not None:
+            ros_run, ros_times, notes = found
+            print(f"  {ros_run.name}: {'; '.join(notes)}", file=stream)
+            ros_run = _apply_mapping_to_run(ros_run, mapping)
+            ros_run.has_rewards = False
+            return (
+                _episode_from_run(
+                    ros_run,
+                    _median_positive_dt(ros_times),
+                    seed=chosen_ref.seed,
+                    task=ep_task,
+                    timestamps=ros_times,
+                ),
+                False,
+            )
     try:
         loaded_run, loaded_dt = adapter.load(path, chosen_ref, mapping=mapping)
+        if ros:
+            loaded_run.has_rewards = False
+            if mapping is None or mapping.action is None:
+                print(f"  {loaded_run.name}: {fallback_note(loaded_run)}", file=stream)
         return (
             _episode_from_run(loaded_run, loaded_dt, seed=chosen_ref.seed, task=ep_task),
             False,
@@ -1705,6 +1794,10 @@ def _load_one_side(
         if "irregular timestamps" not in str(exc).lower():
             raise
         raw_run, raw_times = _extract_raw_irregular(adapter, path, chosen_ref, mapping)
+        if ros:
+            raw_run.has_rewards = False
+            if mapping is None or mapping.action is None:
+                print(f"  {raw_run.name}: {fallback_note(raw_run)}", file=stream)
         inferred_dt = _median_positive_dt(raw_times)
         return (
             _episode_from_run(
@@ -1851,6 +1944,7 @@ def import_recordings(
     task: str | None = None,
     names: list[str] | None = None,
     source: str | None = None,
+    actions: list[str] | None = None,
     robot: str | Path | None = None,
     save_map: str | Path | None = None,
     non_interactive: bool = False,
@@ -1944,6 +2038,7 @@ def import_recordings(
                 source=source,
                 task_override=effective_task,
                 stream=out,
+                actions=actions,
             )
             if effective_seed is not None:
                 ep["seed"] = effective_seed
@@ -2048,26 +2143,40 @@ def import_recordings(
     name_a = names[0] if names is not None else None
     name_b = names[1] if names is not None else None
 
+    # A bag usually holds one run, while a dataset holds many: --episode then picks from the dataset only.
+    episode_a = episode_b = episode
+    if episode is not None:
+        episode_a, episode_b = (
+            None if _lacks_episode(x, p, episode) and not _lacks_episode(y, q, episode) else episode
+            for x, p, y, q in ((adp_a, paths[0], adp_b, paths[1]), (adp_b, paths[1], adp_a, paths[0]))
+        )
     ep_a, native_a = _load_one_side(
         paths[0],
         adp_a,
         mapping=field_mapping,
-        episode_arg=episode,
+        episode_arg=episode_a,
         run_name=name_a,
         source=source,
         task_override=effective_task,
         stream=out,
+        actions=actions,
     )
     ep_b, native_b = _load_one_side(
         paths[1],
         adp_b,
         mapping=field_mapping,
-        episode_arg=episode,
+        episode_arg=episode_b,
         run_name=name_b,
         source=source,
         task_override=effective_task,
         stream=out,
+        actions=actions,
     )
+
+    for side, chosen, ep, other in (("A", episode_a, ep_a, ep_b), ("B", episode_b, ep_b, ep_a)):
+        if episode is not None and chosen is None:
+            print(f"  {side} holds a single run, so --episode {episode} applies to the other file", file=out)
+            ep["seed"] = other["seed"]
 
     if effective_seed is not None:
         ep_a["seed"] = effective_seed
@@ -2120,6 +2229,11 @@ def import_recordings(
             ep_a = _trim_episode_leading(ep_a, lt.samples)
             applied_fixes.append(f"trimmed {lt.samples} leading sample(s) from A")
 
+    if yes or interactive_mode:
+        ep_a, ep_b, dropped = _drop_role_prefixes(ep_a, ep_b)
+        if dropped:
+            applied_fixes.append(f"matched signal names without {', '.join(map(repr, dropped))}")
+
     issues = check_pair(ep_a, ep_b)
     errors = [i for i in issues if i.severity == "error"]
     warnings = [i for i in issues if i.severity == "warning"]
@@ -2171,6 +2285,11 @@ def import_recordings(
             print(format_issue(issue), file=err)
         if not yes and any(i.fix and i.fix.get("op") in ("resample", "reorder") for i in errors):
             print("Re-run with --yes to apply safe automatic fixes.", file=err)
+        elif not yes and _drop_role_prefixes(ep_a, ep_b)[2]:
+            print("Re-run with --yes to match these names without their prefixes.", file=err)
+        hint = _unnamed_hint(ep_a, ep_b)
+        if hint:
+            print(hint, file=err)
         return 2
 
     if save_map_path is not None:
@@ -2263,6 +2382,12 @@ def register(subparsers) -> None:
         help="Run name(s) (one for single input, two for paired inputs)",
     )
     imp.add_argument("--source", help="Run source label override (e.g. Hardware, Simulation)")
+    imp.add_argument(
+        "--action",
+        action="append",
+        metavar="TOPIC[:FIELD]",
+        help="ROS topic holding the policy's commands, repeatable (default: detected)",
+    )
 
 
 def run(args) -> int:
@@ -2278,6 +2403,7 @@ def run(args) -> int:
         task=args.task,
         names=args.names,
         source=args.source,
+        actions=args.action,
         robot=args.robot,
         save_map=args.save_map,
         non_interactive=args.non_interactive,

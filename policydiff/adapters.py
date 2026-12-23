@@ -1011,7 +1011,7 @@ def _classify_lerobot_layout(
 
 def _lerobot_layout(root: Path | str) -> dict[str, Any]:
     """Validate and classify a LeRobot dataset root directory as v2 or v3."""
-    root = Path(root)
+    root = Path(root).absolute()  # shard paths are joined to root again when they are relative
     info = _lerobot_info(root)
     data_dir = root / "data"
     if not data_dir.is_dir():

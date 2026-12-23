@@ -371,6 +371,11 @@ def _ordered_joints(
     return list(selected)
 
 
+def _has_values(msg: Any, field: str) -> bool:
+    values = getattr(msg, field, None)  # a list from MCAP, a numpy array from rosbags
+    return values is not None and len(values) > 0
+
+
 def _extract_joint_state(
     msg: Any,
     *,
@@ -384,7 +389,7 @@ def _extract_joint_state(
         fields = [
             f
             for f in ("position", "velocity", "effort")
-            if len(getattr(msg, f, ()) or ()) > 0
+            if _has_values(msg, f)
         ]
         if not fields:
             raise ValueError("JointState has no position, velocity, or effort values")
@@ -395,7 +400,7 @@ def _extract_joint_state(
                 f"Unsupported JointState field: {field!r} "
                 "(expected position, velocity, or effort)"
             )
-        if len(getattr(msg, canonical, ()) or ()) == 0:
+        if not _has_values(msg, canonical):
             raise ValueError(f"JointState field {canonical!r} is empty")
         fields = [canonical]
 
@@ -417,11 +422,11 @@ def _extract_joint_state(
 def _trajectory_point_values(point: Any, canonical: str) -> list[Any]:
     if canonical == "effort":
         vals = getattr(point, "effort", None)
-        if not vals:
+        if vals is None or not len(vals):
             vals = getattr(point, "efforts", None)
-        return list(vals) if vals else []
+        return list(vals) if vals is not None else []
     vals = getattr(point, canonical, None)
-    return list(vals) if vals else []
+    return list(vals) if vals is not None else []
 
 
 def _extract_joint_trajectory(
