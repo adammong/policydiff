@@ -788,7 +788,7 @@ def main():
                 seeds = ", ".join(str(r["seed"]) for r in unscored)
                 print(
                     f"Unscored episode(s) missing rewards (seed(s): {seeds}); "
-                    "cannot run reward regression check. Re-import with --reward or use `policydiff diff`.",
+                    "cannot run reward regression check. Record rewards with these runs, or use `policydiff diff`.",
                     file=sys.stderr,
                 )
                 return 1 if any(r["regression"] for r in rows) else 2
@@ -846,6 +846,9 @@ def main():
                 getattr(args, "port", 8765),
                 not getattr(args, "no_browser", False),
             )
+    except KeyboardInterrupt:
+        print("\nStopped.", file=sys.stderr)
+        return 130
     except ImportError as exc:
         msg = str(exc)
         parser.error(msg if "pip install" in msg else f"{msg}. Install the appropriate optional extra.")

@@ -94,6 +94,25 @@ def every(kind, make, start=0, stop=20):
 class CommandChoice(unittest.TestCase):
     """Runs without the extras: the messages are plain objects."""
 
+    def test_joints_can_take_turns_in_messages(self):
+        turns = every(JT, lambda i: trajectory(a=i + 0.5) if i % 2 == 0 else trajectory(b=i + 0.5))
+        actions, notes = self.read({"/cmd": turns})
+        self.assertEqual(len(actions), 20)
+        self.assertEqual(actions[0], {"a": 0.5, "b": 0})  # b holds its measured position
+        self.assertEqual(actions[4], {"a": 4.5, "b": 3.5})
+        wider = every(JT, lambda i: trajectory(a=i) if i < 10 else trajectory(a=i, b=7))
+        actions, notes = self.read({"/cmd": wider})
+        self.assertEqual((actions[9]["b"], actions[10]["b"]), (-9, 7))
+        self.assertIn("/cmd first commands b at 0.5 s", notes)
+
+    def test_commands_that_stop_or_never_say_anything_are_mentioned(self):
+        streams = {"/a": every(JT, lambda i: trajectory(a=i), stop=2),
+                   "/b": every(JT, lambda i: trajectory(b=i)), "/c": every(JT, lambda i: trajectory())}
+        streams["/joint_states"] = JS, [(i * 50 + 1, joint_state(a=i, b=-i)) for i in range(60)]
+        _, notes = self.read(streams)
+        self.assertIn("/a sends its last command at 0.0 s, which is held to the end", notes)
+        self.assertIn("left out /c, which only sent empty messages", notes)
+
     def read(self, streams, actions=None):
         streams = {"/joint_states": (JS, [(i * 50 + 1, joint_state(a=i, b=-i)) for i in range(20)]), **streams}
         topics = {t: (kind, len(sent)) for t, (kind, sent) in streams.items()}

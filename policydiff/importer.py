@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 import difflib
 import json
@@ -828,6 +829,7 @@ def _interactive_wizard_pair(
     """Walk through all pair import issues interactively."""
     applied: list[str] = []
     cur_a, cur_b = copy.deepcopy(ep_a), copy.deepcopy(ep_b)
+    raw_a, raw_b = cur_a, cur_b
     aborted = False
     try:
         # 1. Irregular timestamps on either side
@@ -880,15 +882,12 @@ def _interactive_wizard_pair(
                 default=suggested,
             )
             if target is not None:
-                if not _is_close_dt(float(cur_a["dt"]), target):
-                    old_a = float(cur_a["dt"])
-                    cur_a = _resample_episode_dict(cur_a, target)
-                    applied.append(f"resampled A from dt={old_a:g}s to dt={target:g}s")
-                if not _is_close_dt(float(cur_b["dt"]), target):
-                    old_b = float(cur_b["dt"])
-                    cur_b = _resample_episode_dict(cur_b, target)
-                    applied.append(f"resampled B from dt={old_b:g}s to dt={target:g}s")
+                cur_a, cur_b, shared = _share_dt((raw_a, raw_b), (cur_a, cur_b), target)
+                applied.extend(shared)
                 saved_map.dt = target
+        elif saved_map.dt is not None and _is_close_dt(float(cur_a["dt"]), float(cur_b["dt"])):
+            cur_a, cur_b, _ = _share_dt((raw_a, raw_b), (cur_a, cur_b), float(cur_a["dt"]))
+            saved_map.dt = float(cur_a["dt"])
 
         # 3. Task / seed pairing confirmation
         key_a = (cur_a.get("task"), cur_a.get("seed"))
@@ -1226,6 +1225,39 @@ def _select_episode_ref(
 _ROS_ADAPTERS = ("ros2_mcap", "rosbag")
 
 
+@contextmanager
+def _plain_bag_errors(path: Path):
+    """Explain a bag that can't be read, rather than showing the reader's own error."""
+    try:
+        yield
+    except ValueError as exc:
+        if "Signal order changed" in str(exc):
+            raise ValueError(
+                f"{path.name} has a topic that lists different joints from one message to the next, "
+                "which import can't combine. Publish all the joints in one message"
+            ) from exc
+        raise
+    except Exception as exc:
+        if not type(exc).__module__.startswith(("mcap", "struct", "zstandard", "lz4", "_lz4")) and type(exc) is not EOFError:
+            raise
+        fix = f". Try: mcap recover {path.name} -o recovered.mcap" if path.suffix == ".mcap" else ""
+        raise ValueError(f"{path.name} is incomplete or damaged{fix}") from exc
+
+
+def _episode_refs(adapter, path: Path) -> list[EpisodeRef]:
+    if adapter.name not in _ROS_ADAPTERS:
+        return adapter.episodes(path)
+    with _plain_bag_errors(path):
+        return adapter.episodes(path)
+
+
+def _episode_number(raw: str, path: Path) -> int:
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"--episode needs a number for {path.name}, got {raw!r}") from None
+
+
 def _pair_episode_args(
     sides: list[tuple[Any, Path]], episode: str | int
 ) -> tuple[list[str | int | None], bool]:
@@ -1237,14 +1269,14 @@ def _pair_episode_args(
     raw = str(episode).strip()
     named = [
         a.name in _ROS_ADAPTERS
-        and (raw.startswith("/") or any(str(r.id) == raw for r in a.episodes(p)))
+        and (raw.startswith("/") or any(str(r.id) == raw for r in _episode_refs(a, p)))
         for a, p in sides
     ]
     if any(named):
         return [episode if a.name in _ROS_ADAPTERS else None for a, _ in sides], False
     counts = [
         1 if a.name in _ROS_ADAPTERS
-        else len(_read_native_payload(p) if a.name == "native" else a.episodes(p))
+        else len(_read_native_payload(p) if a.name == "native" else _episode_refs(a, p))
         for a, p in sides
     ]
     args: list[str | int | None] = []
@@ -1254,7 +1286,7 @@ def _pair_episode_args(
             args.append(None)
             continue
         if a.name in _ROS_ADAPTERS:
-            _select_episode_ref(a.episodes(p)[:1], episode, p)
+            _select_episode_ref(_episode_refs(a, p)[:1], episode, p)
         args.append(episode)
     return args, True
 
@@ -1763,7 +1795,14 @@ def _has_irregular_issue(ep: dict[str, Any]) -> bool:
     return any(i.code == "irregular_timestamps" for i in check(ep))
 
 
-def _load_one_side(
+def _load_one_side(path: Path, adapter, **options: Any) -> tuple[dict[str, Any], bool]:
+    if adapter.name not in _ROS_ADAPTERS:
+        return _read_side(path, adapter, **options)
+    with _plain_bag_errors(path):
+        return _read_side(path, adapter, **options)
+
+
+def _read_side(
     path: Path,
     adapter,
     *,
@@ -1775,7 +1814,7 @@ def _load_one_side(
     stream: TextIO,
     actions: list[str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    refs = adapter.episodes(path) if adapter.name != "native" else None
+    refs = _episode_refs(adapter, path) if adapter.name != "native" else None
     if adapter.name == "native":
         raw_eps = _read_native_payload(path)
         if episode_arg is not None:
@@ -1785,7 +1824,7 @@ def _load_one_side(
                 ep_idx = int(ep_idx_s)
                 run_idx = int(run_idx_s)
             else:
-                ep_idx = int(raw_str)
+                ep_idx = _episode_number(raw_str, path)
                 run_idx = 0
             if not 0 <= ep_idx < len(raw_eps):
                 raise ValueError(
@@ -1842,25 +1881,29 @@ def _load_one_side(
     if task_override is None and ep_task == path.stem:
         ep_task = friendly_name(path)
     ros = adapter.name in _ROS_ADAPTERS
-    detect = mapping is None or mapping.action is None
+    # An action such as "effort" asks for a measurement. A joint name asks for its command.
+    detect = mapping is None or mapping.action is None or not all(
+        re.match(r"(position|velocity|effort)(\.|$)", k) for k in mapping.action
+    )
     missed = None  # why the actions of a ROS bag are not commands
 
     def note(run: Run) -> None:
         run.has_rewards = False
         if detect:
-            print(f"  {run.name}: {missed or fallback_note(run)}", file=stream)
+            print(f"  {run.name}: {missed or fallback_note(run, topic)}", file=stream)
 
+    topic = chosen_ref.meta.get("topic") or str(chosen_ref.id)
     if ros and (actions or detect):
-        topic = chosen_ref.meta.get("topic") or str(chosen_ref.id)
         found = read_run(path, adapter.name, topic, chosen_ref.name, chosen_ref.source, actions)
-        if found is not None and not actions and mapping is not None and mapping.state is not None:
+        if found is not None and not actions and mapping is not None:
             # "velocity" and the like select JointState fields, which a command recording lacks.
-            names = {n for group in found[0].schema for n in group}
-            unread = [k for k in mapping.state if k not in names]
+            states, commands = map(set, found[0].schema)
+            unread = [k for k in mapping.state or () if k not in states | commands]
+            unread += [k for k in mapping.action or () if k not in commands]
             if unread:
                 missed = (
-                    f"the map's state asks for {', '.join(unread)}, so the commands were not read "
-                    "(add action to the map, or use --action TOPIC)"
+                    f"the map asks for {', '.join(unread)}, which the commands in this bag don't include, "
+                    "so the actions are measurements (use --action TOPIC to choose a command topic)"
                 )
                 found = None
         if found is not None:
@@ -1887,6 +1930,11 @@ def _load_one_side(
             False,
         )
     except ValueError as exc:
+        if ros and "JointState field 'effort' missing" in str(exc):
+            raise ValueError(
+                f"{path.name} has no commands for the joints in {topic}, and no motor effort to use instead. "
+                f"Choose a command topic with --action, or use --action {topic} to compare positions only"
+            ) from exc
         if "irregular timestamps" not in str(exc).lower():
             raise
         raw_run, raw_times = _extract_raw_irregular(adapter, path, chosen_ref, mapping)
@@ -1935,6 +1983,32 @@ def _combine_pair(ep_a: dict[str, Any], ep_b: dict[str, Any]) -> dict[str, Any]:
     if "format" not in combined:
         combined["format"] = FORMAT_VERSION
     return combined
+
+
+def _resampled_note(label: str, old: float, new: float) -> str:
+    if _is_close_dt(old, new):
+        return f"resampled {label} to uniform dt={new:g}s"
+    return f"resampled {label} from dt={old:g}s to dt={new:g}s"
+
+
+def _share_dt(
+    raw: tuple[dict[str, Any], dict[str, Any]],
+    cur: tuple[dict[str, Any], dict[str, Any]],
+    target: float,
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """Put both sides on one interval, always sampling from the original data.
+
+    Sampling twice would blur the signals, and replaying a saved map samples only once.
+    """
+    done, applied = [], []
+    for label, original, ep in zip("AB", raw, cur):
+        old = float(ep["dt"])
+        if old != target and (ep is not original or not _is_close_dt(old, target)):
+            ep = _resample_episode_dict(original, target)
+            if not _is_close_dt(old, target):
+                applied.append(f"resampled {label} from dt={old:g}s to dt={target:g}s")
+        done.append(ep)
+    return done[0], done[1], applied
 
 
 def _apply_safe_fixes_single(
@@ -2004,14 +2078,11 @@ def _apply_safe_fixes_pair(
             if dt_override is not None
             else _suggested_pair_dt(dt_issues[0], cur_a, cur_b)
         )
-        if not _is_close_dt(float(cur_a["dt"]), target):
-            old_a = float(cur_a["dt"])
-            cur_a = _resample_episode_dict(cur_a, target)
-            applied.append(f"resampled A from dt={old_a:g}s to dt={target:g}s")
-        if not _is_close_dt(float(cur_b["dt"]), target):
-            old_b = float(cur_b["dt"])
-            cur_b = _resample_episode_dict(cur_b, target)
-            applied.append(f"resampled B from dt={old_b:g}s to dt={target:g}s")
+    else:
+        target = float(cur_a["dt"])
+    if dt_issues or _is_close_dt(float(cur_b["dt"]), target):
+        cur_a, cur_b, shared = _share_dt((ep_a, ep_b), (cur_a, cur_b), target)
+        applied.extend(shared)
 
     # 3. Fix unambiguous signal order mismatch (same set of names, different order).
     pair_issues = check_pair(cur_a, cur_b)
@@ -2100,7 +2171,7 @@ def import_recordings(
             raw_eps = _read_native_payload(p)
             if episode is not None:
                 raw_str = str(episode).strip()
-                ep_idx = int(raw_str.split(":", 1)[0])
+                ep_idx = _episode_number(raw_str.split(":", 1)[0], p)
                 if not 0 <= ep_idx < len(raw_eps):
                     raise ValueError(
                         f"Episode index {ep_idx} out of range for {p} (0..{len(raw_eps) - 1})"
@@ -2200,6 +2271,12 @@ def import_recordings(
         elif errors and yes:
             episodes, auto_applied = _apply_safe_fixes_single(episodes, dt_override=effective_dt)
             applied_fixes.extend(auto_applied)
+            steps = [float(e["dt"]) for e in episodes]
+            if any(fix.startswith("resampled") for fix in auto_applied):
+                if all(step == steps[0] for step in steps):
+                    saved_map.dt = steps[0]
+                elif save_map_path is not None:
+                    print("  the episodes have different intervals, so the saved map leaves dt out", file=out)
             issues = check(episodes)
             errors = [i for i in issues if i.severity == "error"]
             warnings = [i for i in issues if i.severity == "warning"]
@@ -2301,12 +2378,12 @@ def import_recordings(
             old_a = float(ep_a["dt"])
             ep_a = _resample_episode_dict(ep_a, effective_dt)
             saved_map.dt = effective_dt
-            applied_fixes.append(f"resampled A from dt={old_a:g}s to dt={effective_dt:g}s")
+            applied_fixes.append(_resampled_note("A", old_a, effective_dt))
         if not _is_close_dt(float(ep_b["dt"]), effective_dt) or _has_irregular_issue(ep_b):
             old_b = float(ep_b["dt"])
             ep_b = _resample_episode_dict(ep_b, effective_dt)
             saved_map.dt = effective_dt
-            applied_fixes.append(f"resampled B from dt={old_b:g}s to dt={effective_dt:g}s")
+            applied_fixes.append(_resampled_note("B", old_b, effective_dt))
 
     if loaded_map is not None and loaded_map.reorder and "signals" in ep_a and "signals" in ep_b:
         sa, aa = ep_a["signals"]

@@ -52,6 +52,30 @@ class Files(unittest.TestCase):
         return path
 
 
+class SavedMaps(Files):
+    def uneven(self, name, step):
+        rows = [f"{i * step + 0.002 * (i % 3 == 1)},{(i * step) ** 2},{(i * step) ** 3}" for i in range(60)]
+        path = self.dir / name
+        path.write_text("time,state.a,action.a\n" + "\n".join(rows) + "\n")
+        return path
+
+    def replay(self, *inputs):
+        saved = self.dir / "map.json"
+        first, _ = self.load(*inputs, save_map=saved)
+        again, _ = self.load(*inputs, mapping=saved, yes=False, non_interactive=True)
+        self.assertEqual(first, again)
+
+    def test_replaying_uneven_recordings_gives_the_same_numbers(self):
+        self.replay(self.uneven("one.csv", 0.02))
+        for step in (0.02, 0.0200000001, 0.03, 0.01):
+            with self.subTest(step=step):
+                self.replay(self.uneven("a.csv", 0.02), self.uneven("b.csv", step))
+
+    def test_a_word_for_the_episode_is_explained(self):
+        with self.assertRaisesRegex(ValueError, "--episode needs a number for many.json, got 'abc'"):
+            self.load(self.native("many.json", seeds=(1, 2)), episode="abc")
+
+
 class Episodes(Files):
     def test_episode_zero_picks_from_the_file_that_has_several(self):
         ep, log = self.load(self.csv("one.csv"), self.csv("many.csv", seeds=(42, 43)), episode=0)
@@ -303,8 +327,30 @@ class Bags(Files):
     def test_a_state_map_of_joint_state_fields(self):
         ep, log = self.load(self.commanded(), mapping={"state": ["position", "velocity"]})
         self.assertEqual(ep["signals"][0], ["a", "b", "a velocity", "b velocity"])
-        self.assertIn("the commands were not read", log)
+        self.assertIn("which the commands in this bag don't include", log)
         self.assertNotIn("no command topic found", log)
+
+    def test_a_map_can_choose_the_commands_of_some_joints(self):
+        ep, log = self.load(self.commanded(), mapping={"action": ["b"]})
+        self.assertEqual(ep["signals"][1], ["b"])
+        self.assertIn("commands from /t", log)
+        ep, log = self.load(self.commanded(), mapping={"action": ["effort"]})
+        self.assertEqual(ep["signals"][1], ["a effort", "b effort"])
+        self.assertNotIn("commands from", log)
+
+    def test_a_cut_off_bag_is_explained(self):
+        bag = self.commanded()
+        bag.write_bytes(bag.read_bytes()[:-300])
+        for inputs in ((bag,), (bag, self.csv("t.csv", seeds=(0, 1)))):
+            with self.assertRaisesRegex(ValueError, "incomplete or damaged. Try: mcap recover"):
+                self.load(*inputs, episode=0)
+
+    def test_a_bag_with_nothing_to_use_as_actions(self):
+        bag = self.bag(effort=False)
+        with self.assertRaisesRegex(ValueError, "--action /joint_states to compare positions only"):
+            self.load(bag)
+        ep, _ = self.load(bag, actions=["/joint_states"])
+        self.assertEqual(ep["signals"][1], ["a", "b"])
 
 
 if __name__ == "__main__":

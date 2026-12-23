@@ -191,6 +191,14 @@ def read_run(
         specs, skipped = find_command_specs(topics, read, state_topic, joints)
         if not specs:
             return None
+        used = {state_topic, *skipped, *(s.topic for s in specs)}
+        empty = [
+            t for t, (kind, n) in sorted(topics.items())
+            if t not in used and n and (kind == TRAJECTORY or kind in ARRAYS and COMMAND_WORDS.search(t))
+            and _first(read, t, kind) is None
+        ]
+        if empty:
+            notes.append(f"left out {', '.join(empty)}, which only sent empty messages")
         if skipped:
             notes.append(f"left out {', '.join(skipped)} (use --action TOPIC to choose)")
     kinds = {t: k for t, (k, _n) in topics.items()}
@@ -203,65 +211,72 @@ def read_run(
     by_topic: dict[str, list[TopicSpec]] = {}
     for spec in specs:
         by_topic.setdefault(spec.topic, []).append(spec)
-    # A topic that names these joints can start late: until then they hold their measured position.
-    holdable: dict[str, list[str]] = {}
-    for topic, chosen_specs in by_topic.items():
-        keys = [k for spec in chosen_specs for k in extract_spec(firsts[topic], kinds[topic], spec)]
-        if set(keys) <= set(joints):
-            holdable[topic] = keys
-    latest: dict[str, dict[str, float]] = {}
-    began: dict[str, int] = {}
-    run, times, early = Run(name, source), [], 0
-    started = first_time = None
+    latest: dict[str, dict[str, float]] = {t: {} for t in by_topic}
+    began: dict[str, dict[str, int]] = {t: {} for t in by_topic}  # when each signal is first commanded
+    sent: dict[str, list[int]] = {}
+    rows: list[tuple[int, dict[str, float], dict[str, dict[str, float]]]] = []
     state_spec = TopicSpec(state_topic, "position")
     for stamp, topic, msg in read([state_topic, *(t for t in by_topic if t != state_topic)]):
         if topic in by_topic and not _empty(msg, kinds[topic]):
-            began.setdefault(topic, stamp)
             values: dict[str, float] = {}
             for spec in by_topic[topic]:
                 values.update(extract_spec(msg, kinds[topic], spec))
-            latest[topic] = values
-        if topic != state_topic:
+            latest[topic] = {**latest[topic], **values}  # a message may name only some of the joints
+            for key in values:
+                began[topic].setdefault(key, stamp)
+            sent.setdefault(topic, []).append(stamp)
+        if topic == state_topic:
+            rows.append((stamp, extract_spec(msg, JOINT_STATE, state_spec), dict(latest)))
+    owner: dict[str, str] = {}
+    for topic, keys in began.items():
+        for key in keys:
+            if key in owner:
+                raise ValueError(f"{owner[key]} and {topic} both command {key!r}. Choose one with --action TOPIC")
+            owner[key] = topic
+    # Joints can be commanded late: until then they hold their measured position.
+    # Other signals have no measurement to hold, so the recording starts once they all exist.
+    waits = {k: began[t][k] for k, t in owner.items() if k not in joints}
+    first_command = min(min(keys.values()) for keys in began.values())
+    run, times = Run(name, source), []
+    for stamp, state, sent_so_far in rows:
+        commands = {k: v for values in sent_so_far.values() for k, v in values.items()}
+        if not commands or any(k not in commands for k in waits):
             continue
-        first_time = stamp if first_time is None else first_time
-        if not latest or any(t not in latest and t not in holdable for t in by_topic):
-            early += 1  # nothing has been commanded yet
-            continue
-        started = stamp if started is None else started
-        state = extract_spec(msg, JOINT_STATE, state_spec)
-        action: dict[str, float] = {}
-        for chosen in by_topic:
-            current = latest[chosen] if chosen in latest else {k: state[k] for k in holdable[chosen]}
-            for key, value in current.items():
-                if key in action:
-                    raise ValueError(f"Two --action topics both set {key!r}. Choose one of them")
-                action[key] = value
+        action = {k: commands[k] if k in commands else state[k] for k in owner}
         run.log({k: state[k] for k in sorted(state)}, action)
         times.append(stamp)
     if len(times) < 2:
         raise ValueError(f"The chosen command topics have no overlap with {state_topic!r} in {path}")
-    if early and started - first_time > 5e7:
-        note = f"starts {(started - first_time) * 1e-9:.1f} s in, at the first command"
-        last = max((t for t in by_topic if t not in holdable), key=began.get, default=None)
-        if last and began[last] - min(began.values()) > 5e7:
-            note += f" from {last}"
+    started, last = times[0], times[-1]
+    if started - rows[0][0] > 5e7:
+        note = f"starts {(started - rows[0][0]) * 1e-9:.1f} s in, at the first command"
+        if waits and max(waits.values()) - first_command > 5e7:
+            note += f" from {owner[max(waits, key=waits.get)]}"
         notes.append(note)
-    for topic in holdable:
-        if began[topic] - started > 5e7:
-            at = (began[topic] - started) * 1e-9
-            notes.append(f"{topic} sends its first command at {at:.1f} s; until then its joints use the measured position")
+    for topic, keys in began.items():
+        late = {k: t for k, t in keys.items() if t - started > 5e7}
+        if late:
+            at = (min(late.values()) - started) * 1e-9
+            if len(late) < len(keys):
+                listed = ", ".join(late) if len(late) < 5 else f"{len(late)} of its joints"
+                notes.append(f"{topic} first commands {listed} at {at:.1f} s; until then the measured position is used")
+            else:
+                notes.append(f"{topic} sends its first command at {at:.1f} s; until then its joints use the measured position")
+        stamps = sent[topic]
+        if len(stamps) > 1 and last - stamps[-1] > max(1e9, 20 * (stamps[-1] - stamps[0]) / (len(stamps) - 1)):
+            notes.append(f"{topic} sends its last command at {(stamps[-1] - started) * 1e-9:.1f} s, which is held to the end")
     steps = [(b - a) * 1e-9 for a, b in zip(times, times[1:])]
     gaps = [g for g in steps if g > max(1.0, 20 * sorted(steps)[len(steps) // 2])]
     if gaps:
         count = "a pause" if len(gaps) == 1 else f"{len(gaps)} pauses"
         notes.append(f"has {count} of up to {max(gaps):.1f} s, so it may hold several episodes; the pauses are filled in")
-    notes.insert(0, "commands from " + ", ".join(by_topic) + f" ({len(run.schema[1])} signals)")
+    notes.insert(0, "commands from " + ", ".join(by_topic) + f" ({len(run.schema[1])} signal{'s' if len(run.schema[1]) != 1 else ''})")
     run.has_rewards = False
     return run, [(t - times[0]) * 1e-9 for t in times], notes
 
 
-def fallback_note(run: Run) -> str:
+def fallback_note(run: Run, topic: str) -> str:
     """Say plainly when the actions are measurements, not commands."""
     names = run.schema[1] if run.schema else []
     kind = "motor effort" if any(n.endswith(" effort") for n in names) else "joint velocity"
-    return f"no command topic found, so the actions are measured {kind} (use --action TOPIC to choose one)"
+    return f"no command topic found for the joints in {topic}, so the actions are measured {kind} (use --action TOPIC to choose one)"
