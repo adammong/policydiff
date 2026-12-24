@@ -75,7 +75,7 @@ function validate(eps){if(!Array.isArray(eps))eps=[eps];if(!eps.length)throw Err
  if(eps[0].runs.length===2&&new Set(eps.map(e=>JSON.stringify([e.task,e.seed]))).size<eps.length)throw Error('This file has the same task and seed twice. Give each episode its own seed.');return eps}
 // Extras only add to the display, so a broken one is left out rather than refusing the recording.
 function extrasOk(e){const keep=(k,ok)=>{if(k in e&&!ok(e[k]))delete e[k]},S=e.signals,rows=v=>S&&Array.isArray(v)&&v.every(a=>a===null||Array.isArray(a)&&a.length===S[1].length&&a.every(x=>x===null||isNum(x)));
- keep('info',v=>Array.isArray(v)&&v.every(s=>typeof s==='string'));keep('label',v=>typeof v==='string');keep('same_input',rows);e.runs.forEach(r=>{if('alt_actions'in r&&!rows(r.alt_actions))delete r.alt_actions;if('motion'in r&&!isObj(r.motion))delete r.motion});
+ keep('info',v=>Array.isArray(v)&&v.every(s=>typeof s==='string'));keep('label',v=>typeof v==='string');keep('same_input',rows);e.runs.forEach(r=>{if('alt_actions'in r&&!rows(r.alt_actions))delete r.alt_actions;if('motion'in r&&!isObj(r.motion))delete r.motion;if('policy'in r&&!policyOk(r.policy))delete r.policy});
  keep('gripperEvents',Array.isArray);if(e.gripperEvents)e.gripperEvents=e.gripperEvents.filter(v=>isObj(v)&&(v.run===0||v.run===1)&&Number.isInteger(v.row)&&typeof v.label==='string');
  keep('push',v=>isNum(v?.t)&&nums(v.dir,2)&&!!(v.dir[0]||v.dir[1]));keep('shot',v=>['yaw','tilt','roll','fov','d'].every(k=>isNum(v?.[k]))&&v.fov>0&&v.fov<180&&v.d>0&&nums(v.at,3));keep('view',v=>isNum(v?.yaw)&&isNum(v.tilt)&&(v.zoom===undefined||isNum(v.zoom)&&v.zoom>0)&&(v.pan===undefined||nums(v.pan,3)))}
 // A 3D model the viewer can't draw is reported up front, not halfway through opening the file.

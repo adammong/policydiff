@@ -391,6 +391,124 @@
       "minContains": 1,
       "maxContains": 1
     },
+    "policyLayer": {
+      "type": "object",
+      "required": [
+        "op"
+      ],
+      "properties": {
+        "op": {
+          "type": "string"
+        },
+        "in": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "out": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "parameters": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "depth": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "rank": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "layers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/policyLayer"
+          }
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "description": "Size and structure of the model behind a run. Holds no weights.",
+      "required": [
+        "file",
+        "format",
+        "facts",
+        "parts"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "format": {
+          "type": "string"
+        },
+        "facts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "value",
+              "from"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "value": {
+                "type": [
+                  "string",
+                  "number",
+                  "object"
+                ]
+              },
+              "unit": {
+                "type": "string"
+              },
+              "from": {
+                "enum": [
+                  "file",
+                  "you"
+                ]
+              }
+            }
+          }
+        },
+        "parts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "id",
+              "layers"
+            ],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "inputs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "layers": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/policyLayer"
+                }
+              }
+            }
+          }
+        },
+        "output": {
+          "type": "string"
+        }
+      }
+    },
     "genericRun": {
       "type": "object",
       "required": ["name", "source", "outcome", "score", "frames"],
@@ -431,6 +549,9 @@
         },
         "resampling": {
           "$ref": "#/$defs/resampling"
+        },
+        "policy": {
+          "$ref": "#/$defs/policy"
         },
         "motion": {
           "$ref": "#/$defs/motion"
