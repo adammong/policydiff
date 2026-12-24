@@ -4,12 +4,15 @@ A job is given only on evidence in the file:
 
 - A module whose name says it, on whole words: vision_tower, language_model, action_head, world_model.
 - A first convolution over 3 colour channels, so the network it starts looks at images.
+- A predictor that is laid out as a JEPA's is predicts the world.
 
 The most specific module that says something wins. A name that holds two jobs (vision_language),
 or joins things (attention, connector, cond), says nothing. A layer named for what it takes in
 (proj, embed, in, out) doesn't change the job of the network around it, and a vision or language
-layer of that kind beside action layers says nothing. Everything else stays
-unlabelled.
+layer of that kind beside action layers says nothing. A file whose only vision or language layers
+are of that kind has no such network. A network with an image VAE, patches of pictures, text of its
+own or a world model inside does more than make actions, so an action name doesn't cover it.
+Everything else stays unlabelled.
 """
 
 from __future__ import annotations
@@ -32,10 +35,15 @@ _LANGUAGE = {"language", "lang", "llm", "lm", "text"}
 _ACTION = {"action", "actions", "actor", "actors"}
 _EXPERT_OF = {"action", "gemma", "lm", "flow", "robot", "motor", "policy"}  # MoE models have experts too
 _JOINS = {"attn", "attention", "cross", "fusion", "fuser", "connector", "merger", "cond", "condition", "conditioning"}
-_NOT_A_JOB = {"audio", "speech", "critic", "tactile", "pointcloud", "cloud", "lidar", "radar"}  # ends an outer job
+_SOUND = {"audio", "speech", "mic", "mics", "microphone", "sound", "acoustic"}
+_NOT_A_JOB = _SOUND | {"critic", "tactile", "pointcloud", "cloud", "lidar", "radar"}  # ends an outer job
+_WHO = {"policy", "student", "teacher", "agent", "controller"}  # a whole that sees: visual_policy
+# Words that may sit beside "dynamics" in a world model. Others, as in motor_dynamics, model something else.
+_DYNAMICS = {"dynamics", "model", "models", "net", "network", "latent", "forward", "world", "transition", "predictor", "mlp", "head"}
 _NOT_VISION = {"state", "proprio", "proprioception"}  # robot state, inside an image network
 _INPUT = {"proj", "projector", "projection", "embed", "embedding", "embeddings", "embedder", "in", "out", "input",
           "output", "norm", "ln", "adapter", "adaptor"}
+_ATTENTION = {"attn", "attention", "attentions", "qkv", "mha"}
 # A network that a first convolution can start.
 _NETWORK = {"backbone", "encoder", "encoders", "tower", "trunk", "cnn", "featurizer", "extractor", "resnet", "vision",
             "visual", "rgb"}
@@ -47,9 +55,9 @@ _PLAIN = re.compile(
     r"layernorm|post_layernorm|ln_(pre|post)|norm_pre|fc_norm|pos_embed|position_embedding|cls_token|mask_token|"
     r"pooler|classifier|head|fc|neck|downsample_layers"
 )
-_NO_IMAGES = {"decoder", "decode", "deconv", "up", "upsample", "generator", "depth", "tactile", "touch", "point",
-              "points", "pointcloud", "pcd", "cloud", "xyz", "audio", "spectrogram", "mel", "speech", "force",
-              "normal", "normals", "mask", "heatmap", "lidar", "radar"}
+_NO_IMAGES = _SOUND | {"decoder", "decode", "deconv", "up", "upsample", "generator", "depth", "tactile", "touch", "point",
+                       "points", "pointcloud", "pcd", "cloud", "xyz", "spectrogram", "mel", "force",
+                       "normal", "normals", "mask", "heatmap", "lidar", "radar"}
 
 
 def _words(part: str) -> set[str]:
@@ -67,13 +75,12 @@ def _says(words: set[str], around: set[str]) -> tuple[str | None, str]:
     if words & _JOINS:
         return None, ""
     jobs = set()
-    if any(_VISION.fullmatch(w) for w in words) or (words & _IMAGE and (words | around) & _READER):
+    if (any(_VISION.fullmatch(w) for w in words) or (words & _IMAGE and (words | around) & _READER)) and not words & _WHO:
         jobs.add("vision")
     if words & _LANGUAGE - {"lm"} and not words & ({"time", "timestep"} | _RECOGNIZES) \
             or "lm" in words and words <= {"lm", "head", "model"}:
         jobs.add("language")
-    if ("dynamics" in words and not words & {"inverse", "encoder", "encoders", "randomization", "params", "param",
-                                             "embed", "embedding"}) \
+    if ("dynamics" in words and all(w in _DYNAMICS or w.isdigit() for w in words)) \
             or ("world" in words and (words & {"model", "models"} or words == {"world"})) \
             or words & {"worldmodel", "rssm"} or words == {"wm"}:
         jobs.add("world")
@@ -81,6 +88,8 @@ def _says(words: set[str], around: set[str]) -> tuple[str | None, str]:
         jobs.add("action")
     if "expert" in words and words & _EXPERT_OF:
         jobs = (jobs - {"language"}) | {"action"}
+    if "wm" in words:  # dino_wm is a world model, whatever it is built on
+        jobs.discard("vision")
     if len(jobs) != 1:
         return None, ""
     job = jobs.pop()
@@ -145,6 +154,40 @@ def _image_networks(tensors: list[Any], paths: list[tuple[str, ...]], words: dic
     return {root for root, path in candidates if first[root][1] == path or any("patch" in words[p] for p in path)}
 
 
+def _does_more(tensors: list[Any], paths: list[tuple[str, ...]], words: dict) -> set[tuple[str, ...]]:
+    """Networks with something inside that a network for actions alone doesn't have."""
+    pictures = {p[:i] for t, p in zip(tensors, paths) if len(t.shape) >= 4 for i in range(1, len(p) + 1)}
+    found: set[tuple[str, ...]] = set()
+    seen: set[tuple[str, ...]] = set()
+    for path in set(paths):
+        for i in range(len(path), 0, -1):
+            child = path[:i]
+            if child in seen:
+                break
+            seen.add(child)
+            mine = words[child[-1]]
+            if (
+                mine & {"vae", "autoencoder"} and child in pictures  # not a VAE over actions
+                or "patch" in mine and mine & {"embed", "embedding", "embedder", "emb", "proj"} and child in pictures
+                or mine & {"text", "language"} and mine & {"encoder", "embed", "embedding", "embeddings", "embedder"}
+                or "video" in mine and mine & {"model", "dit", "encoder", "decoder", "tokenizer"}
+                or _says(mine, set())[0] == "world"
+            ):
+                found.add(child[:-1])
+    return found
+
+
+def _class_heads(tensors: list[Any], paths: list[tuple[str, ...]], words: dict) -> set[tuple[str, ...]]:
+    """An action_head that is one layer with 100 or more outputs: more likely a list of classes, as in
+    action recognition, than what drives a robot."""
+    weights: dict[tuple[str, ...], list[int]] = {}
+    for t, path in zip(tensors, paths):
+        for i, part in enumerate(path):
+            if "head" in words[part] and words[part] & _ACTION and len(t.shape) >= 2:
+                weights.setdefault(path[: i + 1], []).append(t.shape[0] if len(t.shape) == 2 else 0)
+    return {module for module, outputs in weights.items() if len(outputs) == 1 and outputs[0] >= 100}
+
+
 def _jobs(tensors: list[Any]) -> list[str | None]:
     """Each tensor's job, or None where the file doesn't say."""
     split = [_split(t.name) for t in tensors]
@@ -159,33 +202,51 @@ def _jobs(tensors: list[Any]) -> list[str | None]:
                 break
             kids.add(path[i])
     images = _image_networks(tensors, paths, words, siblings)
-    encoders = {parent for parent, kids in siblings.items() if any(words[k] & {"encoder", "encoders"} for k in kids)}
+    seeing = {root[:i] for root in images for i in range(1, len(root) + 1)}  # modules with an image network in them
+    attends = {part for part, found in words.items() if found & _ATTENTION}
+    attending: set[tuple[str, ...]] = set()  # modules with attention inside
+    for p in modules:
+        deepest = next((i for i in range(len(p) - 1, -1, -1) if p[i] in attends), -1)
+        attending.update(p[:i] for i in range(deepest + 1))
+    more = _does_more(tensors, paths, words)
+    classes = _class_heads(tensors, paths, words) if images else set()
     said: dict[tuple[str, str], tuple[str | None, str]] = {}
     for path in modules:
         for i, part in enumerate(path):
             around = path[i - 1] if i else ""
             if (part, around) not in said:
                 said[part, around] = _says(words[part], words.get(around, set()))
-    acts = any(job == "action" and kind == "" for job, kind in said.values())  # something that makes actions
+    # Something that makes actions: a network for them, or a layer that gives them out.
+    acts = any(job == "action" and (kind == "" or words[part] & {"out", "output"}) for (part, _), (job, kind) in said.items())
     speaks = any(job == "language" and kind != "weak" for job, kind in said.values())
 
     # Modules that hold action layers, so a projection beside them is theirs: X-VLA's aux_visual_proj.
     acting = {path[:i] for path in modules for i, part in enumerate(path) if said[part, path[i - 1] if i else ""][0] == "action"}
 
-    memo: dict[tuple[str, ...], str | None] = {(): "vision" if () in images else None}
+    def jepa(module: tuple[str, ...]) -> bool:
+        """Whether a predictor is one that predicts the world, as a JEPA's does. Speech and control
+        models have modules of that name too."""
+        if {"predictor_blocks", "predictor_embed"} <= siblings.get(module, set()):  # as V-JEPA's code names it
+            return True
+        kids = siblings[module[:-1]]
+        sees = any(words[k] & {"encoder", "encoders"} and (*module[:-1], k) in seeing for k in kids)
+        return module in attending and (sees or {"action_encoder", "proprio_encoder"} <= kids)  # or DINO-WM's
 
-    def job_of(path: tuple[str, ...]) -> str | None:
+    # {module: (job, whether only layers into or out of a network say so)}
+    memo: dict[tuple[str, ...], tuple[str | None, bool]] = {(): ("vision" if () in images else None, False)}
+
+    def job_of(path: tuple[str, ...]) -> tuple[str | None, bool]:
         start = len(path)
         while path[:start] not in memo:
             start -= 1
-        job = memo[path[:start]]
+        job, thin = memo[path[:start]]
         for i in range(start, len(path)):
             part = path[i]
             mine = words[part]
             new, kind = said[part, path[i - 1] if i else ""]
             # A JEPA calls its world predictor just that. Detectors and speech models add a word: box_predictor.
-            if part == "predictor" and path[:i] in encoders:
-                new, kind = "world", ""
+            if "predictor" in mine and mine <= {"predictor", "vit"}:
+                new, kind = ("world", "") if jepa(path[: i + 1]) else (None, "")
             elif part == "_pi":  # TD-MPC's policy
                 new = "action"
             if kind == "end" or job == "vision" and mine & _NOT_VISION or part in ("value", "critic"):
@@ -194,13 +255,18 @@ def _jobs(tensors: list[Any]) -> list[str | None]:
             if beside or new == "action" and kind == "input" and not acts or kind == "weak" and not speaks:
                 new = None
             if new and (job is None or kind == ""):
-                job = new
+                job, thin = new, kind != ""
+            if job == "action" and (path[: i + 1] in more or path[: i + 1] in classes):
+                job = None
             if path[: i + 1] in images:
-                job = "vision"
-            memo[path[: i + 1]] = job
-        return job
+                job, thin = "vision", False
+            memo[path[: i + 1]] = job, thin
+        return job, thin
 
-    return [job_of(path) for path in paths]
+    found = [job_of(path) for path in paths]
+    # A job takes a network. Layers that only take something in, such as a text_embedding, aren't one.
+    real = {job for job, thin in found if not thin}
+    return [None if job in ("vision", "language") and job not in real else job for job, _ in found]
 
 
 def _count(tensors: list[Any], labels: dict[str, str]) -> list[dict[str, Any]]:

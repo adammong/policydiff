@@ -68,7 +68,7 @@ The terminal and the page use the same words for differences: "Same", "Changed",
 
 - **Formats**. TorchScript, PyTorch checkpoints, safetensors, ONNX (`onnx` extra), and Orbax, msgpack and npz (`weights` or `jax` extra). A folder can hold sharded safetensors, or one ONNX file per part of a policy.
 - **Safety**. Model code is never run. PyTorch files are read by an allow-list: the classes they name are never imported, and very large or endlessly nested files are refused. PyTorch and safetensors files are read from their index, so size doesn't matter much. An ONNX file is loaded whole, unless its weights are stored in a separate file.
-- **Config files**. Keep a model's config files in its folder and the policy type, cameras, state and action sizes, actions per prediction and batch size are read from them, marked as `config`. These are what the config states, so they can differ from `Inputs` and `Outputs`, which come from the weights: many models pad a 7-value action to 32. A size that only repeats the padded width is left out.
+- **Config files**. Keep a model's config files in its folder and the policy type, image inputs, state and action sizes, actions per prediction and batch size are read from them, marked as `config`. These are what the config states, so they can differ from `Inputs` and `Outputs`, which come from the weights: many models pad a 7-value action to 32. A size that only repeats the padded width is left out. So are the image inputs when a fine-tune's config still lists its base model's cameras beside its own, and the action size when some actions are discrete.
   - LeRobot: `config.json` and `train_config.json`. The `steps` in `train_config.json` is the number that was asked for, so it shows as "Training steps planned". In a training run's `checkpoints/<step>/pretrained_model` folder, the step reached is read too.
   - Hugging Face `config.json`: `model_type`, and for GR00T N1.5, Octo and Dexbotic the actions per prediction, and for OpenVLA the action size.
   - Stable-Baselines3 zips hold their settings inside. For rsl_rl and Isaac Lab, keep `params/agent.yaml` beside `model_<n>.pt` (needs `pyyaml`).
@@ -83,7 +83,7 @@ training_time: 6 hours
 hardware: one RTX 4090
 ```
 
-**The summary** comes first: one or two sentences, and each model's parameters by job (vision, language, world prediction, action). A job is given only when the file shows it, by a clear name such as `vision_tower` or a first convolution over 3 colour channels. The rest reads "Not labelled in the file", which is common: much of ACT and Diffusion Policy has no telling name. Small control policies and adapters get no such split. You can label the rest yourself in an `--info` file, by the part or module name. It then shows as typed in:
+**The summary** comes first: one or two sentences, and each model's parameters by job (vision, language, world prediction, action). A job is given only when the file shows it, by a clear name such as `vision_tower` or a first convolution over 3 colour channels. The rest reads "Not labelled in the file", which is common: much of ACT and Diffusion Policy has no telling name. An `action_head` that also holds a video model or an image compressor isn't labelled as a whole. Small control policies and adapters get no such split. You can label the rest yourself in an `--info` file, by the part or module name. It then shows as typed in:
 
 ```yaml
 labels:
@@ -95,9 +95,9 @@ Files that hold only names list their layers by name, and two files can name or 
 
 Layers are lined up block by block. A changed block lists the layers that changed inside it, and a different number of blocks reads as such ("30 vs 40 blocks"), as with one camera against two. Parts are paired by name before shape, so a `_in` layer is never paired with an `_out` one. Activations that a checkpoint, safetensors, npz, Orbax or msgpack file can't record show as "not recorded", not as a difference. Comparing a LoRA adapter with a whole model gives no parameter percentage, because an adapter only holds the changes to its base model.
 
-**Quantized models** (GPTQ, AWQ, bitsandbytes, FP8, and ONNX Runtime's packed weights) are counted at their true size, and a `Quantization` row names the method. Keep `config.json` beside the weights: without it some files don't say how many bits they use, and then no parameter count is shown. A folder can hold one checkpoint or all the shards of one. If it holds several checkpoints, or a Diffusers pipeline of several models, you are asked to pick one.
+**Quantized models** (GPTQ, AWQ, bitsandbytes, FP8, PyTorch's `quantize_dynamic`, and ONNX Runtime's packed weights) are counted at their true size, and a `Quantization` row names the method. Keep `config.json` beside the weights: without it some files don't say how many bits they use, and then no parameter count is shown. A folder can hold one checkpoint or all the shards of one. If it holds several checkpoints, or a Diffusers pipeline of several models, you are asked to pick one.
 
-Optimizer state is never counted. A training-only copy of a network, such as `target_encoder` beside `encoder`, is listed apart from the parameters.
+If a file holds weights that can't be read, no parameter count is shown and a `Not counted` row says why. Optimizer state is never counted. A training-only copy of a network, such as `target_encoder` beside `encoder`, is listed apart from the parameters.
 
 Counts are for the file you give. An export often leaves out parts used only in training, such as the critic. "Same" means the same shape, not the same weights; use `policydiff diff --weights` for those.
 

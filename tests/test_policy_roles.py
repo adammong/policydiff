@@ -200,8 +200,8 @@ task_language_pos_embedding 1,16,384 - l
 task_language_projection.bias 384 - l
 transformer.transformer.transformer.encoder_blocks.0.attention.in_proj_bias 1152 - a|-""",
     "robotics-diffusion-transformer__rdt-1b__pytorch_model": """
-img_adaptor.0.bias 2048 v
-lang_adaptor.0.bias 2048 l
+img_adaptor.0.bias 2048 - v|-
+lang_adaptor.0.bias 2048 - l|-
 model.blocks.0.attn.k_norm.weight 64 - a|-
 model.final_layer.ffn_final.fc1.bias 2048 - a|-
 model.final_layer.norm_final.weight 2048 - a|-
@@ -356,6 +356,7 @@ encoder.encoder.layer.0.attention.attention.key.bias 192 v
 encoder.layernorm.bias 192 v
 pred_proj.net.0.bias 2048 - w|-
 predictor.pos_embedding 1,3,192 w w|-
+predictor.transformer.layers.0.attn.to_qkv.weight 3072,192 w
 predictor.transformer.layers.0.adaLN_modulation.1.bias 1152 w w|-
 predictor.transformer.norm.bias 192 w w|-
 projector.net.0.bias 2048 - w|-""",
@@ -469,7 +470,7 @@ head.head.bias 64 -
 head.modulation 1,2,1536 -
 patch_embedding.bias 1536 -
 patch_embedding.weight 1536,16,1,2,2 -
-text_embedding.0.bias 1536 l
+text_embedding.0.bias 1536 - l|-
 time_embedding.0.bias 1536 -
 time_projection.1.bias 9216 -""",
     "facebook__DiT-XL-2-256__diffusion_pytorch_model": """
@@ -884,7 +885,8 @@ class Rules(unittest.TestCase):
 
     def test_an_input_layer_keeps_the_job_around_it(self):
         self.assertEqual(jobs("action_expert.vision_proj.weight"), "a")
-        self.assertEqual(jobs("predictor.action_encoder.weight", "encoder.a.weight"), "w-")
+        self.assertEqual(jobs("predictor.predictor_embed.weight", "predictor.predictor_blocks.0.weight",
+                              "predictor.action_encoder.weight"), "www")
 
     def test_action_inputs_need_something_that_acts(self):
         self.assertEqual(jobs("action_encoder.a.weight", "encoder.a.weight"), "--")
@@ -910,6 +912,49 @@ class Rules(unittest.TestCase):
 
     def test_onnx_and_torchscript_names(self):
         self.assertEqual(jobs("vision.onnx:onnx::MatMul_12", "policy.onnx:/actor/0.weight", "a.onnx:visionEncoder.w"), "-av")
+
+    def found(self, *rows):
+        return "".join(JOBS[j] for j in policy_roles._jobs(tensors(list(rows))))
+
+    def test_an_action_name_does_not_cover_a_network_that_does_more(self):
+        dit = ("action_head.model.blocks.0.weight", (8, 8))
+        for extra in (("action_head.model.patch_embedding.weight", (8, 16, 1, 2, 2)),
+                      ("action_head.vae.decoder.conv.weight", (8, 8, 3, 3)),
+                      ("action_head.text_encoder.layers.0.weight", (8, 8)),
+                      ("action_head.world_model.weight", (8, 8))):
+            self.assertNotEqual(self.found(dit, extra, ("action_head.action_decoder.weight", (8, 8)))[0], "a", extra[0])
+            self.assertEqual(self.found(dit, extra, ("action_head.action_decoder.weight", (8, 8)))[-1], "a", extra[0])
+        for extra in (("action_head.vae.conv.weight", (8, 8, 3)),  # a VAE over actions
+                      ("action_head.lang_proj.weight", (8, 8))):
+            self.assertEqual(self.found(dit, extra)[0], "a", extra[0])
+
+    def test_a_predictor_needs_the_look_of_a_jepa(self):
+        eye = ("encoder.patch_embed.proj.weight", (8, 3, 16, 16))
+        attention = ("predictor.blocks.0.attn.qkv.weight", (8, 8))
+        self.assertEqual(self.found(eye, attention)[1], "w")
+        self.assertEqual(self.found(("vit_predictor.blocks.0.attn.qkv.weight", (8, 8)), eye)[0], "w")
+        self.assertEqual(self.found(("action_encoder.weight", (8, 8)), ("proprio_encoder.weight", (8, 8)), attention)[-1], "w")
+        self.assertEqual(self.found(eye, ("predictor.0.weight", (8, 8)))[1], "-")  # an MLP
+        self.assertEqual(self.found(("encoder.layers.0.self_attn.q.weight", (8, 8)), attention), "--")  # speech
+        self.assertEqual(jobs("vit_predictor.a.weight", "policy.encoder.weight", "policy.predictor.weight"), "---")
+
+    def test_vision_and_language_need_more_than_an_input_layer(self):
+        self.assertEqual(jobs("lang_adaptor.0.weight", "img_adaptor.0.weight", "blocks.0.weight"), "---")
+        self.assertEqual(jobs("condition_embedder.text_embedder.weight", "blocks.0.weight"), "--")
+        self.assertEqual(jobs("text_model.layers.0.weight", "text_projection.weight"), "ll")
+
+    def test_names_that_only_sound_like_a_job(self):
+        self.assertEqual(jobs("motor_dynamics.net.weight", "latent_dynamics.weight", "dynamics.0.weight"), "-ww")
+        self.assertEqual(jobs("visual_policy.mlp.weight", "dino_wm.layers.weight"), "--")
+        self.assertEqual(self.found(("mic_encoder.conv1.weight", (8, 3, 7, 7))), "-")
+
+    def test_a_list_of_classes_is_not_an_action(self):
+        eye = ("backbone.conv1.weight", (8, 3, 7, 7))
+        self.assertEqual(self.found(eye, ("action_head.fc.weight", (400, 8)))[1], "-")
+        self.assertEqual(self.found(eye, ("action_head.fc.weight", (14, 8)))[1], "a")
+
+    def test_action_outputs_show_that_something_acts(self):
+        self.assertEqual(jobs("action_in_proj.weight", "action_out_proj.weight", "state_proj.weight"), "aa-")
 
     def test_many_and_hostile_names(self):
         many = [(f"model.layers.{i}.mlp.weight", (2, 2)) for i in range(100_000)]

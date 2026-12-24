@@ -77,7 +77,28 @@ def stack():
             "parts": [{"id": R.choice(["actor", "network"]), "layers": layers}]}
 
 
+def split():
+    """A plain stack cut into several parts, or the same layers grouped another way, for widths and regrouping."""
+    m = stack()
+    layers, ids = m["parts"][0]["layers"], ["encoder", "body", "head", "other"]
+    cuts = sorted(R.sample(range(1, len(layers)), min(R.randint(1, 3), len(layers) - 1))) if len(layers) > 1 else []
+    parts = [{"id": i, "layers": layers[lo:hi]} for i, lo, hi in zip(ids, [0, *cuts], [*cuts, len(layers)])]
+    if m["format"] == "onnx":
+        for before, part in zip([{"id": "input"}, *parts], parts):
+            part["inputs"] = [before["id"]] if R.random() < .9 else [before["id"], "input"]
+        m["output"] = parts[-1]["id"]
+    if R.random() < .3:
+        parts.append({"id": "critic", "layers": [layer()]})
+        m["facts"]["parameters"]["value"] += parts[-1]["layers"][0].get("parameters", 0)
+    m["parts"] = parts
+    if R.random() < .5:
+        m["facts"]["training_steps"] = {"value": R.choice([0, 1000]), "unit": R.choice(["steps", "epochs"]), "from": "file"}
+    return m
+
+
 def model():
+    if R.random() < .15:
+        return extras(split())
     return extras(stack() if R.random() < .2 else plain_model())
 
 
@@ -107,9 +128,25 @@ def plain_model():
     return {"file": "m", "format": "f", "facts": facts, "parts": parts, **({"output": R.choice(ids)} if R.random() < .5 else {})}
 
 
+def regroup(a):
+    """The same layers under one part, or one with the last part left out."""
+    b = json.loads(json.dumps(a))
+    if R.random() < .5:
+        b["parts"] = [{"id": "net", "layers": [x for p in b["parts"] for x in p["layers"]]}]
+    elif len(b["parts"]) > 1:
+        last = b["parts"].pop()
+        if "parameters" in b["facts"]:
+            left = b["facts"]["parameters"]["value"] - sum(x.get("parameters", 0) for x in last["layers"])
+            b["facts"]["parameters"]["value"] = max(left, 0)
+    b.pop("output", None)
+    b.pop("roles", None)
+    return b
+
+
 cases = []
-for _ in range(1200):
-    a, b = model(), model()
+for i in range(1200):
+    a = model()
+    b = regroup(a) if i % 6 == 0 else model()
     assert not policy_problem(a) and not policy_problem(b)
     c = compare(a, b)
     cases.append({"a": a, "b": b, "facts": [[f["key"], f["status"]] for f in c["facts"]],

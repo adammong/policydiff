@@ -36,7 +36,7 @@ class SummaryTest(unittest.TestCase):
                     facts={"action_size": 6, "cameras": "a (3 x 4 x 4), b (3 x 4 x 4), c (3 x 4 x 4)"})
         self.assertEqual(summary(small, big, N), [
             "Beta is 8 times as large. Both have vision, language and action parts. Language is a larger share of Beta (69% vs 56%).",
-            "Cameras: 2 vs 3. Action size: 7 vs 6.",
+            "Image inputs: 2 vs 3. Action size: 7 vs 6.",
         ])
 
     def test_unlabelled_blocks_share_claims(self):
@@ -110,6 +110,57 @@ class SummaryTest(unittest.TestCase):
                 self.assertEqual((int(x), int(y)), (a["facts"][key]["value"], b["facts"][key]["value"]))
 
 
+class CarefulTest(unittest.TestCase):
+    def test_widths_are_of_the_whole_model_or_not_given(self):
+        def chained(*sizes):
+            parts = [{"id": f"p{i}", "inputs": [f"p{i - 1}" if i else "input"], "layers": [lin(x, y)]}
+                     for i, (x, y) in enumerate(zip(sizes, sizes[1:]))]
+            return {**model(9), "format": "onnx", "parts": parts, "output": f"p{len(sizes) - 2}"}
+
+        small, big = chained(10, 64, 32, 4), chained(48, 512, 32, 4)
+        self.assertEqual(summary(small, big, N)[1], "Layer widths: 10 → 64 → 32 → 4 vs 48 → 512 → 32 → 4.")
+        branch = chained(10, 64, 32, 4)
+        branch["parts"][2]["inputs"] = ["p1", "input"]  # an estimator or a skip that joins later
+        self.assertEqual(summary(branch, None, N), ["Alpha has 9 parameters."])
+        unordered = {**chained(10, 64, 4), "format": "pytorch"}
+        self.assertNotIn("widths", " ".join(summary(unordered, unordered, N)))
+
+    def test_typed_labels_are_marked(self):
+        a, b = model(roles={"vision": 50, "action": 50}), model(roles={"vision": 20, "action": 80})
+        a["roles"][1]["from"] = "you"
+        self.assertEqual(summary(a, b, N)[0], "Both have 100 parameters. Both have vision and action (typed in) parts. "
+                         "Vision is a larger share of Alpha (50% vs 20%, counting typed-in labels).")
+        a = model(roles={"vision": 50, "unlabelled": 50})
+        a["roles"][1]["from"] = "you"
+        self.assertIn("Some labels in Alpha were typed in.", summary(a, b, N)[0])
+
+    def test_tiny_and_unlabelled_jobs_make_no_claims(self):
+        a, b = model(roles={"vision": 500, "action": 1}), model(roles={"vision": 500})
+        self.assertNotIn("action", summary(a, b, N)[0])
+        a, c = model(roles={"vision": 50, "action": 50}), model(roles={"vision": 5, "unlabelled": 95})
+        self.assertIn("Alpha has parts labelled action; Beta may have them too, as 95% of it isn’t labelled. "
+                      "So shares aren’t compared.", summary(a, c, N)[0])
+
+    def test_parts_only_one_file_holds(self):
+        def policy(*sizes):
+            parts = [{"id": i, "layers": [{"op": "Linear", "parameters": n}]} for i, n in sizes]
+            return {**model(sum(n for _, n in sizes)), "parts": parts}
+
+        full, export = policy(("actor", 100), ("critic", 90)), policy(("actor", 100))
+        self.assertIn("Most of the difference is in parts only Alpha holds: critic.", summary(full, export, N)[0])
+        self.assertNotIn("Most of", summary(full, policy(("actor", 99)), N)[0])
+        self.assertNotIn("Most of", summary(full, policy(("net", 30), ("aux", 70)), N)[0])
+
+    def test_steps_singulars_and_round_millions(self):
+        a, b = model(1, facts={"inputs": 1}), model(999_999_999, facts={"inputs": 1})
+        for side, steps in ((a, 0), (b, 1000)):
+            side["facts"]["training_steps"] = {"value": steps, "unit": "steps", "from": "file"}
+        self.assertEqual(summary(a, b, N), ["Beta is 1 billion times as large.", "Training steps: 0 steps vs 1,000 steps. Both take 1 input."])
+        self.assertEqual(summary(a, None, N)[0], "Alpha has 1 parameter.")
+        self.assertEqual(summary(b, None, N)[0], "Alpha has 1B parameters.")
+        self.assertEqual(summary(model(999_999), None, N)[0], "Alpha has 1M parameters.")
+
+
 class TerminalTest(unittest.TestCase):
     def test_summary_counts_jobs_and_sources(self):
         a = model(roles={"vision": 30, "unlabelled": 10}, facts={"cameras": ", ".join(f"camera{i} (3 x 256 x 256)" for i in range(4))},
@@ -119,13 +170,35 @@ class TerminalTest(unittest.TestCase):
         text = as_text(a, b)
         self.assertTrue(text.startswith("n.pt is 2 times as large."), text[:80])
         self.assertIn("Layers: 1 same · 1 changed", text)
-        self.assertIn("(from a config file)", text)
+        self.assertIn("(config)", text)
         self.assertRegex(text, r"Vision +75%, 30 +75%, 60")
         self.assertEqual(layer_counts(compare(a, b), ["x", "y"]), "Layers: 1 same · 1 changed")
         self.assertLess(max(map(len, text.splitlines())), 140)
 
     def test_file_sizes_round_as_the_page_does(self):
         self.assertEqual(show_fact("file_size", {"value": 449_250_000, "from": "file"}), "449.3 MB")
+
+
+class Printed(unittest.TestCase):
+    def policy(self, name="model.safetensors", part="net"):
+        return {"file": name, "format": "safetensors", "facts": {"parameters": {"value": 4, "from": "file"}},
+                "parts": [{"id": part, "layers": [{"op": "Linear", "in": 2, "out": 2, "parameters": 4}]}]}
+
+    def test_files_of_one_name_are_called_by_their_folder(self):
+        text = as_text(self.policy(), self.policy(), ["runs/old/model.safetensors", "runs/new/model.safetensors"])
+        self.assertRegex(text, r"\n +old +new\n")
+        self.assertNotIn("runs", text)
+
+    def test_names_cannot_control_the_terminal(self):
+        text = as_text(self.policy("a\x1b[2J.pt", "x\x07\r\u202ey"), self.policy())
+        self.assertFalse(set(text) & set("\x1b\x07\r\u202e"))
+
+    def test_width_follows_the_terminal(self):
+        a, b = self.policy("a"), self.policy("b")
+        for p in (a, b):
+            p["facts"]["cameras"] = {"value": ", ".join(f"camera{i} (3 x 256 x 256)" for i in range(4)), "from": "config"}
+        lines = as_text(a, b, columns=80).split("Neither file")[0].splitlines()
+        self.assertLessEqual(max(map(len, lines)), 80)
 
 
 if __name__ == "__main__":

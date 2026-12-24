@@ -20,16 +20,20 @@ export default async (a, p) => {
   const big = model('big', { vision: 400, language: 2500, action: 700, world: 1 }, undefined, { action_size: conf(6), cameras: conf(cams(3)) });
   big.roles = [...big.roles.filter((r) => r.role !== 'action'), { role: 'action', parameters: 600, from: 'file' }, { role: 'action', parameters: 100, from: 'you' }];
   await a.size(1440, 900); await open(small, big);
-  ok('two lines say what differs', JSON.stringify(await sums()) === JSON.stringify(['B is 8 times as large. Both have vision, language and action parts. Only B has parts labelled world prediction. Language is a larger share of B (69% vs 56%).', 'Cameras: 2 vs 3. Action size: 7 vs 6.']), await sums());
+  ok('two lines say what differs', JSON.stringify(await sums()) === JSON.stringify(['B is 8 times as large. Both have vision, language and action (typed in) parts. Language is a larger share of B (69% vs 56%, counting typed-in labels).', 'Image inputs: 2 vs 3. Action size: 7 vs 6.']), await sums());
   const bars = await a.ev("return $$('.jr .bar').map(b=>({w:b.offsetWidth,label:b.getAttribute('aria-label'),s:[...b.children].map(i=>[i.offsetWidth,i.firstChild.offsetWidth>0])}))");
   ok('both bars are equally wide', bars.length === 2 && bars[0].w === bars[1].w, bars.map((b) => b.w));
   ok('a tiny job stays visible, without a label that doesn’t fit', bars[1].s[2][0] >= 4 && !bars[1].s[2][1] && bars[1].s[1][1], bars[1].s);
-  ok('each bar reads out its jobs', bars[1].label === 'B: Vision 11%, Language 69%, World prediction <1%, Action 19%', bars[1].label);
+  ok('each bar reads out its jobs', bars[1].label === 'B: Vision 11%, Language 69%, World prediction <1%, Action 19% (partly typed in)', bars[1].label);
   const table = await a.ev("return $$('.jt [role=row]').map(r=>[...r.children].map(c=>c.innerText.split(String.fromCharCode(10)).join(' ')))");
   ok('a table gives every share without colour', table.length === 6 && table.some((r) => r[0] === 'World prediction' && r[1] === 'None labelled' && r[2] === '<1% · 1') && table.some((r) => r[0] === 'Action' && /100 of it typed in$/.test(r[2])), table);
   ok('policy colours stay with the names, not the jobs', await a.ev("const c=$$('.bar i').map(i=>getComputedStyle(i).backgroundColor);return !c.includes('rgb(92, 180, 255)')&&!c.includes('rgb(255, 160, 74)')&&new Set(c).size===5"));
-  ok('camera lists take a line each and say where they came from', await a.ev("const d=$$('.model tr').find(r=>r.firstChild.innerText==='Cameras').children[2];return d.querySelectorAll('br').length===2&&/from a config file/.test(d.innerText)"));
+  ok('camera lists take a line each and say where they came from', await a.ev("const d=$$('.model tr').find(r=>r.firstChild.innerText==='Image inputs').children[2];return d.querySelectorAll('br').length===2&&/from a config file/.test(d.innerText)"));
   ok('no filter when nothing is the same or listed', await a.ev("return $('.cnt span').innerText==='Layers: 1 same'"));
+
+  const thin = await a.ev("return $$('.size i').map(i=>i.offsetWidth)"); ok('a thin bar shows how much larger one is', thin.length === 2 && Math.abs(thin[1] / thin[0] - 8) < .3, thin);
+  ok('job names are on the wide segments', await a.ev("return /Language/.test($$('.jr .bar')[1].children[1].innerText)"));
+  await open(model('tiny', { vision: 100, action: 91 }), model('huge', { vision: 2e9, language: 5e9 })); ok('a size too small to draw is said in words', /too small/i.test(await a.ev("return $('.jobs').innerText")), await a.ev("return $('.jobs').innerText"));
 
   await open(small, null); ok('one model alone', (await sums())[0] === 'A has 450 parameters. A has vision, language and action parts.' && await a.ev("return /No model info/.test($$('.jr')[1].innerText)&&!$('.cnt')"), await sums());
   const lora = { ...model('lora', { unlabelled: 50 }, undefined, { adapter: conf('LoRA, rank 4') }) }; delete lora.roles;
@@ -42,11 +46,12 @@ export default async (a, p) => {
   const parts = (w) => Array.from({ length: 50 }, (_, i) => ({ id: 'block_' + i, layers: [lin(8, 8), lin(8, i === 3 ? w : 8)] }));
   await open(model('x', { unlabelled: 10 }, parts(8)), model('y', { unlabelled: 10 }, parts(9)));
   const state = () => a.ev("return {parts:$$('.part').length,on:$('.cnt input')?.checked,hid:$('.hid').innerText,line:$('.cnt span').innerText}");
-  let v = await state(); ok('long lists hide what is the same, and say so', v.parts === 1 && v.on && v.line === 'Layers: 99 same · 1 changed' && v.hid === 'Hidden: 49 same parts and 99 layers that are the same. Show all', v);
+  let v = await state(); ok('long lists hide what is the same, and say so', v.parts === 1 && v.on && v.line === 'Layers: 99 same · 1 changed' && v.hid === 'Hidden: 49 parts that are the same and 1 layer in the other parts that is the same. Show all', v);
   await a.ev("$('.part').open=true"); await a.sleep(200); ok('and inside a part too', (await a.ev("return $$('.part .lr').length")) === 2);
   await a.ev("$('.hid button').focus()"); await key('Enter', 'Enter', 13, '\r'); v = await state(); ok('Show all brings them back and keeps the part open', v.parts === 50 && !v.on && !v.hid && await a.ev("return $$('.part')[3].open&&$$('.part')[3].querySelectorAll('.lr').length===3"), v);
   await key(' ', 'Space', 32, ' '); v = await state(); ok('Space turns the filter back on', v.on && v.parts === 1 && await a.ev('return !playing'), v);
   await a.ev("setLens('signals');setLens('model')"); await a.sleep(200); ok('the choice is kept', (await state()).on);
+  const sizes = await a.ev("return $$('.size i').map(i=>i.offsetWidth)"); ok('equal sizes need no size bars, or equal ones', !sizes.length || sizes[0] === sizes[1], sizes);
   await open(model('x', { unlabelled: 10 }, parts(8).slice(0, 4)), model('y', { unlabelled: 10 }, parts(9).slice(0, 4))); v = await state(); ok('short lists show everything', v.parts === 4 && v.on === false && !v.hid, v);
 
   await open(small, big);

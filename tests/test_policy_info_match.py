@@ -6,7 +6,7 @@ import time
 import unittest
 from collections import Counter
 
-from policydiff.policy_info import ACTS, Tensor, _named_parts, as_text, compare, policy_problem, show_layer
+from policydiff.policy_info import ACTS, Tensor, _named_parts, as_text, compare, layer_counts, policy_problem, show_layer
 
 
 def linear(i, o):
@@ -137,7 +137,35 @@ class Matching(unittest.TestCase):
         for want in "one is an adapter", "Adapter", "Quantization", "LoRA 960 > 720, rank 16":
             self.assertIn(want, text)
         self.assertNotIn("times", text)
-        self.assertEqual([r[2] for r in rows(compare(a, b))], ["changed"])
+        self.assertEqual([r[2] for r in rows(compare(a, b))], ["added"])
+        self.assertIn("added by the adapter", text)
+
+    def test_no_sizes_are_compared_with_an_adapter(self):
+        a = model({"n": [{"op": "LoRA", "in": 8, "out": 8, "rank": 4, "parameters": 64}]}, adapter="LoRA, rank 4")
+        b = model({"n": [linear(8, 8)]})
+        for side, size in ((a, 100), (b, 9000)):
+            side["facts"]["file_size"] = {"value": size, "from": "file"}
+        for x, y in ((a, b), (b, a)):
+            got = compare(x, y)
+            self.assertEqual({f["key"]: f.get("note") for f in got["facts"]}["file_size"], "one is an adapter")
+            self.assertEqual(got["parts"][0]["status"], "added")
+            self.assertNotRegex(as_text(x, y), r"[-+]\d+%|times")
+        other = model({"n": [{"op": "LoRA", "in": 8, "out": 8, "rank": 8, "parameters": 128}]}, adapter="LoRA, rank 8")
+        other["facts"]["parameters"]["value"] = 200
+        self.assertEqual({f["key"]: f.get("note") for f in compare(a, other)["facts"]}["parameters"], "both are adapters")
+
+    def test_the_same_layers_grouped_differently(self):
+        one, two = linear(48, 64), linear(64, 12)
+        a, b = model({"encoder": [one], "head": [two]}), model({"net": [one, {"op": "ReLU"}, two]})
+        a["format"], b["format"] = "pytorch", "onnx"
+        got = compare(a, b)
+        self.assertEqual(got["regrouped"], 2)
+        self.assertEqual(layer_counts(got, ["A", "B"]),
+                         "Layers: the same 2 in both, grouped or ordered differently · 1 activation not recorded")
+        self.assertIn("grouped or ordered differently", got["notes"][0])
+        # One layer that really differs, and nothing is claimed.
+        self.assertEqual(compare(a, model({"net": [one, linear(64, 13)]}))["regrouped"], 0)
+        self.assertEqual(compare(a, a)["regrouped"], 0)
 
     def test_a_weight_that_may_be_stored_twice(self):
         head, table = linear(8, 90), {"op": "Embedding", "in": 90, "out": 8, "parameters": 720}

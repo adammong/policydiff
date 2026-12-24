@@ -70,6 +70,22 @@ class ConfigTest(unittest.TestCase):
         self.write("checkpoints/000500/training_state/training_step.json", {"step": 500})
         self.assertEqual(self.facts(self.root / "checkpoints/000500/pretrained_model")["training_steps"], 500)
 
+    def test_cameras_left_over_from_a_base_model(self):
+        camera = {"type": "VISUAL", "shape": [3, 256, 256]}
+        inputs = {f"observation.images.{n}": camera for n in ("camera1", "camera2", "camera3")}
+        self.write("config.json", {**SMOL, "input_features": inputs})
+        self.assertIn("camera3", self.facts()["cameras"])
+        self.write("config.json", {**SMOL, "input_features": {**inputs, "observation.images.left wrist": camera}})
+        self.assertNotIn("cameras", self.facts())
+        self.write("config.json", {**SMOL, "input_features": {"observation.images.left wrist": camera}})
+        self.assertEqual(self.facts()["cameras"], "left wrist (3 x 256 x 256)")
+
+    def test_an_action_size_that_is_not_the_whole_action(self):
+        self.write("config.json", {**SMOL, "num_discrete_actions": 3})
+        self.assertNotIn("action_size", self.facts())
+        self.write("config.json", {**SMOL, "type": "reward_classifier"})
+        self.assertNotIn("action_size", self.facts())
+
     def test_dataset_names_are_left_out(self):
         self.write("config.json", SMOL)
         self.write("train_config.json", {"steps": 5, "dataset": {"repo_id": "me/secret-project", "root": None}})

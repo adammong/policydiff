@@ -19,6 +19,10 @@ MAX_CONFIG = 5_000_000  # bytes; OpenVLA's config, one of the largest, is well u
 # The usual names for the one model a folder's config.json describes. Other files may be something else.
 MAIN_FILE = re.compile(r"(model|pytorch_model|adapter_model|diffusion_pytorch_model)(\.fp16)?(-\d{5}-of-\d{5})?\.(safetensors|bin|pt|onnx)")
 
+# The camera names that base models are published with. A fine-tune can keep them in its config next to the
+# cameras it really used, and then nothing in the files says which ones those are.
+BASE_CAMERAS = ({"camera1", "camera2", "camera3"}, {"base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb"})
+
 
 def read(path: Path) -> dict[str, dict[str, Any]]:
     """Facts about the model at ``path``, from its own folder."""
@@ -49,7 +53,7 @@ def _load(path: Path) -> dict[str, Any]:
             raise ValueError
         return got
     except (OSError, ValueError, RecursionError):
-        print(f"Note: {path.name} is damaged or too large, so its details are left out.", file=sys.stderr)
+        print(f"Note: {path.parent.name}/{path.name} is damaged or too large, so its details are left out.", file=sys.stderr)
         return {}
 
 
@@ -63,7 +67,8 @@ def _count(value: Any) -> int | None:
 
 def _name(value: Any) -> str | None:
     """A short name such as a policy type or camera, never a path or an access token."""
-    ok = isinstance(value, str) and re.fullmatch(r"[\w.-]{1,60}", value, re.ASCII) and not re.search(r"(hf_|sk-|ghp_)[A-Za-z0-9]{16}", value)
+    ok = isinstance(value, str) and re.fullmatch(r"[\w.-]+( [\w.-]+)*", value[:61], re.ASCII) and len(value) <= 60
+    ok = ok and not re.search(r"(hf_|sk-|gh[a-z]_|github_pat_)[\w-]{16}", value)
     return value if ok else None
 
 
@@ -86,7 +91,7 @@ def _lerobot(config: dict, folder: Path) -> dict[str, dict[str, Any]]:
     outputs = config.get("output_features" if new else "output_shapes")
     outputs = outputs if isinstance(outputs, dict) else {}
     _put(facts, "policy_type", _name(config.get("type")))
-    cameras, known = [], True
+    cameras, names, known = [], set(), True
     for key, spec in inputs.items():
         visual = spec.get("type") == "VISUAL" if isinstance(spec, dict) else key.startswith("observation.image")
         name = re.sub(r"^observation\.(images?\.)?", "", key)
@@ -96,10 +101,15 @@ def _lerobot(config: dict, folder: Path) -> dict[str, dict[str, Any]]:
         known = known and bool(shape and _name(name))
         if known:
             cameras.append(f"{name} ({' x '.join(map(str, shape))})")
+            names.add(name)
+    known = known and not any(base < names for base in BASE_CAMERAS)
     if cameras and known and len(cameras) <= 32:  # all of them or none, so the number of cameras is never wrong
         facts["cameras"] = _fact(", ".join(sorted(cameras)))
+    acts = "classifier" not in str(facts.get("policy_type", {}).get("value"))  # one that scores success gives no action
+    # With discrete actions as well, such as a gripper that opens or closes, this is only part of the action.
+    whole = acts and not config.get("num_discrete_actions")
     for key, spec, widest in (("state_size", inputs.get("observation.state"), "max_state_dim"),
-                              ("action_size", outputs.get("action"), "max_action_dim")):
+                              ("action_size", outputs.get("action") if whole else None, "max_action_dim")):
         shape = _shape(spec)
         # A base model such as pi0 gives its padded width here, which is no robot's size.
         _put(facts, key, shape[0] if shape and len(shape) == 1 and shape[0] != config.get(widest) else None)
@@ -166,8 +176,8 @@ def _rsl_rl(folder: Path) -> dict[str, dict[str, Any]]:
     import yaml
 
     text = path.read_text("utf-8")
-    if re.search(r"(^|[\s\[{,])\*\w", text):  # aliases can make a tiny file expand without end
-        return {}
+    if any(isinstance(token, yaml.AliasToken) for token in yaml.scan(text, yaml.SafeLoader)):
+        return {}  # aliases can make a tiny file expand without end
     config = yaml.safe_load(text)
     algorithm = config.get("algorithm") if isinstance(config, dict) else None
     if not isinstance(algorithm, dict):
