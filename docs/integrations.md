@@ -83,7 +83,7 @@ training_time: 6 hours
 hardware: one RTX 4090
 ```
 
-**The summary** comes first: one or two sentences, and each model's parameters by job (vision, language, world prediction, action). A job is given only when the file shows it, by a clear name such as `vision_tower` or a first convolution over 3 colour channels. The rest reads "Not labelled in the file", which is common: much of ACT and Diffusion Policy has no telling name. An `action_head` that also holds a video model or an image compressor isn't labelled as a whole. Small control policies and adapters get no such split. You can label the rest yourself in an `--info` file, by the part or module name. It then shows as typed in:
+**The summary** comes first: one or two sentences, and each model's parameters by job (vision, language, world prediction, action). A job is given only when the file shows it, by a clear name such as `vision_tower` or a first convolution over 3 colour channels. The rest reads "Not labelled in the file", which is common: much of ACT and Diffusion Policy has no telling name. An `action_head` that also holds a video model, an image compressor or a part that predicts images isn't labelled as a whole. Small control policies and adapters get no such split. You can label the rest yourself in an `--info` file, by the part or module name. It then shows as typed in:
 
 ```yaml
 labels:
@@ -93,7 +93,7 @@ labels:
 
 Files that hold only names list their layers by name, and two files can name or merge the same layers differently. When a part is marked changed but has the same parameter count, it may be the same design saved another way.
 
-Layers are lined up block by block. A changed block lists the layers that changed inside it, and a different number of blocks reads as such ("30 vs 40 blocks"), as with one camera against two. Parts are paired by name before shape, so a `_in` layer is never paired with an `_out` one. Activations that a checkpoint, safetensors, npz, Orbax or msgpack file can't record show as "not recorded", not as a difference. Comparing a LoRA adapter with a whole model gives no parameter percentage, because an adapter only holds the changes to its base model.
+Layers are lined up block by block. A changed block lists the layers that changed inside it, and a different number of blocks reads as such ("30 vs 40 blocks"), as with one camera against two. Parts are paired by name before shape, so a `_in` layer is never paired with an `_out` one. Activations that a checkpoint, safetensors, npz, Orbax or msgpack file can't record show as "not recorded", not as a difference. Comparing a LoRA adapter with a whole model gives no parameter percentage, because an adapter only holds the changes to its base model. A file that holds LoRA layers beside the layers they change is a whole model, and is compared as one.
 
 **Quantized models** (GPTQ, AWQ, bitsandbytes, FP8, PyTorch's `quantize_dynamic`, and ONNX Runtime's packed weights) are counted at their true size, and a `Quantization` row names the method. Keep `config.json` beside the weights: without it some files don't say how many bits they use, and then no parameter count is shown. A folder can hold one checkpoint or all the shards of one. If it holds several checkpoints, or a Diffusers pipeline of several models, you are asked to pick one.
 

@@ -501,6 +501,7 @@ _LONGEST_KEY = 300
 _NOT_WEIGHTS = {
     "_buffers", "callbacks", "loops", "hyper_parameters", "datamodule_hyper_parameters", "metrics", "rng_state", "amp",
     "stats", "statistics", "norm_stats", "dataset_stats", "normalizer", "normalizers",
+    "loss_weights", "class_weights", "cur_reward_sum", "cur_episode_length", "env_state", "env_state_dict",
 }
 _EMA = ("ema", "ema_model", "model_ema", "ema_state_dict")
 
@@ -587,7 +588,8 @@ def _state_tensors(raw: Any) -> list[Tensor]:
     found = _unwrap_state_dict(raw, is_tensor=lambda v: isinstance(v, _TensorRef))
     if whole and not found:
         raise ValueError("it is a whole saved model and its weights can't be read; save model.state_dict() instead")
-    return [Tensor(k, v.dtype, v.shape, v.key) for k, v in found.items()]
+    # The simulator's own state, as GEAR-SONIC saves it, isn't the model's.
+    return [Tensor(k, v.dtype, v.shape, v.key) for k, v in found.items() if not k.startswith(("env_state.", "env_state_dict."))]
 
 
 def _parameters(module: _Inert) -> dict[str, _TensorRef]:
@@ -1310,9 +1312,15 @@ _LORA = re.compile(r"(.+)\.(lora_(?:A|B|embedding_A|embedding_B|magnitude_vector
 
 
 def _adapter(tensors: list[Tensor], folder: Path) -> tuple[list[Tensor], str | None]:
-    """Give each LoRA pair one owner, so that it makes one layer, and describe the adapter."""
-    if not any(_LORA.fullmatch(t.name) for t in tensors):
+    """Give each LoRA pair one owner, so that it makes one layer, and describe the adapter.
+
+    A file that also holds the layers the LoRA is for is a whole model, not an adapter.
+    """
+    owners = {m.group(1) for t in tensors if (m := _LORA.fullmatch(t.name))}
+    if not owners:
         return tensors, None
+    names = {t.name for t in tensors}
+    whole = 2 * sum(f"{o}.base_layer.weight" in names or f"{o}.weight" in names for o in owners) > len(owners)
     out, ranks = [], set()
     for t in tensors:
         name = t.name.removeprefix("base_model.model.")
@@ -1323,7 +1331,13 @@ def _adapter(tensors: list[Tensor], folder: Path) -> tuple[list[Tensor], str | N
             name = f"{owner}{'' if adapter in (None, 'default') else '@' + adapter}.{leaf}"
             if leaf == "lora_A" and t.shape:
                 ranks.add(t.shape[0])
+        elif whole and ".base_layer." in t.name:
+            owner, leaf = t.name.rsplit(".base_layer.", 1)
+            if owner in owners and f"{owner}.{leaf}" not in names:
+                name = f"{owner}.{leaf}".removeprefix("base_model.model.")
         out.append(replace(t, name=name))
+    if whole:
+        return out, None
     text = "LoRA"
     if ranks:
         text += f", rank {min(ranks)}" if len(ranks) == 1 else f", ranks {min(ranks)} to {max(ranks)}"

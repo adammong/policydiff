@@ -163,6 +163,20 @@ class Adapters(Temp):
         self.assertIsNone(policy_problem(got))
         self.assertEqual(value(got, "parameters"), 400)
 
+    def test_a_whole_model_with_lora_in_it_is_not_an_adapter(self):
+        write(self.dir / "model.safetensors", {
+            "model.q_proj.lora_A.default.weight": ("F32", [4, 32]),
+            "model.q_proj.lora_B.default.weight": ("F32", [64, 4]),
+            "model.q_proj.base_layer.weight": ("F32", [64, 32]),
+            "head.weight": ("F32", [2, 8]),
+        })
+        got = describe(self.dir / "model.safetensors")
+        self.assertNotIn("adapter", got["facts"])
+        self.assertEqual(value(got, "parameters"), 2448)
+        rows = {p["id"]: p["layers"] for p in got["parts"]}["model"]
+        self.assertIn(linear(32, 64), rows)
+        self.assertIn("LoRA", [x["op"] for x in rows])
+
 
 class Pipelines(unittest.TestCase):
     def test_a_folder_of_several_models_is_not_counted_as_one(self):
@@ -319,6 +333,7 @@ class Unread(Temp):
             "optim_elsewhere": {"state": {0: {"exp_avg": w.clone()}}, "param_groups": []},
             "best_loss": torch.tensor(1.0), "norm_stats": {"action": {"mean": torch.zeros(7)}},
             "callbacks": {"checkpoint": {"best": torch.tensor(1.0)}},
+            "loss_weights": torch.ones(9), "state": {"cur_reward_sum": torch.zeros(5)}, "env_state_dict": {"failures": torch.zeros(6)},
         })
         self.assertEqual(value(got, "parameters"), 64)
 

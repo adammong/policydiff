@@ -11,7 +11,8 @@ or joins things (attention, connector, cond), says nothing. A layer named for wh
 (proj, embed, in, out) doesn't change the job of the network around it, and a vision or language
 layer of that kind beside action layers says nothing. A file whose only vision or language layers
 are of that kind has no such network. A network with an image VAE, patches of pictures, text of its
-own or a world model inside does more than make actions, so an action name doesn't cover it.
+own or a world model inside does more than make actions, so an action name doesn't cover it. Neither
+does one that also makes pictures. An action module in each block of a network is what steers it.
 Everything else stays unlabelled.
 """
 
@@ -29,12 +30,16 @@ _LONGEST = 200  # characters in one part of a name; a longer one says nothing
 _VISION = re.compile(r"vision|visual|vit|siglip\d?|dino(v\d)?")
 _IMAGE = {"image", "images", "img", "rgb"}  # only beside a word for a network that reads them: not to_rgb or img_mlp
 # In such a model "text" is what it finds in a picture, and "action" what it sees someone do.
-_RECOGNIZES = {"det", "detector", "detection", "recognizer", "recognition", "classifier"}
+_RECOGNIZES = {"det", "detector", "detection", "recognizer", "recognition", "classifier", "classifiers"}
 _READER = {"encoder", "encoders", "tower", "backbone", "tokenizer", "tokenizers", "adaptor", "adapter", "feat", "features"}
 _LANGUAGE = {"language", "lang", "llm", "lm", "text"}
 _ACTION = {"action", "actions", "actor", "actors"}
-_EXPERT_OF = {"action", "gemma", "lm", "flow", "robot", "motor", "policy"}  # MoE models have experts too
-_JOINS = {"attn", "attention", "cross", "fusion", "fuser", "connector", "merger", "cond", "condition", "conditioning"}
+_EXPERT_OF = {"action", "act", "gemma", "lm", "flow", "robot", "motor", "policy"}  # MoE models have experts too
+_JOINS = {"attn", "attention", "cross", "fusion", "fuser", "connector", "merger", "cond", "condition", "conditioning",
+          "conditioned", "conditional", "free"}  # action_free: made without actions
+_AHEAD = {"future", "next", "pred", "predicted"}  # pictures that are predicted, not seen
+_WORD_TABLE = {"wte", "embed_tokens", "word_embeddings", "tok_embeddings"}  # Phi-3-V keeps a copy inside its image part
+_BLOCKS = {"blocks", "block", "layers", "layer"}
 _SOUND = {"audio", "speech", "mic", "mics", "microphone", "sound", "acoustic"}
 _NOT_A_JOB = _SOUND | {"critic", "tactile", "pointcloud", "cloud", "lidar", "radar"}  # ends an outer job
 _WHO = {"policy", "student", "teacher", "agent", "controller"}  # a whole that sees: visual_policy
@@ -42,7 +47,7 @@ _WHO = {"policy", "student", "teacher", "agent", "controller"}  # a whole that s
 _DYNAMICS = {"dynamics", "model", "models", "net", "network", "latent", "forward", "world", "transition", "predictor", "mlp", "head"}
 _NOT_VISION = {"state", "proprio", "proprioception"}  # robot state, inside an image network
 _INPUT = {"proj", "projector", "projection", "embed", "embedding", "embeddings", "embedder", "in", "out", "input",
-          "output", "norm", "ln", "adapter", "adaptor"}
+          "output", "norm", "ln", "ff", "ffn", "adapter", "adaptor"}
 _ATTENTION = {"attn", "attention", "attentions", "qkv", "mha"}
 # A network that a first convolution can start.
 _NETWORK = {"backbone", "encoder", "encoders", "tower", "trunk", "cnn", "featurizer", "extractor", "resnet", "vision",
@@ -75,7 +80,7 @@ def _says(words: set[str], around: set[str]) -> tuple[str | None, str]:
     if words & _JOINS:
         return None, ""
     jobs = set()
-    if (any(_VISION.fullmatch(w) for w in words) or (words & _IMAGE and (words | around) & _READER)) and not words & _WHO:
+    if (any(_VISION.fullmatch(w) for w in words) or (words & _IMAGE and (words | around) & _READER)) and not words & (_WHO | _AHEAD):
         jobs.add("vision")
     if words & _LANGUAGE - {"lm"} and not words & ({"time", "timestep"} | _RECOGNIZES) \
             or "lm" in words and words <= {"lm", "head", "model"}:
@@ -84,18 +89,20 @@ def _says(words: set[str], around: set[str]) -> tuple[str | None, str]:
             or ("world" in words and (words & {"model", "models"} or words == {"world"})) \
             or words & {"worldmodel", "rssm"} or words == {"wm"}:
         jobs.add("world")
-    if words & _ACTION and not words & _RECOGNIZES or words in ({"policy", "net"}, {"policy", "head"}):
+    if words & _ACTION and not (words | around) & _RECOGNIZES or words in ({"policy", "net"}, {"policy", "head"}):
         jobs.add("action")
     if "expert" in words and words & _EXPERT_OF:
         jobs = (jobs - {"language"}) | {"action"}
     if "wm" in words:  # dino_wm is a world model, whatever it is built on
         jobs.discard("vision")
+    if "to" in words:  # text_to_video
+        jobs -= {"vision", "language"}
     if len(jobs) != 1:
         return None, ""
     job = jobs.pop()
     if words == {"lm", "head"}:  # VQ-BeT's predicts action codes, so it needs other language
         return job, "weak"
-    taken = words & _INPUT or job == "action" and words & {"encoder", "token", "tokens", "tokenizer"}
+    taken = {w.rstrip("0123456789") for w in words} & _INPUT or job == "action" and words & {"encoder", "token", "tokens", "tokenizer"}
     return job, "input" if taken else ""
 
 
@@ -171,6 +178,7 @@ def _does_more(tensors: list[Any], paths: list[tuple[str, ...]], words: dict) ->
                 or "patch" in mine and mine & {"embed", "embedding", "embedder", "emb", "proj"} and child in pictures
                 or mine & {"text", "language"} and mine & {"encoder", "embed", "embedding", "embeddings", "embedder"}
                 or "video" in mine and mine & {"model", "dit", "encoder", "decoder", "tokenizer"}
+                or mine & (_IMAGE | {"vision", "visual"}) and mine & ({"dit", "decoder", "generator"} | _AHEAD)
                 or _says(mine, set())[0] == "world"
             ):
                 found.add(child[:-1])
@@ -178,12 +186,12 @@ def _does_more(tensors: list[Any], paths: list[tuple[str, ...]], words: dict) ->
 
 
 def _class_heads(tensors: list[Any], paths: list[tuple[str, ...]], words: dict) -> set[tuple[str, ...]]:
-    """An action_head that is one layer with 100 or more outputs: more likely a list of classes, as in
+    """An action_head or fc_action that is one layer with 100 or more outputs: more likely a list of classes, as in
     action recognition, than what drives a robot."""
     weights: dict[tuple[str, ...], list[int]] = {}
     for t, path in zip(tensors, paths):
         for i, part in enumerate(path):
-            if "head" in words[part] and words[part] & _ACTION and len(t.shape) >= 2:
+            if words[part] & {"head", "fc"} and words[part] & _ACTION and len(t.shape) >= 2:
                 weights.setdefault(path[: i + 1], []).append(t.shape[0] if len(t.shape) == 2 else 0)
     return {module for module, outputs in weights.items() if len(outputs) == 1 and outputs[0] >= 100}
 
@@ -216,8 +224,17 @@ def _jobs(tensors: list[Any]) -> list[str | None]:
             around = path[i - 1] if i else ""
             if (part, around) not in said:
                 said[part, around] = _says(words[part], words.get(around, set()))
+
+    def steers(path: tuple[str, ...], i: int) -> bool:
+        """An action module in each block of a network, as in Matrix-Game: actions go in there, not out."""
+        return i > 1 and path[i - 1].isdigit() and bool(words[path[i - 2]] & _BLOCKS) \
+            and said[path[i], path[i - 1]] == ("action", "")
+
     # Something that makes actions: a network for them, or a layer that gives them out.
-    acts = any(job == "action" and (kind == "" or words[part] & {"out", "output"}) for (part, _), (job, kind) in said.items())
+    makers = {(p, a) for (p, a), (job, kind) in said.items() if job == "action" and (kind == "" or words[p] & {"out", "output"})}
+    acts = bool(makers) and any(
+        (part, path[i - 1] if i else "") in makers and not steers(path, i) for path in modules for i, part in enumerate(path)
+    )
     speaks = any(job == "language" and kind != "weak" for job, kind in said.values())
 
     # Modules that hold action layers, so a projection beside them is theirs: X-VLA's aux_visual_proj.
@@ -252,7 +269,7 @@ def _jobs(tensors: list[Any]) -> list[str | None]:
             if kind == "end" or job == "vision" and mine & _NOT_VISION or part in ("value", "critic"):
                 job = None if part != "value" else job  # value is also a layer inside attention
             beside = kind == "input" and new in ("vision", "language") and path[:i] in acting
-            if beside or new == "action" and kind == "input" and not acts or kind == "weak" and not speaks:
+            if beside or new == "action" and (kind == "input" and not acts or job is None and steers(path, i)) or kind == "weak" and not speaks:
                 new = None
             if new and (job is None or kind == ""):
                 job, thin = new, kind != ""
@@ -260,6 +277,8 @@ def _jobs(tensors: list[Any]) -> list[str | None]:
                 job = None
             if path[: i + 1] in images:
                 job, thin = "vision", False
+            if job == "vision" and part in _WORD_TABLE:
+                job = None
             memo[path[: i + 1]] = job, thin
         return job, thin
 

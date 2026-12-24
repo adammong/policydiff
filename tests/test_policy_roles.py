@@ -953,6 +953,30 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.found(eye, ("action_head.fc.weight", (400, 8)))[1], "-")
         self.assertEqual(self.found(eye, ("action_head.fc.weight", (14, 8)))[1], "a")
 
+        self.assertEqual(self.found(eye, ("fc_action.weight", (400, 8)))[1], "-")
+        self.assertEqual(self.found(eye, ("classifiers.action.weight", (14, 8)))[1], "-")
+
+    def test_pictures_an_action_head_predicts_are_not_vision_or_action(self):  # as in DUST
+        rows = ("backbone.vision_model.a.weight", "action_head.model.image_dit_blocks.0.weight",
+                "action_head.model.mmdit_blocks.0.ff_vision.weight", "action_head.model.mmdit_blocks.0.norm1_vision.weight",
+                "action_head.model.mmdit_blocks.0.ff_action.weight", "action_head.model.action_dit_blocks.0.weight",
+                "action_head.future_vision_encoder.weight", "action_head.future_vision_decoder.weight")
+        self.assertEqual(jobs(*rows), "v---aa--")
+
+    def test_word_embeddings_in_an_image_module_are_not_vision(self):  # as in Phi-3-V
+        self.assertEqual(jobs("vision_embed_tokens.wte.weight", "vision_embed_tokens.img_processor.vision_model.a.weight"), "-v")
+
+    def test_actions_that_steer_each_block_are_not_made_there(self):  # as in Matrix-Game
+        self.assertEqual(jobs("text_encoder.a.weight", "blocks.0.action_model.mlp.weight", "action_embedder.weight"), "l--")
+        self.assertEqual(jobs("heads.0.actor.weight"), "a")
+
+    def test_what_a_network_is_given_is_not_its_job(self):
+        self.assertEqual(jobs("action_conditioned_video_model.a.weight", "language_conditioned_policy.a.weight",
+                              "text_conditional_unet.a.weight", "text_to_video.a.weight", "action_free_encoder.a.weight"), "-----")
+
+    def test_an_act_expert_makes_actions(self):  # as in InternVLA-A1
+        self.assertEqual(jobs("und_expert.a.weight", "act_expert.a.weight"), "-a")
+
     def test_action_outputs_show_that_something_acts(self):
         self.assertEqual(jobs("action_in_proj.weight", "action_out_proj.weight", "state_proj.weight"), "aa-")
 
