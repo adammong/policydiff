@@ -128,7 +128,7 @@ class CarefulTest(unittest.TestCase):
     def test_typed_labels_are_marked(self):
         a, b = model(roles={"vision": 50, "action": 50}), model(roles={"vision": 20, "action": 80})
         a["roles"][1]["from"] = "you"
-        self.assertEqual(summary(a, b, N)[0], "Both have 100 parameters. Both have vision and action (typed in) parts. "
+        self.assertEqual(summary(a, b, N)[0], "Both have 100 parameters. Both have vision and action (partly typed in) parts. "
                          "Vision is a larger share of Alpha (50% vs 20%, counting typed-in labels).")
         a = model(roles={"vision": 50, "unlabelled": 50})
         a["roles"][1]["from"] = "you"
@@ -188,6 +188,10 @@ class Printed(unittest.TestCase):
         text = as_text(self.policy(), self.policy(), ["runs/old/model.safetensors", "runs/new/model.safetensors"])
         self.assertRegex(text, r"\n +old +new\n")
         self.assertNotIn("runs", text)
+
+    def test_two_models_nothing_tells_apart_are_marked(self):
+        text = as_text(self.policy(), self.policy(), ["runs/model.safetensors", "runs/model.safetensors"])
+        self.assertRegex(text, r"model\.safetensors \(A\) +model\.safetensors \(B\)")
 
     def test_names_cannot_control_the_terminal(self):
         text = as_text(self.policy("a\x1b[2J.pt", "x\x07\r\u202ey"), self.policy())

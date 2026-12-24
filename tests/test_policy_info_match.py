@@ -167,6 +167,42 @@ class Matching(unittest.TestCase):
         self.assertEqual(compare(a, model({"net": [one, linear(64, 13)]}))["regrouped"], 0)
         self.assertEqual(compare(a, a)["regrouped"], 0)
 
+    def test_an_actor_and_critic_that_swapped_sizes_differ(self):
+        wide, thin = [linear(48, 512), linear(512, 32)], [linear(48, 128), linear(128, 32)]
+        got = compare(model({"actor": wide, "critic": thin}), model({"actor": thin, "critic": wide}))
+        self.assertEqual(got["regrouped"], 0)
+        self.assertEqual(layer_counts(got, ["A", "B"]), "Layers: 4 changed")
+        deep = compare(model({"x": [linear(8, 8)] * 4, "y": [linear(8, 8)] * 2}), model({"x": [linear(8, 8)] * 2, "y": [linear(8, 8)] * 4}))
+        self.assertEqual(deep["regrouped"], 0)
+
+    def test_nothing_is_called_missing_when_weights_cannot_be_read(self):
+        a, b = model({"actor": [linear(48, 64), linear(64, 12)]}), model({"actor": [linear(48, 64)]})
+        del b["facts"]["parameters"], b["parts"][0]["layers"][0]["parameters"]
+        b["facts"]["not_counted"] = {"value": "some stored weights can't be read", "from": "file"}
+        for x, y in ((a, b), (b, a)):
+            got = compare(x, y)
+            self.assertEqual(got["parts"][0]["layers"][0]["status"], "same")  # it doesn't say its size, that is all
+            self.assertNotIn("only in", layer_counts(got, ["A", "B"]))
+            self.assertTrue(any("may be in both" in n for n in got["notes"]))
+
+    def test_an_adapter_is_matched_to_the_part_its_layers_fit(self):
+        lora = {"op": "LoRA", "name": "q_proj", "in": 20, "out": 20, "rank": 8, "parameters": 320}
+        whole = model({"language_model": [block(2, linear(20, 20), linear(20, 20))], "vision_tower": [linear(10, 40)]})
+        adapter = model({"layers": [block(2, lora)]}, adapter="LoRA, rank 8")
+        for x, y, side in ((whole, adapter, "a"), (adapter, whole, "b")):
+            found = {p[side]: p["status"] for p in compare(x, y)["parts"]}
+            self.assertEqual(found["language_model"], "added")
+        # Two parts that it fits equally well: no guess.
+        twins = model({"left": [linear(20, 20)] * 2, "right": [linear(20, 20)] * 2})
+        self.assertNotIn("added", [p["status"] for p in compare(twins, adapter)["parts"]])
+
+    def test_adapters_for_different_layers_differ(self):
+        def adapter(name):
+            return model({"n": [{"op": "LoRA", "name": name, "in": 8, "out": 8, "rank": 4, "parameters": 64}]}, adapter="LoRA, rank 4")
+
+        self.assertEqual([r[2] for r in rows(compare(adapter("q_proj"), adapter("v_proj")))], ["changed"])
+        self.assertEqual([r[2] for r in rows(compare(adapter("q_proj"), adapter("q_proj")))], ["same"])
+
     def test_a_weight_that_may_be_stored_twice(self):
         head, table = linear(8, 90), {"op": "Embedding", "in": 90, "out": 8, "parameters": 720}
         got = compare(model({"m": [head, table]}), model({"m": [head]}))

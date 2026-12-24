@@ -13,7 +13,7 @@ function policyOk(p){if(!isObj(p)||!isObj(p.facts)||!Array.isArray(p.parts)||typ
  return Object.entries(p.facts).every(fact)&&rolesOk(p)&&p.parts.every(q=>isObj(q)&&typeof q.id==='string'&&layers(q.layers)&&(q.inputs===undefined||Array.isArray(q.inputs)&&q.inputs.every(s=>typeof s==='string')))&&new Set(p.parts.map(q=>q.id)).size===p.parts.length}
 const SILENT=['pytorch','safetensors','npz','msgpack','orbax'],OPPOSITES=[['in','out'],['input','output'],['down','up'],['encoder','decoder']];
 // What makes two layers alike. quiet: one file can't record activations, so leave them out.
-const alikePart=(x,quiet)=>{const{name,layers,...q}=x;if(layers)q.layers=layers.filter(k=>!(quiet&&ACTS.includes(k.op))).map(k=>alikePart(k,quiet));return q};
+const alikePart=(x,quiet)=>{const{name,layers,...q}=x;if(x.op==='LoRA'&&name!==undefined)q.name=name;if(layers)q.layers=layers.filter(k=>!(quiet&&ACTS.includes(k.op))).map(k=>alikePart(k,quiet));return q};
 const layerKey=(x,quiet)=>JSON.stringify(sorted(alikePart(x,quiet)));
 const worth=(x,quiet)=>x.op==='Block'?(x.layers||[]).reduce((s,k)=>s+worth(k,quiet),0):ACTS.includes(x.op)?(quiet?0:1):x.parameters?4:1;
 // One layer, or one block of a run of blocks, so that a run can be split where the other model differs.
@@ -71,6 +71,12 @@ function runsOf(rows){const kind=r=>JSON.stringify(r.map(s=>s.length?[s[0].key,s
  return done}
 function sideOf(U){if(!U.length)return null;const x=U[0].x;if(x.op!=='Block')return x;const count=U.reduce((s,u)=>s+u.n,0),size=U.reduce((s,u)=>s+u.p,0);
  return count===(x.count??1)&&size===(x.parameters||0)?x:{...x,count,...('parameters'in x?{parameters:size}:{})}}
+// Whether two layers are the same but for a size that one file doesn't give.
+const alikeUnsized=(x,y)=>{if(x.op==='Block'||'parameters'in x==='parameters'in y)return false;const[a,b]=[x,y].map(({parameters,...q})=>layerKey(q));return a===b&&['in','out','shape'].some(k=>k in x)};
+// How often each in and out size appears, blocks written out: of the LoRA layers, or of the others.
+const shapesOf=(L,lora,times=1,out=new Map)=>{for(const x of L){if(x.op==='Block')shapesOf(x.layers||[],lora,times*(x.count??1),out);else if('in'in x&&'out'in x&&(x.op==='LoRA')===lora){const k=x.in+' '+x.out;out.set(k,(out.get(k)||0)+times)}}return out};
+// Whether the file holds weights that couldn't be read, so that its layers aren't all listed.
+const unreadWeights=p=>{const q=factOf(p,'quantization')?.value;return!factOf(p,'parameters')&&(!!factOf(p,'not_counted')||typeof q==='string'&&q.includes("aren't counted"))};
 // Whether the adapter's side holds a LoRA for a layer the whole model holds. adapter is its side, or null.
 const added=(x,y,adapter)=>{if(adapter==null)return false;const[whole,lora]=adapter?[x,y]:[y,x];return lora.op==='LoRA'&&whole.op!=='LoRA'&&whole.in===lora.in&&whole.out===lora.out};
 // Whether all that differs is what an adapter adds, or leaves to the whole model.
@@ -79,7 +85,7 @@ function layerRows(a,b,quiet,ordered,silent,adapter){let lined=alignLayers(a,b,q
  return runsOf(lined).map(([U,V])=>{const x=sideOf(U),y=sideOf(V),more={};let s;
   if(!x||!y)s=silent[y?0:1]&&ACTS.includes((x||y).op)?'not recorded':status(x,y,false);
   else if(x.op==='Block'&&y.op==='Block'){const inner=U[0].key!==V[0].key?layerRows(x.layers||[],y.layers||[],quiet,ordered,silent,adapter):[],differ=inner.some(r=>r.status!=='same'&&r.status!=='not recorded'),m=x.count??1,n=y.count??1;if(differ)more.layers=inner;if(m!==n)more.note=`${m} vs ${n} blocks`;s=differ||m!==n?'changed':'same';if(differ&&m===n&&onlyAdds(inner,adapter))s='added'}
-  else s=added(x,y,adapter)?'added':status(x,y,U[0].key===V[0].key);
+  else s=added(x,y,adapter)?'added':status(x,y,U[0].key===V[0].key||alikeUnsized(x,y));
   return{a:x,b:y,status:s,...more}})}
 // How alike two part names are, from 0 to 1, or -1 for opposites such as mlp_in and mlp_out.
 function nameAlike(x,y){const words=s=>new Set(s.toLowerCase().split(/[._ ]+/).filter(Boolean)),wx=words(x),wy=words(y);
@@ -97,24 +103,32 @@ function compareModels(a,b){const pa=[...a.parts],pb=[...b.parts],pairs=[],silen
  // takes the most alike pairs first, judged by name and then by layers
  const best=(enoughName,enough)=>{const found=[];pa.forEach((x,i)=>pb.forEach((y,j)=>{const name=nameAlike(x.id,y.id);if(name<enoughName)return;const{alike,both}=alignLayers(x.layers,y.layers,quiet);if(alike>=enough)found.push({r:[...(enoughName>0?[name,both]:[both,name]),-i-j,-Math.abs(i-j)],ids:[x.id,y.id].sort(),x,y})}));
   const cmp=(p,q)=>p<q?-1:p>q?1:0;found.sort((p,q)=>{for(let k=0;k<4;k++)if(p.r[k]!==q.r[k])return q.r[k]-p.r[k];return cmp(q.ids[0],p.ids[0])||cmp(q.ids[1],p.ids[1])}).forEach(({x,y})=>{if(pa.includes(x)&&pb.includes(y))take(x,y)})};
+ const lora=[a,b].map(p=>Object.hasOwn(p.facts,'adapter')),adapter=lora[0]===lora[1]?null:lora[1]?1:0;
+ // An adapter's names are often cut short, so go by the one part its layers fit.
+ if(adapter!=null)for(const x of[...(adapter?pb:pa)]){const need=[...shapesOf(x.layers,true)].filter(([,n])=>n);let fits=(adapter?pa:pb).filter(y=>{const have=shapesOf(y.layers,false);return need.length&&need.every(([k,n])=>(have.get(k)||0)>=n)});
+  if(fits.length>1)fits=fits.filter(y=>y.id.startsWith(x.id+'.')||nameAlike(x.id,y.id)>0);if(fits.length===1)adapter?take(fits[0],x):take(x,fits[0])}
  const many=L=>L.reduce((s,p)=>s+p.layers.length,0),big=many(pa)*many(pb)>4e6;if(!big)best(.6,.25);// names that nearly match
  for(const[role,enough]of[[(m,p)=>p.id===m.output,.3],[(m,p)=>p.inputs?.length===1&&p.inputs[0]==='input',.5]]){const x=pa.find(p=>role(a,p)),y=pb.find(p=>role(b,p));if(x&&y&&nameAlike(x.id,y.id)>=0&&alignLayers(x.layers,y.layers,quiet).alike>=enough)take(x,y)}
  if(!big)best(0,.5);
  if(pa.length===1&&pb.length===1&&nameAlike(pa[0].id,pb[0].id)>=0&&widened(pa[0],pb[0]))take(pa[0],pb[0]);// nothing else could match either of them
  const order=a.parts.map(x=>[x,pairs.find(p=>p[0]===x)?.[1]||null]);b.parts.forEach((y,n)=>{if(pairs.some(p=>p[1]===y))return;const prev=b.parts[n-1];order.splice(n?order.findIndex(p=>p[1]===prev)+1:0,0,[null,y])});
- const lora=[a,b].map(p=>Object.hasOwn(p.facts,'adapter')),adapter=lora[0]===lora[1]?null:lora[1]?1:0;
  const twin=new Map(pairs.map(([x,y])=>[x.id,y.id])),notes=new Set,parts=order.map(([x,y])=>{const fed=!!(x?.inputs?.length&&y?.inputs?.length)&&[...new Set(x.inputs.map(i=>twin.get(i)??i))].sort().join('\0')!==[...new Set(y.inputs)].sort().join('\0');
   const layers=layerRows(x?.layers||[],y?.layers||[],quiet,!(x&&y)||!!(x.inputs?.length&&y.inputs?.length),silent,adapter);
   if(x&&y)for(const r of layers){const z=r.a||r.b;if(r.status.startsWith('only')&&z.op==='Embedding'&&[x,y].every(p=>p.layers.some(w=>w.op==='Linear'&&w.in===z.out&&w.out===z.in)))notes.add(`Only one file stores an Embedding of ${z.in} x ${z.out}, the size of an output layer in both. Some files save one shared weight twice; names and sizes can't tell whether this is one.`)}
   let s=status(x,y,!fed&&layers.every(r=>r.status==='same'||r.status==='not recorded'));if(s==='changed'&&!fed&&onlyAdds(layers,adapter))s='added';
   return{a:x,b:y,status:s,fed,layers}});
  const facts=factRows(a,b);if(silent[0]&&silent[1]&&!facts.some(f=>f.key==='activations'))notes.add("Neither file records activations or the order layers run in, so differences in those can't be seen.");
+ const partial=unreadWeights(a)||unreadWeights(b);if(partial)notes.add('Some weights can’t be read, so a layer shown in only one file may be in both.');
  const same=regrouped(a,b,parts,quiet);if(same)notes.add('Both files hold the same layers, grouped or ordered differently, so the parts don’t line up one to one.');
- return{facts,parts,notes:[...notes],regrouped:same}}
+ return{facts,parts,notes:[...notes],regrouped:same,partial}}
 // How many layers both hold, if they are the very same but don't line up. 0 otherwise.
 function regrouped(a,b,parts,quiet){if(!parts.some(p=>p.layers.some(r=>r.status!=='same'&&r.status!=='not recorded')))return 0;
- const bags=[a,b].map(p=>{const out=new Map,add=(L,times)=>{for(const x of L){if(x.op==='Block')add(x.layers||[],times*(x.count??1));else if(!(quiet&&ACTS.includes(x.op))){const k=layerKey(x,quiet);out.set(k,(out.get(k)||0)+times)}}};p.parts.forEach(q=>add(q.layers,1));return out});
- const[m,n]=[a,b].map(sizeOf);if(bags[0].size!==bags[1].size||[...bags[0]].some(([k,v])=>bags[1].get(k)!==v)||m!=null&&n!=null&&m!==n)return 0;
+ const bag=P=>{const out=new Map,add=(L,times)=>{for(const x of L){if(x.op==='Block')add(x.layers||[],times*(x.count??1));else if(!(quiet&&ACTS.includes(x.op))){const k=layerKey(x,quiet);out.set(k,(out.get(k)||0)+times)}}};P.forEach(q=>add(q.layers,1));return out};
+ const more=(p,q)=>[...p].some(([k,v])=>v>(q.get(k)||0)),bags=[a,b].map(p=>bag(p.parts));
+ const[m,n]=[a,b].map(sizeOf);if(more(...bags)||more(bags[1],bags[0])||m!=null&&n!=null&&m!==n)return 0;
+ // Parts of one name that each hold something the other doesn't have really differ: an actor and critic that swapped sizes.
+ const both=a.parts.filter(p=>b.parts.some(q=>q.id===p.id)),all=both.length===a.parts.length&&both.length===b.parts.length;
+ for(const p of both){const x=bag([p]),y=bag([b.parts.find(q=>q.id===p.id)]),l=more(x,y),r=more(y,x);if(l&&r||all&&(l||r))return 0}
  return[...bags[0].values()].reduce((s,v)=>s+v,0)}
 function factsOf(p){if(!p)return{};const names=new Set,walk=L=>L.forEach(x=>{if(ACTS.includes(x.op))names.add(x.op);walk(x.layers||[])});p.parts.forEach(q=>walk(q.layers));return{...(names.size?{activations:{value:[...names].join(', '),from:'file'}}:{}),...p.facts}}
 function factRows(a,b){const A=factsOf(a),B=factsOf(b),own=k=>Object.hasOwn(A,k)||Object.hasOwn(B,k),keys=[...Object.keys(FACTS).filter(k=>own(k)||k==='training_steps'),...new Set([...Object.keys(A),...Object.keys(B)].filter(k=>!Object.hasOwn(FACTS,k)))],set=v=>String(v).split(', ').sort().join(', ');
@@ -142,7 +156,7 @@ const factOf=(p,k)=>p&&Object.hasOwn(p.facts,k)?p.facts[k]:null,sizeOf=p=>factOf
 function rolesOf(p){const total=sizeOf(p);if(!p||!Array.isArray(p.roles)||!total||factOf(p,'adapter'))return null;const all={},typed={};let sum=0;
  for(const r of p.roles){if(!isObj(r)||!Object.hasOwn(JOBS,r.role)||!isCount(r.parameters)||!['file','config','you'].includes(r.from))return null;all[r.role]=(all[r.role]||0)+r.parameters;sum+=r.parameters;if(r.from==='you')typed[r.role]=(typed[r.role]||0)+r.parameters}
  return sum===total?Object.keys(JOBS).filter(k=>all[k]).map(k=>({role:k,n:all[k],typed:typed[k]||0,share:all[k]/total,text:share(all[k],total)})):null}
-const listed=w=>w.length<2?w.join(''):w.slice(0,-1).join(', ')+' and '+w.at(-1),jobWords=(r,typed)=>listed(r.map(k=>JOBS[k].toLowerCase()+(typed.has(k)?' (typed in)':'')));
+const listed=w=>w.length<2?w.join(''):w.slice(0,-1).join(', ')+' and '+w.at(-1),jobWords=(r,typed)=>listed(r.map(k=>JOBS[k].toLowerCase()+(typed.has(k)?typed.get(k)?' (typed in)':' (partly typed in)':'')));
 const some=(n,w)=>n===1?w:w+'s',amount=n=>`${brief(n)} ${some(n,'parameter')}`;
 const labelled=R=>R.filter(r=>r.role!=='unlabelled').map(r=>r.role),greyOf=R=>R.find(r=>r.role==='unlabelled')?.share||0;
 const firstJob=r=>Object.keys(JOBS).indexOf(r[0]);
@@ -173,13 +187,13 @@ function heldByOne(P,N){const n=P.map(sizeOf);if(P.length!==2||n[0]==null||n[1]=
  return[`Most of the difference is in parts only ${N[big]} holds: ${listed(w)}.`]}
 // "Only" is said of labels, since a part that isn't labelled could do any job.
 // A job under 1% of a model is left to the table: it is too small to call a part of it.
-function jobLines(P,N){const R=P.map(rolesOf),E=R.map(r=>r&&labelled(r)),F=R.map(r=>r&&r.filter(x=>x.role!=='unlabelled'&&x.share>=.01).map(x=>x.role)),typed=R.map(r=>new Set((r||[]).filter(x=>x.typed).map(x=>x.role)));
+function jobLines(P,N){const R=P.map(rolesOf),E=R.map(r=>r&&labelled(r)),F=R.map(r=>r&&r.filter(x=>x.role!=='unlabelled'&&x.share>=.01).map(x=>x.role)),typed=R.map(r=>new Map((r||[]).filter(x=>x.typed).map(x=>[x.role,x.typed===x.n])));
  const have=(k,r)=>`${N[k]} has ${jobWords(r,typed[k])} parts.`,none=k=>`Nothing in ${N[k]} is labelled by job.`;
  // Say so where a person's labels count but no job named above carries the mark.
  const marked=out=>{const who=N.filter((_,k)=>typed[k]?.size);return out.some(t=>t.includes('typed'))||!who.length||!out.length?out:[...out,`Some labels in ${listed(who)} were typed in.`]};
  if(P.length===1||!R[0]||!R[1]){const k=R[0]?0:1;return!R[k]?[]:marked(F[k].length?[have(k,F[k])]:E[k].length?[]:[none(k)])}
  if(!E[0].length||!E[1].length){const k=E[0].length?0:1;return marked(E[k].length?[...(F[k].length?[have(k,F[k])]:[]),none(1-k)]:['Nothing in either file is labelled by job.'])}
- const grey=R.map(greyOf),much=grey.map(g=>g>.2),greyed=R.map(r=>r.find(q=>q.role==='unlabelled')?.text||'0%'),any=new Set([...typed[0],...typed[1]]);
+ const grey=R.map(greyOf),much=grey.map(g=>g>.2),greyed=R.map(r=>r.find(q=>q.role==='unlabelled')?.text||'0%'),any=new Map([...typed[0].keys(),...typed[1].keys()].map(k=>[k,!!(typed[0].get(k)&&typed[1].get(k))]));
  const both=F[0].filter(r=>F[1].includes(r)),own=[0,1].map(k=>({k,r:F[k].filter(r=>!E[1-k].includes(r))})).filter(o=>o.r.length).sort((p,q)=>firstJob(p.r)-firstJob(q.r));
  const out=both.length?[`Both have ${jobWords(both,any)} parts.`]:[],told=new Set;// models whose unlabelled share is already given
  for(const{k,r}of own){if(much[1-k]){told.add(1-k);out.push(`${N[k]} has parts labelled ${jobWords(r,typed[k])}; ${N[1-k]} may have them too, as ${greyed[1-k]} of it isn’t labelled.`)}else out.push(both.length?`Only ${N[k]} has parts labelled ${jobWords(r,typed[k])}.`:have(k,r))}
@@ -218,6 +232,7 @@ function summaryText(a,b,names){const has=[a,b].map((p,k)=>p?k:null).filter(k=>k
  return[[sizeLine(P,N),...heldByOne(P,N),...jobLines(P,N)].join(' '),[...setupLines(P),...(plain?shapeLines(P,N):[])].join(' ')].filter(Boolean)}
 // How many layers, or blocks, are the same, changed or in one model only.
 function layerCounts(c,names){const n={};let blocks=false;for(const p of c.parts)for(const r of p.layers){n[r.status]=(n[r.status]||0)+1;if((r.a||r.b).op==='Block')blocks=true}
+ if(c.partial)return{n,line:'Layers can’t be counted side by side, because some weights can’t be read'};
  let items=[['same','same'],['changed','changed'],['added','with adapter layers added'],['only in A','only in '+names[0]],['only in B','only in '+names[1]]].filter(([k])=>n[k]).map(([k,w])=>n[k].toLocaleString('en-US')+' '+w);
  if(c.regrouped){items=[`the same ${c.regrouped.toLocaleString('en-US')} in both, grouped or ordered differently`];blocks=false}
  const u=n['not recorded'];if(u)items.push(`${u.toLocaleString('en-US')} ${some(u,'activation')} not recorded`);// only activations are ever unrecorded
@@ -268,7 +283,7 @@ function modelView(){const[a,b]=modelsOf(cmp),box=$('.body>.model'),[A,B]=cmp.si
  let c=null;try{c=both?compareModels(a,b):{parts:(a||b).parts.map(p=>({a:a?p:null,b:b?p:null,status:'',layers:p.layers.map(x=>({a:a?x:null,b:b?x:null,status:''}))}))}}catch(e){out.push(el('p','',e.message+'.'))}
  if(c?.parts.length){out.push(el('h3','','Structure'));
   const fed=p=>p.inputs?.length?'Takes '+p.inputs.map(i=>i==='input'?'the input':i).join(' and '):null,num1=p=>p.layers.some(x=>!('parameters'in x)&&!ACTS.includes(x.op))?null:p.layers.reduce((s,x)=>s+(x.parameters||0),0);
-  const measure=(p,k,n,s)=>`${plural(deep(p.layers),'layer')}, ${n?`${n} ${n==='1'?'parameter':'parameters'}${s==='added'&&lora[k]?' added':''}`:'size not known'}`;
+  const unread=[a,b].map(m=>!!m&&unreadWeights(m)),measure=(p,k,n,s)=>`${plural(deep(p.layers),'layer')}${unread[k]?' found':''}, ${n&&!unread[k]?`${n} ${n==='1'?'parameter':'parameters'}${s==='added'&&lora[k]?' added':''}`:'size not known'}`;
   const card=(p,k,n,s)=>{const d=el('span','pc '+(p?'':'gone'));if(!p){d.append(span('soft',both?'None':''));return d}d.append(wraps(el('b',k?'cb':'ca'),p.id),el('small','soft',measure(p,k,n,s)));if(fed(p))d.append(el('small','soft',fed(p)));return d};
   const counts=p=>{const v=[p.a,p.b].map(q=>q&&num1(q));return v[0]!=null&&v[1]!=null?briefs(...v)||v.map(whole):v.map(n=>n!=null&&brief(n))};
   const list=el('div'),count=both?layerCounts(c,cmp.sides):{n:{},line:''},quiet=r=>r.status==='same'||r.status==='not recorded';

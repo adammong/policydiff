@@ -48,6 +48,13 @@ def extras(m):
     facts = m["facts"]
     if R.random() < .05:
         facts.pop("parameters", None)
+    elif R.random() < .06:  # some weights can't be read
+        facts.pop("parameters", None)
+        facts[R.choice(["not_counted", "quantization"])] = {"value": "4-bit, so parameters aren't counted", "from": "file"}
+        m["parts"] = json.loads(json.dumps(m["parts"]))
+        for x in (x for p in m["parts"] for x in p["layers"]):
+            if x["op"] != "Block":
+                x.pop("parameters", None)
     n = facts.get("parameters", {}).get("value")
     if n and "adapter" not in facts and R.random() < .7:
         jobs = R.sample(["vision", "language", "world", "action", "unlabelled"], R.randint(1, 5))
@@ -109,7 +116,10 @@ def plain_model():
         facts = {"parameters": {"value": R.choice([5, 90]), "from": "file"}}
         if R.random() < .3:
             facts["adapter"] = {"value": "LoRA, rank 16", "from": "file"}
-            parts[0]["layers"].append({"op": "LoRA", "in": R.choice([4, 8]), "out": R.choice([4, 8]), "rank": 16, "parameters": 64})
+            for part in R.sample(parts, R.randint(1, len(parts))):
+                part["layers"] = R.choice([[], part["layers"]]) + [
+                    {"op": "LoRA", "in": R.choice([4, 8]), "out": R.choice([4, 8]), "rank": 16, "parameters": 64, **R.choice([{}, {"name": R.choice("qv")}])}
+                    for _ in range(R.randint(1, 2))]
         if R.random() < .2:
             facts["activations"] = {"value": R.choice(["ELU, Tanh", "Tanh, ELU", "ELU"]), "from": "you"}
         if R.random() < .3:  # one weight stored twice, or not
@@ -129,9 +139,12 @@ def plain_model():
 
 
 def regroup(a):
-    """The same layers under one part, or one with the last part left out."""
+    """The same layers under one part, in swapped parts, or one with the last part left out."""
     b = json.loads(json.dumps(a))
-    if R.random() < .5:
+    if R.random() < .3 and len(b["parts"]) > 1:
+        x, y = b["parts"][:2]
+        x["layers"], y["layers"] = y["layers"], x["layers"]
+    elif R.random() < .5:
         b["parts"] = [{"id": "net", "layers": [x for p in b["parts"] for x in p["layers"]]}]
     elif len(b["parts"]) > 1:
         last = b["parts"].pop()

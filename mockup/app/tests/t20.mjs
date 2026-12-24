@@ -20,7 +20,7 @@ export default async (a, p) => {
   const big = model('big', { vision: 400, language: 2500, action: 700, world: 1 }, undefined, { action_size: conf(6), cameras: conf(cams(3)) });
   big.roles = [...big.roles.filter((r) => r.role !== 'action'), { role: 'action', parameters: 600, from: 'file' }, { role: 'action', parameters: 100, from: 'you' }];
   await a.size(1440, 900); await open(small, big);
-  ok('two lines say what differs', JSON.stringify(await sums()) === JSON.stringify(['B is 8 times as large. Both have vision, language and action (typed in) parts. Language is a larger share of B (69% vs 56%, counting typed-in labels).', 'Image inputs: 2 vs 3. Action size: 7 vs 6.']), await sums());
+  ok('two lines say what differs', JSON.stringify(await sums()) === JSON.stringify(['B is 8 times as large. Both have vision, language and action (partly typed in) parts. Language is a larger share of B (69% vs 56%, counting typed-in labels).', 'Image inputs: 2 vs 3. Action size: 7 vs 6.']), await sums());
   const bars = await a.ev("return $$('.jr .bar').map(b=>({w:b.offsetWidth,label:b.getAttribute('aria-label'),s:[...b.children].map(i=>[i.offsetWidth,i.firstChild.offsetWidth>0])}))");
   ok('both bars are equally wide', bars.length === 2 && bars[0].w === bars[1].w, bars.map((b) => b.w));
   ok('a tiny job stays visible, without a label that doesn’t fit', bars[1].s[2][0] >= 4 && !bars[1].s[2][1] && bars[1].s[1][1], bars[1].s);

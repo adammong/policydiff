@@ -77,4 +77,9 @@ export default async (a, p) => {
   const stack = { op: 'Block', count: 28, layers: [lin(4, 4), lin(4, 4)], parameters: 1120 }, packed = { op: 'Block', count: 28, layers: [{ op: 'Linear' }] };
   await open(model('a', 1120, [{ id: 'net', layers: [stack] }]), model('b', 1, [{ id: 'net', layers: [packed] }]));
   v = await a.ev("return $$('.pc small').map(e=>e.innerText)"); ok('a stack counts every layer, and an unknown size says so', v.join('|') === '56 layers, 1,120 parameters|28 layers, size not known', v);
+
+  const cut = { file: 'b.pt', format: 'pytorch', facts: { not_counted: fact("some stored weights can't be read") }, parts: [{ id: 'net', layers: [{ op: 'ELU' }] }] };
+  await open(model('a', 40, [{ id: 'net', layers: [lin(4, 8), { op: 'ELU' }] }]), cut);
+  v = await a.ev("return [$$('.pc small').map(e=>e.innerText)[1],$('.model').innerText]");
+  ok('a file with unread weights gives no size and no layer counts', v[0] === '1 layer found, size not known' && v[1].includes('Layers can’t be counted side by side') && v[1].includes('may be in both'), v[0]);
 };

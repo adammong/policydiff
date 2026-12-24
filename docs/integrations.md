@@ -97,7 +97,7 @@ Layers are lined up block by block. A changed block lists the layers that change
 
 **Quantized models** (GPTQ, AWQ, bitsandbytes, FP8, PyTorch's `quantize_dynamic`, and ONNX Runtime's packed weights) are counted at their true size, and a `Quantization` row names the method. Keep `config.json` beside the weights: without it some files don't say how many bits they use, and then no parameter count is shown. A folder can hold one checkpoint or all the shards of one. If it holds several checkpoints, or a Diffusers pipeline of several models, you are asked to pick one.
 
-If a file holds weights that can't be read, no parameter count is shown and a `Not counted` row says why. Optimizer state is never counted. A training-only copy of a network, such as `target_encoder` beside `encoder`, is listed apart from the parameters.
+If a file holds weights that can't be read, no parameter count is shown and a `Not counted` row says why. Layers aren't counted side by side then either, because one that seems to be missing may only be unread. Optimizer state is never counted. A training-only copy of a network, such as `target_encoder` beside `encoder`, is listed apart from the parameters.
 
 Counts are for the file you give. An export often leaves out parts used only in training, such as the critic. "Same" means the same shape, not the same weights; use `policydiff diff --weights` for those.
 

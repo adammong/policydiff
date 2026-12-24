@@ -2122,7 +2122,7 @@ OPPOSITES = [("in", "out"), ("input", "output"), ("down", "up"), ("encoder", "de
 
 def _bare(layer: dict[str, Any], quiet: bool) -> dict[str, Any]:
     """What makes two layers alike. ``quiet``: one file can't record activations, so leave them out."""
-    out = {k: v for k, v in layer.items() if k not in ("name", "layers")}
+    out = {k: v for k, v in layer.items() if k not in ("name", "layers") or k == "name" and layer["op"] == "LoRA"}
     if "layers" in layer:
         out["layers"] = [_bare(x, quiet) for x in layer["layers"] if not (quiet and x["op"] in ACTS)]
     return out
@@ -2318,6 +2318,14 @@ def _any_order(rows: list[tuple]) -> list[tuple]:
     return out
 
 
+def _alike_unsized(x: dict, y: dict) -> bool:
+    """Whether two layers are the same but for a size that one file doesn't give."""
+    if x["op"] == "Block" or ("parameters" in x) == ("parameters" in y):
+        return False
+    a, b = (_key({k: v for k, v in z.items() if k != "parameters"}) for z in (x, y))
+    return a == b and any(k in x for k in ("in", "out", "shape"))
+
+
 def _status(x: Any, y: Any, same: bool) -> str:
     return "only in A" if y is None else "only in B" if x is None else "same" if same else "changed"
 
@@ -2404,7 +2412,7 @@ def _rows(a: list[dict], b: list[dict], quiet: bool, ordered: bool, silent: tupl
             if differ and counts[0] == counts[1] and _only_adds(inner, adapter):
                 status = "added"
         else:
-            status = "added" if _added(x, y, adapter) else _status(x, y, ua[0].key == ub[0].key)
+            status = "added" if _added(x, y, adapter) else _status(x, y, ua[0].key == ub[0].key or _alike_unsized(x, y))
         out.append({"a": x, "b": y, "status": status, **extra})
     return out
 
@@ -2440,6 +2448,23 @@ def _widened(x: dict, y: dict) -> bool:
     return xi[:1] == yi[:1] != [] or xo[-1:] == yo[-1:] != []
 
 
+def _shapes(layers: list[dict], lora: bool, times: int, out: Counter) -> Counter:
+    """How often each (in, out) appears, blocks written out: of the LoRA layers, or of the others."""
+    for x in layers:
+        if x["op"] == "Block":
+            _shapes(x.get("layers", []), lora, times * x.get("count", 1), out)
+        elif "in" in x and "out" in x and (x["op"] == "LoRA") == lora:
+            out[x["in"], x["out"]] += times
+    return out
+
+
+def _unread_weights(policy: dict[str, Any]) -> bool:
+    """Whether the file holds weights that couldn't be read, so that its layers aren't all listed."""
+    quantization = policy["facts"].get("quantization", {}).get("value")
+    return "parameters" not in policy["facts"] and (
+        "not_counted" in policy["facts"] or isinstance(quantization, str) and "aren't counted" in quantization)
+
+
 def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     """Line up the facts and parts of two described models."""
     pa, pb = list(a["parts"]), list(b["parts"])
@@ -2473,6 +2498,16 @@ def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
             if any(p is x for p in pa) and any(p is y for p in pb):
                 take(x, y)
 
+    lora = "adapter" in a["facts"], "adapter" in b["facts"]
+    adapter = None if lora[0] == lora[1] else int(lora[1])  # the side whose file is an adapter, if just one is
+    if adapter is not None:  # its names are often cut short, so go by the one part its layers fit
+        for x in list(pb if adapter else pa):
+            need = _shapes(x["layers"], True, 1, Counter())
+            fits = [y for y in (pa if adapter else pb) if need and _shapes(y["layers"], False, 1, Counter()) >= need]
+            if len(fits) > 1:
+                fits = [y for y in fits if y["id"].startswith(x["id"] + ".") or _name_alike(x["id"], y["id"]) > 0]
+            if len(fits) == 1:
+                take(*((fits[0], x) if adapter else (x, fits[0])))
     big = sum(len(p["layers"]) for p in pa) * sum(len(p["layers"]) for p in pb) > 4_000_000
     if not big:
         best(0.6, 0.25)  # names that nearly match
@@ -2485,8 +2520,6 @@ def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         best(0, 0.5)
     if len(pa) == len(pb) == 1 and _name_alike(pa[0]["id"], pb[0]["id"]) >= 0 and _widened(pa[0], pb[0]):
         take(pa[0], pb[0])  # nothing else could match either of them
-    lora = "adapter" in a["facts"], "adapter" in b["facts"]
-    adapter = None if lora[0] == lora[1] else int(lora[1])  # the side whose file is an adapter, if just one is
     rows = []
     notes: list[str] = []
     in_b = {id(y): x for x, y in pairs}
@@ -2542,10 +2575,13 @@ def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         facts.append({"key": k, "a": x, "b": y, "status": status, **({"note": note} if note else {})})
     if all(silent) and "activations" not in fa and "activations" not in fb:
         notes.append("Neither file records activations or the order layers run in, so differences in those can't be seen.")
+    partial = _unread_weights(a) or _unread_weights(b)
+    if partial:
+        notes.append("Some weights can’t be read, so a layer shown in only one file may be in both.")
     regrouped = _regrouped(a, b, rows, quiet)
     if regrouped:
         notes.append("Both files hold the same layers, grouped or ordered differently, so the parts don’t line up one to one.")
-    return {"facts": facts, "parts": rows, "notes": list(dict.fromkeys(notes)), "regrouped": regrouped}
+    return {"facts": facts, "parts": rows, "notes": list(dict.fromkeys(notes)), "regrouped": regrouped, "partial": partial}
 
 
 def _bag(layers: list[dict], quiet: bool, times: int, out: Counter) -> None:
@@ -2568,6 +2604,14 @@ def _regrouped(a: dict, b: dict, rows: list[dict], quiet: bool) -> int:
     sizes = [_value(p, "parameters") for p in (a, b)]
     if bags[0] != bags[1] or (None not in sizes and sizes[0] != sizes[1]):
         return 0
+    # Parts of one name that each hold something the other doesn't have really differ: an actor and critic that swapped sizes.
+    ids = [{p["id"]: p["layers"] for p in policy["parts"]} for policy in (a, b)]
+    for name in ids[0].keys() & ids[1].keys():
+        x, y = Counter(), Counter()
+        _bag(ids[0][name], quiet, 1, x)
+        _bag(ids[1][name], quiet, 1, y)
+        if x != y and (ids[0].keys() == ids[1].keys() or x - y and y - x):
+            return 0
     return sum(bags[0].values())
 
 
@@ -2706,8 +2750,9 @@ def _listed_words(words: list[str]) -> str:
     return "".join(words) if len(words) < 2 else ", ".join(words[:-1]) + " and " + words[-1]
 
 
-def _job_words(roles: list[str], typed: set[str]) -> str:
-    return _listed_words([JOBS[r].lower() + (" (typed in)" if r in typed else "") for r in roles])
+def _job_words(roles: list[str], typed: dict[str, bool]) -> str:
+    """``typed``: jobs with labels a person typed in, and whether all of it was."""
+    return _listed_words([JOBS[r].lower() + ("" if r not in typed else " (typed in)" if typed[r] else " (partly typed in)") for r in roles])
 
 
 def _labelled(roles: list[dict]) -> list[str]:
@@ -2793,7 +2838,7 @@ def _job_lines(policies: list[dict], names: list[str]) -> list[str]:
     roles = [_roles(p) for p in policies]
     every = [None if r is None else _labelled(r) for r in roles]
     found = [None if r is None else [x["role"] for x in r if x["role"] != "unlabelled" and x["share"] >= 0.01] for r in roles]
-    typed = [{x["role"] for x in r or [] if x["typed"]} for r in roles]
+    typed = [{x["role"]: x["typed"] == x["n"] for x in r or [] if x["typed"]} for r in roles]
 
     def have(k, jobs):
         return f"{names[k]} has {_job_words(jobs, typed[k])} parts."
@@ -2823,7 +2868,8 @@ def _job_lines(policies: list[dict], names: list[str]) -> list[str]:
     both = [r for r in found[0] if r in found[1]]
     own = [(k, [r for r in found[k] if r not in every[1 - k]]) for k in (0, 1)]
     own = sorted((o for o in own if o[1]), key=lambda o: list(JOBS).index(o[1][0]))
-    out = [f"Both have {_job_words(both, typed[0] | typed[1])} parts."] if both else []
+    either = {r: typed[0].get(r, False) and typed[1].get(r, False) for r in [*typed[0], *typed[1]]}
+    out = [f"Both have {_job_words(both, either)} parts."] if both else []
     told = set()  # models whose unlabelled share is already given
     for k, jobs in own:
         if much[1 - k]:
@@ -2973,6 +3019,8 @@ def summary(a: dict | None, b: dict | None, names: list[str]) -> list[str]:
 def layer_counts(result: dict[str, Any], names: list[str]) -> str:
     """How many layers, or blocks, are the same, changed or in one model only."""
     rows = [r for part in result["parts"] for r in part["layers"]]
+    if result.get("partial"):
+        return "Layers can’t be counted side by side, because some weights can’t be read"
     n = Counter(r["status"] for r in rows)
     words = (("same", "same"), ("changed", "changed"), ("added", "with adapter layers added"),
              ("only in A", f"only in {names[0]}"), ("only in B", f"only in {names[1]}"))
@@ -3028,11 +3076,21 @@ def _printable(text: str) -> str:
     return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "\ufffd", text)
 
 
+def _folded(row: tuple[str, ...], wide: int) -> list[tuple[str, ...]]:
+    """A row whose names and layers are too long for their columns, over several lines."""
+    cells = []
+    for cell, width in zip(row[:3], (max(wide, 28), wide, wide)):
+        lead = cell[: len(cell) - len(cell.lstrip(" "))]
+        cells.append([cell] if len(cell) <= width else textwrap.wrap(
+            cell.strip(), max(width, len(lead) + 12), initial_indent=lead, subsequent_indent=lead + "  ", break_on_hyphens=False))
+    return [(*line, "" if i else row[3]) for i, line in enumerate(zip_longest(*cells, fillvalue=""))]
+
+
 def as_text(a: dict[str, Any], b: dict[str, Any], paths: list[Any] = [], columns: int = 120) -> str:
     result = compare(a, b)
     names = _titles(a, b, paths)
     wide = max(20, min(44, (columns - 50) // 2))  # of a column, beside the labels and the differences
-    rows: list[tuple[str, ...] | None] = [("", *(names if names != ["A", "B"] else (a["file"], b["file"])), "")]
+    rows: list[tuple[str, ...] | None] = [("", *(names if names != ["A", "B"] else (f"{a['file']} (A)", f"{b['file']} (B)")), "")]
     for f in result["facts"]:
         note = {"same": "same", "changed": "changed"}.get(f["status"], "")
         x, y = f["a"], f["b"]
@@ -3079,7 +3137,8 @@ def as_text(a: dict[str, Any], b: dict[str, Any], paths: list[Any] = [], columns
                 show([r for r in row.get("layers", []) if r["status"] != "same"], indent + "  ")
 
         show(part["layers"], "  ")
-    widths = [min(wide if i else 44, max(len(r[i]) for r in rows if r)) for i in range(3)]
+    rows = [line for r in rows for line in ([None] if r is None else _folded(r, wide))]
+    widths = [max(len(r[i]) for r in rows if r) for i in range(3)]
     table = "\n".join("" if r is None else "  ".join([*(c.ljust(w) for c, w in zip(r, widths)), r[3]]).rstrip() for r in rows)
     if counts:  # just above the first part
         head = table.split("\n\n")
