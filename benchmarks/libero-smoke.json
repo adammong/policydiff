@@ -1,0 +1,10 @@
+{
+  "description": "Smallest real run: one libero_10 task, two episodes. Use it to check the install before the full sweep.",
+  "policy_a": "lerobot/smolvla_libero",
+  "policy_b": "lerobot/pi05_libero_finetuned_v044",
+  "names": ["SmolVLA", "pi0.5"],
+  "out_dir": "benchmarks/runs",
+  "episodes": 2,
+  "image_size": 128,
+  "suites": [{"task": "libero_10", "task_ids": [0]}]
+}

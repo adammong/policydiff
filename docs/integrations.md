@@ -24,6 +24,8 @@ policydiff serve pair.json
 - **Size**. Frames are JPEGs embedded in the JSON, about 10 KB each at the default `--image-size 224`. Use `--image-size 0` to skip them or `--max-steps` to cut episodes short.
 - **Scope**. These are arm-and-gripper manipulation policies with camera and language input. They cannot drive a different robot than the one they were trained on. Treat a handful of episodes as a demo, not a benchmark: success rates need many episodes per task.
 
+To run a whole benchmark, use the resumable sweep in [benchmarks/](../benchmarks/README.md). It writes one paired file per task, and `policydiff scan` then finds the episodes only one policy solves.
+
 ## Import recordings with the CLI
 
 Convert one recording (paired or single-run) or pair two recordings directly from the command line without writing Python. `policydiff import` auto-detects each input's format through the adapter registry, prints what it detected, checks compatibility with `check()` / `check_pair()`, and guarantees the output passes `validate()`.

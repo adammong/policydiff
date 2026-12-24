@@ -12,3 +12,5 @@ skeleton.json
 arm.json
 
 frontend/node_modules/
+.venv-bench/
+benchmarks/runs/

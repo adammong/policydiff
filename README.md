@@ -50,4 +50,5 @@ The check exits with code 1 if any candidate return drops by more than five rewa
 - [Metrics, checkpoint comparisons and regression tests](docs/comparison.md)
 - [Python recording API, CSV, Parquet and gripper milestones](docs/recording.md)
 - [VLAs, LeRobot, ROS, HDF5 and MuJoCo](docs/integrations.md)
+- [Benchmark sweeps and success flips](benchmarks/README.md)
 - [Development and testing](docs/development.md) · [Model sources](docs/SOURCES.md)
