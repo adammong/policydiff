@@ -7,17 +7,20 @@ allow-list, and every class they name becomes an inert stand-in.
 
 from __future__ import annotations
 
+import importlib.util
 import io
 import json
 import math
 import pickle
 import re
 import struct
+import sys
 import zipfile
 import zlib
-from dataclasses import dataclass, field
+from collections import ChainMap, Counter
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, NamedTuple
 
 MAX_INDEX = 100_000_000  # bytes of index to read before giving up, the same limit safetensors uses
 # Training counters that common libraries save next to the weights, and what each one counts.
@@ -43,6 +46,7 @@ ACTIVATIONS = {
     for n in ("ELU", "ReLU", "Tanh", "SiLU", "GELU", "LeakyReLU", "Sigmoid", "Softplus", "Mish", "Softmax", "CELU", "SELU")
 }
 FLOATS = {"float16", "bfloat16", "float32", "float64"}
+INCOMPLETE = "the file is incomplete; it may not have finished downloading"
 
 
 @dataclass
@@ -51,10 +55,13 @@ class Tensor:
     dtype: str
     shape: tuple[int, ...]
     shared: Any = None  # tensors with the same key are one tensor stored under two names
+    count: int | None = None  # parameters, where a packed (quantized) shape doesn't say
+    packed: str = ""  # "unsized": only the count is known. "unknown": not even that
+    at: tuple | None = None  # (file, start, end) of its data in a safetensors file
 
     @property
     def size(self) -> int:
-        return math.prod(self.shape)
+        return math.prod(self.shape) if self.count is None else self.count
 
 
 @dataclass
@@ -184,6 +191,7 @@ class _ShapeUnpickler(pickle._Unpickler):
 
     def __init__(self, fh):
         super().__init__(fh if isinstance(fh, _Budget) else _Budget(fh))
+        self.storages: dict[str, tuple[str, int]] = {}  # {key: (type, how many values)}
 
     def find_class(self, module, name):
         if (module, name) in _CALLS:
@@ -197,7 +205,10 @@ class _ShapeUnpickler(pickle._Unpickler):
     def persistent_load(self, pid):
         if not isinstance(pid, tuple) or len(pid) < 3 or not isinstance(pid[2], (str, int)):
             raise ValueError("a tensor has no storage")
-        return _Storage(pid[1].dtype if isinstance(pid[1], _Storage) else "unknown", str(pid[2]))
+        dtype = pid[1].dtype if isinstance(pid[1], _Storage) else "unknown"
+        if len(pid) > 4 and _is_count(pid[4]):
+            self.storages[str(pid[2])] = (dtype, pid[4])
+        return _Storage(dtype, str(pid[2]))
 
     def get_extension(self, _code):
         raise ValueError("it uses pickle extensions")
@@ -279,7 +290,10 @@ def _torch_payload(source: Any, depth: int = 0) -> tuple[Any, dict[str, str]]:
     if not zipfile.is_zipfile(source):
         if isinstance(source, Path):
             with source.open("rb") as fh:
-                return _torch_legacy(fh), {}
+                return _torch_payload(fh, depth)
+        source.seek(0)
+        if source.read(4) == b"PK\x03\x04":  # a zip lists its contents at the end
+            raise ValueError(INCOMPLETE)
         source.seek(0)
         return _torch_legacy(source), {}
     with zipfile.ZipFile(source) as archive:
@@ -305,12 +319,22 @@ def _torch_payload(source: Any, depth: int = 0) -> tuple[Any, dict[str, str]]:
 
 def _torch_legacy(fh) -> Any:
     """Files saved before PyTorch 1.6: a magic number, version and system info, then the object."""
-    fh = _Budget(fh)
-    if _ShapeUnpickler(fh).load() != 0x1950A86A20F9469CFC6C:
+    raw, budget = fh, _Budget(fh)
+    if _ShapeUnpickler(budget).load() != 0x1950A86A20F9469CFC6C:
         raise ValueError("it isn't a PyTorch file")
-    _ShapeUnpickler(fh).load()
-    _ShapeUnpickler(fh).load()
-    return _ShapeUnpickler(fh).load()
+    try:
+        _ShapeUnpickler(budget).load()
+        _ShapeUnpickler(budget).load()
+        unpickler = _ShapeUnpickler(budget)
+        saved = unpickler.load()
+        keys = _ShapeUnpickler(budget).load()  # after it, each storage: its length, then its values
+    except EOFError as exc:
+        raise ValueError(INCOMPLETE) from exc
+    sizes = [unpickler.storages.get(k, ("", 0)) for k in keys if isinstance(k, str)]
+    needed = raw.tell() + sum(8 + n * _WIDTH.get(dtype, 0) for dtype, n in sizes)
+    if raw.seek(0, 2) < needed:
+        raise ValueError(INCOMPLETE)
+    return saved
 
 
 def _plain_tree(raw: Any) -> Any:
@@ -336,11 +360,80 @@ def _plain_tree(raw: Any) -> Any:
 def _state_tensors(raw: Any) -> list[Tensor]:
     from .artifacts import _unwrap_state_dict
 
+    whole = False  # saved with torch.save(model), not model.state_dict()
     if isinstance(raw, _Inert):
-        raw = raw.state
+        whole = True
+        raw = _parameters(raw) if "_modules" in raw.state else raw.state
+    elif isinstance(raw, dict):
+        modules = {k for k, v in raw.items() if isinstance(v, _Inert) and "_modules" in v.state}
+        if modules:
+            whole = True
+            raw = {k: _parameters(v) if k in modules else v for k, v in raw.items()}
     raw = _plain_tree(raw)
     found = _unwrap_state_dict(raw, is_tensor=lambda v: isinstance(v, _TensorRef))
+    if whole and not found:
+        raise ValueError("it is a whole saved model and its weights can't be read; save model.state_dict() instead")
     return [Tensor(k, v.dtype, v.shape, v.key) for k, v in found.items()]
+
+
+def _parameters(module: _Inert) -> dict[str, _TensorRef]:
+    """The parameters of a whole saved module, under the names its state_dict would use."""
+    found: dict[str, _TensorRef] = {}
+    left = 100_000
+
+    def walk(obj: _Inert, prefix: str, depth: int) -> None:
+        nonlocal left
+        own, children = obj.state.get("_parameters"), obj.state.get("_modules")
+        own = own if isinstance(own, dict) else {}
+        children = children if isinstance(children, dict) else {}
+        left -= len(own) + len(children) + 1
+        if left < 0 or depth > 50:
+            raise ValueError("it has too many modules")
+        found.update({f"{prefix}{k}": v for k, v in own.items() if isinstance(v, _TensorRef)})
+        for key, child in children.items():
+            if isinstance(child, _Inert):
+                walk(child, f"{prefix}{key}.", depth + 1)
+
+    walk(module, "", 0)
+    return found
+
+
+def _dropped_copies(raw: Any, tensors: list[Tensor]) -> int:
+    """Count an averaged (EMA) copy saved beside the model, which is left out when the model is read."""
+    if not isinstance(raw, dict) or not any(isinstance(raw.get(k), dict) for k in ("state_dict", "model_state_dict", "model")):
+        return 0
+    shapes = {t.name: t.shape for t in tensors}
+    for key in ("ema", "ema_model", "model_ema", "ema_state_dict"):
+        copy = raw.get(key)
+        refs = {str(k): v for k, v in copy.items() if isinstance(v, _TensorRef)} if isinstance(copy, dict) else {}
+        if refs and all(shapes.get(k) == v.shape for k, v in refs.items()):
+            own = [Tensor(k, v.dtype, v.shape, v.key) for k, v in refs.items() if not (BUFFER.search(k) or STATISTIC.search(k))]
+            return sum(t.size for t in _once(own) if t.dtype not in ("bool", "int64", "int32", "int16"))
+    return 0
+
+
+def _once(tensors: list[Tensor]) -> list[Tensor]:
+    """Each stored tensor once, however many names it has."""
+    first: dict[Any, Tensor] = {}
+    for t in tensors:
+        first.setdefault(t.shared if t.shared is not None else (t.name,), t)
+    return list(first.values())
+
+
+def _without_repeats(tensors: list[Tensor]) -> list[Tensor]:
+    """Leave out a module saved under a second name. A single tied weight stays, as it is a layer of its own."""
+    first: dict[Any, str] = {}
+    pair: dict[str, tuple] = {}  # {second name: (where it sits, where the first one sits)}
+    for t in tensors:
+        if t.shared is None or first.setdefault(t.shared, t.name) == t.name:
+            continue
+        a, b = t.name.split("."), first[t.shared].split(".")
+        while a and b and a[-1] == b[-1]:
+            a.pop()
+            b.pop()
+        pair[t.name] = (tuple(a), tuple(b))
+    times = Counter(pair.values())
+    return [t for t in tensors if times[pair.get(t.name)] < 2]
 
 
 def _training_steps(raw: Any) -> tuple[int, str] | None:
@@ -348,13 +441,65 @@ def _training_steps(raw: Any) -> tuple[int, str] | None:
         return None
     for key, unit in STEP_KEYS.items():
         value = raw.get(key)
-        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        if _is_count(value):
             return value, unit
     return None
 
 
 def _module_name(obj: _Inert) -> str:
     return obj.path.rsplit(".", 1)[-1]
+
+
+# An activation written as a plain function call, such as torch.relu(x).
+_CALLED = re.compile(r"(?<![\w.])(?:torch|__torch__\.torch\.nn\.functional)\.(\w+?)_?\(")
+# Steps after which a value's length may no longer be that of the layer that made it.
+_RESIZING = re.compile(r"(?<![\w.])(?:torch|ops\.prim|__torch__[\w.]*)\.(matmul|mm|bmm|linear|einsum|_?convolution|cat|concat|stack|split|chunk|unbind"
+                       r"|sum|mean|amax|amin|max|min|argmax|argmin|topk|gather|index_select|reshape|view|flatten|squeeze|permute|transpose)\w*\(")
+
+
+def _called(line: str) -> list[tuple[str, str, str | None]]:
+    """Each activation called on a line: its name, its argument and the module that argument comes from, if it says."""
+    found = []
+    for match in _CALLED.finditer(line) if len(line) <= 2000 else ():  # a real line is short
+        name = ACTIVATIONS.get(match.group(1).replace("_", ""))
+        if name is None:
+            continue
+        depth, end = 1, match.end()
+        while depth and end < len(line):
+            depth += {"(": 1, ")": -1}.get(line[end], 0)
+            end += 1
+        argument = line[match.end() : end - 1]
+        inner = re.search(r"(?<!\w)(\w+)\)?\.forward\(", argument)
+        found.append((name, argument, inner and inner.group(1)))
+    return found[::-1] if len(found) > 1 and found[1][1] in found[0][1] else found  # nested: inner runs first
+
+
+def _forward(text: str) -> tuple[str, list[str]] | None:
+    """A module's forward, if it is straight-line code: what it returns and its lines."""
+    match = re.search(r"  def forward\([^)]*?\) -> ([^:]+):\n(.*?)(?=\n  def |\Z)", text, re.S)
+    if not match or len(match.group(2)) > 200_000 or re.search(r"^\s+(if|for|while|with)\b", match.group(2), re.M):
+        return None
+    return match.group(1), [x.strip() for x in re.sub(r"\n {6,}", " ", match.group(2)).splitlines()]
+
+
+def _script_activations(text: str) -> dict[str | None, list[dict[str, Any]]]:
+    """Activations a module calls itself, listed after the child that runs before each one."""
+    found: dict[str | None, list[dict[str, Any]]] = {}
+    modules: dict[str, str] = {}
+    last = None
+    for line in (_forward(text) or ("", []))[1]:
+        module = re.fullmatch(r'(\w+) = (?:self\.(\w+)|getattr\(self, "([^"]+)"\))', line)
+        if module:
+            modules[module.group(1)] = module.group(2) or module.group(3)
+            continue
+        for name, _, inner in _called(line):
+            after = found.setdefault(modules.get(inner, inner) if inner else last, [])
+            if len(after) < 50:
+                after.append({"op": name})
+        calls = re.findall(r"(?<!\w)(\w+)\)?\.forward\(", line)
+        if calls:
+            last = modules.get(calls[0], calls[0])  # the outermost call runs last
+    return found
 
 
 def _script_parts(root: _Inert, code: dict[str, str]) -> tuple[list[Tensor], list[Part], str | None]:
@@ -367,6 +512,7 @@ def _script_parts(root: _Inert, code: dict[str, str]) -> tuple[list[Tensor], lis
         for m, after in zip(starts, [*(n.start() for n in starts[1:]), len(text)]):
             classes.setdefault(f"{module}.{m.group(1)}", text[m.start() : after])
     visits = 0
+    activations: dict[str, dict[str | None, list[dict[str, Any]]]] = {}  # {class path: its own calls}
 
     def source(obj: _Inert) -> str:
         return classes.get(obj.path, "")
@@ -401,9 +547,14 @@ def _script_parts(root: _Inert, code: dict[str, str]) -> tuple[list[Tensor], lis
         activation = ACTIVATIONS.get(_module_name(obj).lower())
         if activation:
             layers.append({"op": activation})
+        if not (activation or depth < 0) and obj.path not in activations:
+            activations[obj.path] = _script_activations(source(obj))
+        called = {} if activation or depth < 0 else activations[obj.path]
+        layers += [dict(x) for x in called.get(None, [])]
         for key, value in obj.state.items():
             if isinstance(value, _Inert):
                 layers += walk(value, f"{prefix}{key}.", depth + 1)
+                layers += [dict(x) for x in called.get(key, [])]
         return layers
 
     children = {k: v for k, v in root.state.items() if isinstance(v, _Inert)}
@@ -415,7 +566,7 @@ def _script_parts(root: _Inert, code: dict[str, str]) -> tuple[list[Tensor], lis
     direct = _Inert()
     direct.path = root.path
     direct.state = {k: v for k, v in root.state.items() if isinstance(v, _TensorRef)}
-    loose = walk(direct, "", 0)
+    loose = walk(direct, "", -1)
     output = _script_flow(source(root), set(children), parts)
     if loose:
         name = "network" if not parts else "other"
@@ -427,16 +578,20 @@ def _script_parts(root: _Inert, code: dict[str, str]) -> tuple[list[Tensor], lis
 
 def _script_flow(text: str, children: set[str], parts: list[Part]) -> str | None:
     """Fill in what feeds each part from straight-line code, and return the part that gives the output."""
-    match = re.search(r"  def forward\([^)]*?\) -> [^:]+:\n(.*?)(?=\n  def |\Z)", text, re.S)
-    if not match or len(match.group(1)) > 200_000 or re.search(r"^\s+(if|for|while|with)\b", match.group(1), re.M):
+    forward = _forward(text)
+    if forward is None:
         return None
+    returns, lines = forward
     args = re.findall(r"(\w+): (?!__torch__)", re.search(r"def forward\((.*?)\) ->", text, re.S).group(1))
     known = {p.id for p in parts}
     modules: dict[str, str] = {}
     flows: dict[str, set[str]] = {a: {"input" if len(args) == 1 else a} for a in args}
     feeds: dict[str, set[str]] = {}
+    resized: set[str] = set()  # values that may not be as long as their part's output
+    changed = False
 
     def sources(expr: str) -> set[str]:
+        nonlocal changed
         while True:  # innermost calls first, so nested parts resolve before the ones around them
             call = re.search(r"\(?(?<!\w)(?:self\.)?(\w+)\)?\.forward\(([^()]*)\)", expr)
             if call is None:
@@ -454,35 +609,66 @@ def _script_flow(text: str, children: set[str], parts: list[Part]) -> str | None
         nested = re.sub(r"(?<!forward)\(([^()]*)\)", lambda m: " " + m.group(1) + " ", flat)
         if nested != expr and ".forward(" in nested:
             return sources(nested)
-        return set().union(*(flows.get(w, set()) for w in re.findall(r"\w+", expr)), set())
+        words = re.findall(r"\w+", expr)
+        found = set().union(*(flows.get(w, set()) for w in words), set())
+        plain = re.sub(r"torch\.mean\((\w+), \[-1\], True\)", r"\1", expr)  # keeps one value per row
+        changed = bool(_RESIZING.search(plain)) or any(w in resized for w in words) or (
+            len(found & known) > 1 and bool(set(re.findall(r"torch\.(\w+)\(", plain)) - {"add", "sub"}))
+        return found
 
-    lines = re.sub(r"\n {6,}", " ", match.group(1)).splitlines()
     result: set[str] = set()
-    for line in (x.strip() for x in lines):
+    after: list[tuple[str, str]] = []  # activations applied to one part's output
+    for line in lines:
         module = re.fullmatch(r'(\w+) = (?:self\.(\w+)|getattr\(self, "([^"]+)"\))', line)
         if module and (module.group(2) or module.group(3)) in children:
             modules[module.group(1)] = module.group(2) or module.group(3)
-        elif line.startswith("return "):
-            result = sources(line[7:])
-        elif " = " in line:
-            names, expr = line.split(" = ", 1)
+        elif line.startswith("return ") or " = " in line:
+            names, expr = ("", line[7:]) if line.startswith("return ") else line.split(" = ", 1)
             found = sources(expr)
+            for activation, argument, inner in _called(expr):
+                of = {modules.get(inner, inner)} if inner else set().union(*(flows.get(w, set()) for w in re.findall(r"\w+", argument)), set())
+                if len(of) == 1 and of <= known:
+                    after.append((next(iter(of)), activation))
             for name in re.findall(r"\w+", names):
                 flows[name] = found
+                if changed:
+                    resized.add(name)
+                else:
+                    resized.discard(name)
+            if line.startswith("return "):
+                result = found
+    for name, activation in after:
+        next(p for p in parts if p.id == name).layers.append({"op": activation})
     if set(feeds) != known or any(not f for f in feeds.values()):
         return None
     for part in parts:
         part.inputs = sorted(feeds[part.id], key=lambda s: (s in known, s))
-    return next(iter(result)) if len(result) == 1 and result <= known else None
+    if changed or not result or not result <= known:
+        return None
+    if len(result) == 1:
+        return next(iter(result))
+    # Branches that are only added and subtracted, such as a value and advantages: the widest gives the length.
+    ends = {p.id: next((x for x in reversed(p.layers) if "out" in x), {}) for p in parts if p.id in result}
+    widths = {x.get("out") for x in ends.values()} - {1}
+    if returns.strip() != "Tensor" or len(widths) != 1 or any(x.get("op") != "Linear" for x in ends.values()):
+        return None
+    return sorted(k for k, x in ends.items() if x["out"] != 1)[0]
 
 
 # --- layers from tensor names --------------------------------------------------------------
+
+
+def _odd_conv3d(s: tuple[int, ...]) -> bool:
+    """A cubic kernel that isn't last, as spconv stores it. PyTorch's Conv3d keeps the kernel last."""
+    return not s[2] == s[3] == s[4] and any(s[i] == s[i + 1] == s[i + 2] <= 11 for i in (0, 1))
 
 
 def _layers(tensors: Iterable[Tensor], label: str = "") -> list[dict[str, Any]]:
     """Turn tensors that share a name prefix, such as x.weight and x.bias, into layers."""
     groups: dict[str, dict[str, Tensor]] = {}
     for t in tensors:
+        if not t.size:  # a placeholder such as _dummy_variable holds nothing
+            continue
         owner, _, leaf = t.name.rpartition(".")
         groups.setdefault(owner, {})[leaf] = t
     layers = []
@@ -505,6 +691,19 @@ def _layers(tensors: Iterable[Tensor], label: str = "") -> list[dict[str, Any]]:
                 layer["directions"] = 2
             layers.append({**layer, "parameters": size})
             continue
+        if weight is not None and weight.packed:  # quantized, and its file doesn't say its sizes
+            layers.append({"op": "Linear", **({} if weight.packed == "unknown" else {"parameters": size})})
+            continue
+        a, b = own.get("lora_A"), own.get("lora_B")
+        if a and b and len(a.shape) >= 2 and len(b.shape) >= 2 and a.shape[0] == b.shape[1]:
+            pair = {k: own.pop(k) for k in ("lora_A", "lora_B", "lora_magnitude_vector") if k in own}
+            layer = {"op": "LoRA", "name": owner or label, "in": a.shape[1], "out": b.shape[0], "rank": a.shape[0]}
+            if len(a.shape) > 2:
+                layer["kernel"] = list(a.shape[2:])
+            layers.append({**layer, "parameters": sum(t.size for t in pair.values())})
+            if not own:
+                continue
+            size = sum(t.size for t in own.values())
         if weight is None:
             layers += [{"op": "Weights", "name": leaf or t.name, "shape": list(t.shape), "parameters": t.size} for leaf, t in own.items()]
             continue
@@ -513,6 +712,9 @@ def _layers(tensors: Iterable[Tensor], label: str = "") -> list[dict[str, Any]]:
             if "bias" not in own and ("embed" in short or short in ("wte", "wpe")):
                 op, n_out, n_in = "Embedding", weight.shape[1], weight.shape[0]
             layer = {"op": op, "in": n_in, "out": n_out}
+        elif len(weight.shape) == 5 and _odd_conv3d(weight.shape):
+            # Point-cloud libraries such as spconv put the kernel first. Names and shapes can't say which it is.
+            layer = {"op": "Weights", "shape": list(weight.shape)}
         elif len(weight.shape) in (3, 4, 5):
             layer = {"op": f"Conv{len(weight.shape) - 2}d", "in": weight.shape[1], "out": weight.shape[0], "kernel": list(weight.shape[2:])}
         elif len(weight.shape) == 1:
@@ -546,13 +748,16 @@ def _without_copies(tensors: list[Tensor]) -> tuple[list[Tensor], int]:
                 member[t.name] = prefix
                 break
     copies = {name for name, prefix in member.items() if groups[prefix]}
-    return [t for t in tensors if t.name not in copies], sum(t.size for t in tensors if t.name in copies)
+    return [t for t in tensors if t.name not in copies], sum(t.size for t in _once([t for t in tensors if t.name in copies]))
 
 
 def _split_names(names: Iterable[list[str]]) -> set[str]:
     """Top-level names that only hold separate networks, such as encoders.robot and encoders.human."""
     inside: dict[str, dict[str, set[str]]] = {}
     for n in names:
+        # An adapter's lora_A and lora_B belong to one layer, so they don't make its module a part of its own.
+        lora = next((i for i, piece in enumerate(n[:-1]) if piece == "base_layer" or piece.startswith("lora_")), None)
+        n = n if lora is None else [*n[:lora], n[-1]]
         if len(n) > 1:
             inside.setdefault(n[0], {}).setdefault(n[1] if len(n) > 2 else "", set()).add(".".join(n[2:-1]))
     return {
@@ -563,6 +768,7 @@ def _split_names(names: Iterable[list[str]]) -> set[str]:
 
 def _named_parts(tensors: list[Tensor]) -> list[Part]:
     """Group a plain list of tensors into parts by the first name that tells them apart."""
+    tensors = [t for t in tensors if t.size]
     rows = [([p for p in t.name.split(".")[:-1] if p != "module"] + [t.name.split(".")[-1]], t) for t in tensors]
     while len(rows) > 1 and all(len(n) > 1 for n, _ in rows) and any(len(n) > 2 for n, _ in rows) and len({n[0] for n, _ in rows}) == 1 and not any(n[1].isdigit() for n, _ in rows):
         rows = [(n[1:], t) for n, t in rows]
@@ -579,7 +785,7 @@ def _named_parts(tensors: list[Tensor]) -> list[Part]:
 
 
 def _blocks(rows: list[tuple[list[str], Tensor]], label: str = "") -> list[dict[str, Any]]:
-    """Layers in order, with runs of identical numbered blocks stored once and counted."""
+    """Layers in order, with repeats of numbered blocks, or of a pattern of them, stored once and counted."""
     out: list[dict[str, Any]] = []
     i = 0
     while i < len(rows):
@@ -589,7 +795,7 @@ def _blocks(rows: list[tuple[list[str], Tensor]], label: str = "") -> list[dict[
             j = i + 1
             while j < len(rows) and rows[j][0][:-1] == names[:-1]:
                 j += 1
-            out += _layers((Tensor(".".join(n), t.dtype, t.shape, t.shared) for n, t in rows[i:j]), label)
+            out += _layers((replace(t, name=".".join(n)) for n, t in rows[i:j]), label)
             i = j
             continue
         head, blocks = names[:at], []
@@ -599,13 +805,46 @@ def _blocks(rows: list[tuple[list[str], Tensor]], label: str = "") -> list[dict[
                 own.append((rows[i][0][at + 1 :], rows[i][1]))
                 i += 1
             blocks.append(_blocks(own))
-        for layers in blocks:
-            if out and out[-1].get("op") == "Block" and out[-1]["layers"] == layers:
+        for layers in _patterns(blocks):
+            if isinstance(layers, dict):
+                out.append(layers)
+            elif out and out[-1].get("op") == "Block" and out[-1]["layers"] == layers:
                 out[-1]["count"] += 1
                 out[-1]["parameters"] += _count(layers)
             else:
                 out.append({"op": "Block", "count": 1, "layers": layers, "parameters": _count(layers)})
     return [x for b in out for x in (b["layers"] if b.get("op") == "Block" and b["count"] == 1 else [b])]
+
+
+def _patterns(blocks: list[list[dict[str, Any]]]) -> Iterable[list[dict[str, Any]] | dict[str, Any]]:
+    """Blocks one by one, except where two or more different ones repeat in turn, such as A B A B."""
+    i = 0
+    while i < len(blocks):
+        best = (1, 1)  # pattern length, repeats
+        if blocks[i + 1 : i + 2] != blocks[i : i + 1]:
+            for p in range(2, 9):
+                k = 1
+                while blocks[i + k * p : i + (k + 1) * p] == blocks[i : i + p]:
+                    k += 1
+                if k > 1 and p * k > best[0] * best[1]:
+                    best = (p, k)
+        p, k = best
+        if k == 1:
+            yield blocks[i]
+        else:
+            layers = [x for block in blocks[i : i + p] for x in block]
+            yield {"op": "Block", "count": k, "layers": layers, "parameters": k * _count(layers)}
+        i += p * k
+
+
+def _drop_partial_sums(layers: list[dict[str, Any]]) -> bool:
+    """Say whether a layer's size is unknown, and take the sum off any block that holds one."""
+    unknown = False
+    for x in layers:
+        if "layers" in x and _drop_partial_sums(x["layers"]):
+            x.pop("parameters", None)
+        unknown |= "parameters" not in x and x["op"] not in ACTIVATIONS.values()
+    return unknown
 
 
 def _count(layers: list[dict[str, Any]]) -> int:
@@ -616,56 +855,420 @@ def _count(layers: list[dict[str, Any]]) -> int:
 
 _SAFE_TYPES = {
     "F64": "float64", "F32": "float32", "F16": "float16", "BF16": "bfloat16", "I64": "int64", "I32": "int32",
-    "I16": "int16", "I8": "int8", "U8": "uint8", "BOOL": "bool",
+    "I16": "int16", "I8": "int8", "U8": "uint8", "BOOL": "bool", "F8_E4M3": "float8_e4m3fn", "F8_E5M2": "float8_e5m2",
+}
+_WIDTH = {
+    "float64": 8, "int64": 8, "u64": 8, "c64": 8, "float32": 4, "int32": 4, "u32": 4, "float16": 2, "bfloat16": 2, "int16": 2,
+    "u16": 2, "int8": 1, "uint8": 1, "bool": 1, "float8_e4m3fn": 1, "float8_e5m2": 1,
 }
 
 
-def _safetensors(path: Path) -> list[Tensor]:
+def _header(path: Path) -> tuple[dict[str, Any], int]:
+    """The index of a safetensors file, and where its data starts."""
     with path.open("rb") as fh:
         size = path.stat().st_size
         start = fh.read(8)
         length = struct.unpack("<Q", start)[0] if len(start) == 8 else 0
+        if size > 8 and size - 8 < length <= MAX_INDEX and fh.read(1) == b"{":
+            raise ValueError(INCOMPLETE)
         if not 2 <= length <= min(size - 8, MAX_INDEX):
             raise ValueError("its index is missing or damaged")
         header = json.loads(fh.read(length))
     if not isinstance(header, dict):
         raise ValueError("its index is damaged")
+    return header, 8 + length
+
+
+def _safetensors(path: Path) -> list[Tensor]:
+    header, start = _header(path)
     header.pop("__metadata__", None)
-    found = []
+    found, spans = [], []
     for name, info in header.items():
         shape = _shape(info["shape"])
-        found.append(Tensor(name, _SAFE_TYPES.get(info["dtype"], info["dtype"].lower()), shape))
+        dtype = _SAFE_TYPES.get(info["dtype"], info["dtype"].lower())
+        a, b = info["data_offsets"]
+        if not (_is_count(a) and _is_count(b) and a <= b) or (dtype in _WIDTH and b - a != math.prod(shape) * _WIDTH[dtype]):
+            raise ValueError("its index is damaged: a tensor's size doesn't match its shape")
+        spans.append((a, b))
+        found.append(Tensor(name, dtype, shape, at=(path, start + a, start + b)))
+    spans.sort()
+    if any(before[1] > after[0] for before, after in zip(spans, spans[1:])):
+        raise ValueError("its index is damaged: tensors overlap")
+    end, size = start + max((b for _, b in spans), default=0), path.stat().st_size
+    if end != size:
+        raise ValueError(INCOMPLETE if end > size else "it is damaged: it is longer than its index says")
     return found
+
+
+# --- quantized weights and adapters ----------------------------------------------------------------
+# Quantized weights are stored packed, beside helpers such as scales. Only real parameters are counted.
+
+
+def _json(text: Any) -> dict[str, Any]:
+    try:
+        got = json.loads(text) if isinstance(text, (str, bytes)) else {}
+    except (ValueError, RecursionError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _beside(folder: Path, name: str) -> dict[str, Any]:
+    """A small JSON file next to the model, or {} if there is none that can be read."""
+    path = folder / name
+    try:
+        if not path.is_file() or path.stat().st_size > 10_000_000:
+            return {}
+        return _json(path.read_bytes())
+    except OSError:
+        return {}
+
+
+def _small(t: Tensor | None, limit: int) -> bytes | None:
+    """The data of a tiny metadata tensor. Weights are never read."""
+    if t is None or t.at is None or t.at[2] - t.at[1] > limit:
+        return None
+    path, start, end = t.at
+    with path.open("rb") as fh:
+        fh.seek(start)
+        return fh.read(end - start)
+
+
+def _settings(folder: Path, metadata: dict[str, Any]) -> tuple[str, int | None]:
+    """(quantization method, bit width) as config.json, quantize_config.json or the file's metadata state them."""
+    q = _beside(folder, "config.json").get("quantization_config")
+    for other in (_beside(folder, "quantize_config.json"), _json(metadata.get("quantization_config")), metadata):
+        q = q if isinstance(q, dict) and q else other
+    method = q.get("quant_method")
+    bits = next((q[k] for k in ("bits", "w_bit", "num_bits") if k in q), None)
+    groups = q.get("config_groups")
+    if isinstance(groups, dict):  # compressed-tensors
+        found = {str(w.get("num_bits")) for g in groups.values() if isinstance(g, dict) and isinstance(w := g.get("weights"), dict)}
+        bits = next(iter(found)) if len(found) == 1 else None
+    if q.get("dynamic"):  # some layers have their own settings
+        bits = None
+    bits = int(bits) if str(bits) in ("1", "2", "3", "4", "5", "6", "7", "8") else None
+    return method if isinstance(method, str) and len(method) < 40 else "", bits
+
+
+_METHODS = {"gptq": "GPTQ", "awq": "AWQ", "compressed-tensors": "compressed-tensors", "fp8": "FP8"}
+
+
+def _packed_linear(t: Tensor, scales: Tensor | None, index: Tensor | None, stated: int | None) -> tuple[str, tuple | None, int]:
+    """(layout, (out, in), bits) of a GPTQ or AWQ weight, with shape None where the shapes allow more than one."""
+    if len(t.shape) != 2:
+        return "", None, 0
+    q0, q1 = t.shape
+    s = scales.shape if scales is not None and len(scales.shape) == 2 else None
+    if index is not None:  # GPTQ keeps one group number per input
+        n = index.size
+        bits = 32 * q0 // n if n and 32 * q0 % n == 0 else 0
+        return ("GPTQ", (q1, n), bits) if bits in range(2, 9) else ("GPTQ", None, 0)
+    if s is None:
+        return "", None, 0
+    if q0 == s[0] and q1 != s[1]:  # AWQ, one row per output
+        n = 32 * q1 // stated if stated and 32 * q1 % stated == 0 else 0
+        return ("AWQ", (q0, n), stated) if n else ("AWQ", None, 0)
+    if q1 == s[1]:  # GPTQ, one column per output
+        n = 32 * q0 // stated if stated and 32 * q0 % stated == 0 and q0 != s[0] else 0
+        return ("GPTQ", (q1, n), stated) if n else ("GPTQ", None, 0)
+    if q1 < s[1] and 32 * q1 % s[1] == 0 and 32 * q1 // s[1] in range(2, 9):  # AWQ, one row per input
+        return "AWQ", (s[1], q0), 32 * q1 // s[1]
+    return "", None, 0
+
+
+def _unquantize(tensors: list[Tensor], folder: Path, metadata: dict[str, Any]) -> tuple[list[Tensor], str | None]:
+    """Put each quantized weight back in its true shape and type, drop the helpers, and name the method."""
+    by = {t.name: t for t in tensors}
+    inside: dict[str, list[str]] = {}  # {module: its tensors' own names}
+    for name in by:
+        owner, state, rest = name.partition(".quant_state.")
+        if state:
+            inside.setdefault(owner, []).append("quant_state." + rest)
+        else:
+            owner, _, leaf = name.rpartition(".")
+            inside.setdefault(owner, []).append(leaf)
+    method, stated = _settings(folder, metadata)
+    swap: dict[str, Tensor] = {}
+    drop: set[str] = set()
+    found: set[tuple[str, str]] = set()  # (method, bit width, or "" if it can't be known)
+
+    def sized(t: Tensor, name: str, shape: tuple | None, dtype: str) -> Tensor:
+        if shape is None:
+            return Tensor(name, dtype, (), t.shared, count=1, packed="unknown")
+        return Tensor(name, dtype, _shape(shape), t.shared)
+
+    for name, t in by.items():
+        owner, _, leaf = name.rpartition(".")
+        pre = owner + "." if owner else ""
+        siblings, own, helpers = inside.get(owner, []), inside.get(name, []), []
+        if leaf == "qweight":
+            layout, shape, bits = _packed_linear(t, by.get(pre + "scales"), by.get(pre + "g_idx"), stated)
+            swap[name] = sized(t, pre + "weight", shape, f"int{bits}" if shape else "packed")
+            found.add((_METHODS.get(method, layout or "Packed"), f"{bits}-bit" if shape else ""))
+            helpers = ["scales", "qzeros", "g_idx"]
+        elif leaf == "weight" and t.dtype == "uint8" and len(t.shape) == 2 and t.shape[1] == 1 and any(
+            x in ("absmax", "quant_map") or x.startswith("quant_state.") for x in own
+        ):  # bitsandbytes packs two 4-bit values in each byte
+            state = next((x for x in own if x.startswith("quant_state.")), "")
+            kind = state.rsplit("__", 1)[-1] if state.endswith(("__nf4", "__fp4")) else ""
+            dtype, n = kind or "int4", t.shape[0]
+            stored = _json(_small(by.get(f"{name}.{state}"), 4096)).get("shape")
+            shape = tuple(stored) if isinstance(stored, list) and len(stored) >= 2 and all(_is_count(x) for x in stored) else None
+            if shape is None or math.prod(shape) not in (2 * n, 2 * n - 1):
+                bias = by.get(pre + "bias")
+                out = bias.size if bias is not None else 0
+                shape = next(((out, total // out) for total in (2 * n, 2 * n - 1) if out > 1 and total % out == 0), None)
+            swap[name] = sized(t, name, shape, dtype) if shape else Tensor(name, dtype, (), t.shared, count=2 * n, packed="unsized")
+            found.add(("bitsandbytes", "4-bit" + (f" {kind.upper()}" if kind else "")))
+            drop.update(f"{name}.{x}" for x in own)
+        elif leaf == "weight" and t.dtype == "int8" and ("SCB" in siblings or "SCB" in own):
+            found.add(("bitsandbytes", "8-bit"))
+            drop.update((pre + "SCB", pre + "weight_format", name + ".SCB"))
+        elif leaf == "weight" and (t.dtype == "int8" or t.dtype.startswith("float8")) and (
+            "weight_scale" in siblings or "weight_scale_inv" in siblings
+        ):
+            bits = stated if stated and stated < 8 else 8
+            if t.dtype == "int8" and bits < 8:
+                swap[name] = replace(t, dtype=f"int{bits}")
+            found.add(("FP8", "") if t.dtype.startswith("float8") else (_METHODS.get(method, "Quantized"), f"{bits}-bit"))
+            helpers = ["weight_scale", "weight_scale_inv", "weight_zero_point", "input_scale", "input_zero_point", "output_scale", "output_zero_point"]
+        elif leaf == "weight_packed":  # compressed-tensors packs values into int32 and notes the true shape
+            data = _small(by.get(pre + "weight_shape"), 64)
+            true = struct.unpack(f"<{len(data) // 8}q", data) if data and len(data) % 8 == 0 else ()
+            shape, bits = None, 0
+            if true and all(0 < x < 10**12 for x in true) and t.dtype == "int32" and true[:-1] == t.shape[:-1]:
+                fits = [b for b in ([stated] if stated else range(1, 9)) if -(-true[-1] * b // 32) == t.shape[-1]]
+                shape, bits = (true, fits[0]) if len(fits) == 1 else (None, 0)
+            swap[name] = sized(t, pre + "weight", shape, f"int{bits}" if shape else "packed")
+            found.add((_METHODS.get(method, "Packed"), f"{bits}-bit" if shape else ""))
+            helpers = ["weight_shape", "weight_scale", "weight_global_scale", "weight_zero_point", "weight_codebook", "input_scale", "input_zero_point"]
+        elif leaf in ("_weight_qdata", "_weight_packed_weights", "_weight_qdata_and_metadata"):  # torchao
+            info = _json(metadata.get(pre + "weight"))
+            cls, data = str(info.get("_type")), info.get("_data")
+            true = data.get("shape") if isinstance(data, dict) else None
+            bits = "FP8" if cls.startswith("Float8") else "4-bit" if cls.startswith(("Int4", "NF4")) else "8-bit" if cls.startswith("Int8") else ""
+            shape = None
+            if isinstance(true, list) and true:
+                shape = tuple(true)
+            elif cls in ("Int8Tensor", "Float8Tensor"):
+                shape = t.shape
+            elif cls == "Int4Tensor" and t.dtype == "uint8" and t.shape:
+                shape = (*t.shape[:-1], t.shape[-1] * 2)
+            shape = shape if bits else None
+            dtype = {"4-bit": "int4", "8-bit": "int8", "FP8": "float8"}.get(bits, "packed")
+            swap[name] = sized(t, pre + "weight", shape, dtype)
+            found.add(("torchao", bits if shape else ""))
+            drop.update(pre + x for x in siblings if x.startswith("_weight_") and x != leaf)
+        drop.update(pre + x for x in helpers)
+    if not found:
+        return tensors, None
+    unknown = sorted({label for label, bits in found if not bits and label != "FP8"})
+    if unknown:
+        text = f"{', '.join(unknown)}, bit width unknown, so parameters aren't counted (config.json beside the file may say)"
+    else:
+        text = ", ".join(sorted(f"{label} {bits}".strip() for label, bits in found))
+    return [swap.get(t.name, t) for t in tensors if t.name not in drop], text
+
+
+_LORA = re.compile(r"(.+)\.(lora_(?:A|B|embedding_A|embedding_B|magnitude_vector))(?:\.(?!weight$)([^.]+))?(?:\.weight)?")
+
+
+def _adapter(tensors: list[Tensor], folder: Path) -> tuple[list[Tensor], str | None]:
+    """Give each LoRA pair one owner, so that it makes one layer, and describe the adapter."""
+    if not any(_LORA.fullmatch(t.name) for t in tensors):
+        return tensors, None
+    out, ranks = [], set()
+    for t in tensors:
+        name = t.name.removeprefix("base_model.model.")
+        m = _LORA.fullmatch(name)
+        if m:
+            owner, leaf, adapter = m.groups()
+            leaf = leaf.replace("embedding_", "")
+            name = f"{owner}{'' if adapter in (None, 'default') else '@' + adapter}.{leaf}"
+            if leaf == "lora_A" and t.shape:
+                ranks.add(t.shape[0])
+        out.append(replace(t, name=name))
+    text = "LoRA"
+    if ranks:
+        text += f", rank {min(ranks)}" if len(ranks) == 1 else f", ranks {min(ranks)} to {max(ranks)}"
+    base = _beside(folder, "adapter_config.json").get("base_model_name_or_path")
+    if isinstance(base, str) and base:
+        text += f", for {base[:200]}"
+    return out, text
 
 
 # --- ONNX --------------------------------------------------------------------------------------
 
 
-def _onnx(path: Path) -> tuple[list[Tensor], list[Part], str | None, dict[str, int | None]]:
+# Names exporters make up for constants. Weights they rewrote have them too.
+_MADE_UP = re.compile(r"onnx::|/|val_\d|ortshared")
+# Operators whose listed inputs are stored weights even when their numbers are whole.
+_QUANTIZED = {"DequantizeLinear": (0,), "MatMulInteger": (0, 1), "ConvInteger": (1,), "QLinearConv": (3, 8),
+              "QLinearMatMul": (3,), "DynamicQuantizeLSTM": (1, 2, 3)}
+_BYTES = {"float": 4, "double": 8, "float16": 2, "bfloat16": 2, "int64": 8, "uint64": 8, "int32": 4, "uint32": 4,
+          "int16": 2, "uint16": 2, "int8": 1, "uint8": 1, "bool": 1, "int4": 0.5, "uint4": 0.5}
+
+
+def _onnx_nodes(model) -> tuple[list[tuple[Any, list[str], list[str], list[str]]], list[tuple[str, Any]]]:
+    """Every node, with local functions and subgraphs opened up, and every constant tensor.
+
+    Each node comes as (node, inputs, outputs, what its subgraphs give back), with names made unique.
+    """
+    functions = {(f.domain, f.name): f for f in model.functions}
+    nodes: list = []
+    constants: list = []
+    seen: set[str] = set()
+    visits = 0
+
+    def define(name: str, names) -> str:
+        new = name
+        while new in seen:
+            new = f"{new}#{len(seen)}"
+        seen.add(new)
+        names[name] = new
+        return new
+
+    def walk(body, names, depth):
+        nonlocal visits
+        if depth > 30:
+            raise ValueError("it is nested too deeply")
+        for node in body:
+            inputs = [names.get(i, i) for i in node.input]
+            visits += 1 + len(node.input) + len(node.output)
+            if visits > 5_000_000:  # a few functions calling each other can ask for any number of steps
+                raise ValueError("it has too many steps")
+            function = functions.get((node.domain, node.op_type))
+            if function is not None:
+                local: dict[str, str] = {}
+                for formal, actual in zip(function.input, inputs):
+                    local[formal] = actual
+                for x in function.node:
+                    for out in x.output:
+                        define(out, local)
+                walk(function.node, local, depth + 1)
+                for formal, out in zip(function.output, node.output):
+                    nodes.append((None, [local.get(formal, formal)], [names.get(out, out)], []))
+                continue
+            gives: list[str] = []
+            for a in node.attribute:
+                for graph in [a.g] if a.HasField("g") else a.graphs:
+                    local = ChainMap({}, names)
+                    for t in graph.initializer:
+                        constants.append((define(t.name, local), t))
+                    for x in graph.node:
+                        for out in x.output:
+                            define(out, local)
+                    walk(graph.node, local, depth + 1)
+                    gives += [local.get(o.name, o.name) for o in graph.output]
+            outputs = [names.get(o, o) for o in node.output]
+            if node.op_type == "Constant" and outputs:
+                constants.extend((outputs[0], a.t) for a in node.attribute if a.name == "value")
+            nodes.append((node, inputs, outputs, gives))
+
+    graph = model.graph
+    for name in [t.name for t in graph.initializer] + [v.name for v in graph.input] + [o for n in graph.node for o in n.output]:
+        seen.add(name)
+    constants.extend((t.name, t) for t in graph.initializer)
+    walk(graph.node, {}, 0)
+    return nodes, constants
+
+
+def _external_files(path: Path, constants: list[tuple[str, Any]]) -> set[Path]:
+    """The files holding weights outside the model file. They must be beside it, and whole."""
+    from onnx import TensorProto
+
+    folder = path.parent.resolve()
+    # The Hugging Face cache keeps every file of a model as a link into one folder.
+    linked = path.resolve().parent
+    found: dict[str, tuple[Path, int]] = {}
+    for _, proto in constants:
+        if proto.data_location != TensorProto.EXTERNAL:
+            continue
+        info = {e.key: e.value for e in proto.external_data}
+        where = info.get("location", "")
+        if where not in found:
+            relative = Path(where)
+            if not where or "\0" in where or relative.is_absolute() or ".." in relative.parts:
+                raise ValueError("it keeps weights outside its own folder, which isn't allowed")
+            try:
+                real = (folder / relative).resolve()
+                if not (real.is_relative_to(folder) or real.parent == linked):
+                    raise ValueError(f"its weights file {where!r} links outside the model's folder, which isn't allowed")
+                if not real.is_file():
+                    raise ValueError(f"it is incomplete: the weights file {where!r} is missing")
+                found[where] = real, real.stat().st_size
+            except (OSError, RuntimeError) as exc:  # RuntimeError: links that go in a circle
+                raise ValueError(f"it is incomplete: the weights file {where!r} can't be opened") from exc
+        kind = TensorProto.DataType.Name(proto.data_type).lower()
+        need = math.ceil(math.prod(_shape(list(proto.dims))) * _BYTES.get(kind, 0))
+        try:
+            start, length = int(info.get("offset") or 0), int(info.get("length") or need)
+        except ValueError as exc:
+            raise ValueError("it is damaged: a weight has a bad position in its file") from exc
+        if start < 0 or length < need or start + length > found[where][1]:
+            raise ValueError(f"it is incomplete: the weights file {where!r} is too short")
+    return {real for real, _ in found.values()}
+
+
+def _declared(model) -> tuple[set[str], set[str]]:
+    """The names PyTorch's newer exporter says are parameters, and the ones it says are not learned."""
+    learned, fixed = set(), set()
+    for p in [*model.metadata_props, *model.graph.metadata_props]:
+        if p.key.endswith("graph_signature"):
+            for kind, name in re.findall(r"\b(PARAMETER|BUFFER|CONSTANT_TENSOR)\w* target='([^'\n]{1,500})'", p.value):
+                (learned if kind == "PARAMETER" else fixed).add(name)
+    for t in model.graph.initializer:
+        for p in t.metadata_props:
+            if p.key.endswith("InputSpec.kind"):
+                (learned if p.value == "PARAMETER" else fixed).add(t.name)
+    return learned, fixed
+
+
+def _module_path(node) -> list[str]:
+    """The modules a node sits in, outermost first, from whichever way the exporter says it."""
+    for p in node.metadata_props:
+        if p.key.endswith("name_scopes"):
+            return [x for x in re.findall(r"'([^']*)'", p.value[:10_000])[:-1] if x]
+    return [p for p in node.name.split("/") if p][:-1] if node.name.startswith("/") else []
+
+
+def _onnx(path: Path) -> tuple[list[Tensor], list[Part], str | None, dict[str, int | None], set[Path], set[str]]:
     """Layers, activations and connections from an ONNX graph, without its weights where they are stored apart."""
     from onnx import TensorProto
 
     from .artifacts import load_onnx
 
-    graph = load_onnx(path, tensors=False).graph
+    model = load_onnx(path, tensors=False)
+    graph = model.graph
+    nodes, constants = _onnx_nodes(model)
+    external = _external_files(path, constants)
 
     def tensor(name, proto):
         kind = TensorProto.DataType.Name(proto.data_type).lower()
         return Tensor(name, {"float": "float32", "double": "float64"}.get(kind, kind), _shape(list(proto.dims)))
 
-    init = {t.name: tensor(t.name, t) for t in graph.initializer}
-    for node in graph.node:  # some exporters keep weights in Constant nodes
-        for a in node.attribute if node.op_type == "Constant" and node.output else ():
-            if a.name == "value" and len(a.t.dims) >= 2:
-                init[node.output[0]] = tensor(node.output[0], a.t)
+    init = {name: tensor(name, t) for name, t in constants}
+    parameters, fixed = _declared(model)
+    torch = model.producer_name == "pytorch"
     learned: dict[str, Tensor] = {}
     inputs = [v for v in graph.input if v.name not in init]
-    alias = {v.name: "input" if len(inputs) == 1 else v.name for v in inputs}
+    alias, taken = {}, set()
+    for n, v in enumerate(inputs, 1):  # exporters number the names they make up, differently in each export
+        steady = f"input {n}" if re.fullmatch(r"input(\.\d+)?|onnx::.*", v.name) else re.sub(r"\.\d+$", "", v.name)
+        alias[v.name] = "input" if len(inputs) == 1 else steady if steady not in taken else v.name
+        taken.add(alias[v.name])
     flows: dict[str, set[str]] = {v.name: {alias[v.name]} for v in inputs}
     parts: dict[str, Part] = {}
     feeds: dict[str, set[str]] = {}
     same: dict[str, tuple[str, bool]] = {}  # a copy of a weight -> (its name, whether it is turned on its side)
     last: dict[str, dict[str, Any]] = {}  # tensor -> the linear layer that made it, waiting for its bias
+    quantized: set[str] = set()
+    grouped: dict[str, dict[str, Any] | None] = {}  # group norm in steps: tensor -> its layer, once it has a weight
+    halfway: dict[str, str] = {}  # erf(x / c) and what is built on it -> x
+    divided: dict[str, str] = {}  # x / c -> x
+    stacked: dict[str, tuple[list[str], dict[str, Any]]] = {}  # recurrent output -> (its module, its layer)
+    built: dict[str, list[str]] = {}  # a tensor cut or joined from weights -> those weights
+    packed: set[str] = set()  # bit widths of weights that ONNX Runtime packed
 
     def pieces(name: str) -> list[str]:
         own = [p for p in name.split(".") if p and p != "module"]
@@ -673,92 +1276,258 @@ def _onnx(path: Path) -> tuple[list[Tensor], list[Part], str | None, dict[str, i
             own = own[1:]
         return own
 
-    split = _split_names(pieces(n) for n in init if "::" not in n)
+    def named(name: str) -> bool:
+        """Whether the name is the model's own, not one the exporter made up."""
+        if _MADE_UP.match(name):
+            return False
+        if parameters or fixed:
+            return name in parameters or "." in name
+        return torch or "." in name
+
+    def stored(name: str) -> bool:
+        """A constant that could be a learned weight, going by its name and type."""
+        t = init[name]
+        return (t.dtype in FLOATS or t.dtype.startswith("float") or name in quantized) and name not in fixed and not (
+            BUFFER.search(name) or STATISTIC.search(name) or re.search(r"(^|[._])(attn_|attention_)?mask$", name))
+
+    def is_weight(name: str, kind: str, k: int, index_flows: bool) -> bool:
+        t = init[name]
+        if not stored(name) or not t.size or (kind in ("DequantizeLinear", "QuantizeLinear") and k) or (kind == "BatchNormalization" and k > 2):
+            return False
+        if kind in ("Shape", "Size", "ConstantOfShape"):
+            return False
+        if named(name):  # what an input is shifted or divided by is a statistic
+            return not (kind in ("Sub", "Div") and k == 1 and re.search(r"(mean|std|var)$", name))
+        if name in quantized:
+            return True
+        wide = len(t.shape) >= 2
+        if kind in ("LayerNormalization", "BatchNormalization", "GroupNormalization") or (kind == "InstanceNormalization" and not torch):
+            return k in (1, 2)  # PyTorch exports write group norm with constants here, others keep weights
+        if kind in ("MatMul", "Gemm", "Conv", "ConvTranspose"):
+            return wide or (kind != "MatMul" and k == 2)
+        if kind in ("LSTM", "GRU", "RNN"):
+            return k in (1, 2, 3, 7)
+        if kind == "PRelu":
+            return k == 1
+        if kind == "Gather":
+            return k == 0 and len(t.shape) == 2 and index_flows
+        # A table added to every step, such as position embeddings. A square one is more likely a mask.
+        return kind == "Add" and len(t.shape) == 3 and t.shape[0] == 1 and min(t.shape[1:]) > 1 and t.shape[1] != t.shape[2]
+
+    split = _split_names(pieces(n) for n in init if named(n) and "::" not in n)
     halves: dict[str, tuple[str, dict[str, Any]]] = {}  # sigmoid output -> (its input, its layer)
 
-    def part_of(node, weights: list[str]) -> str:
-        for name in weights:
-            if "::" not in name and "." in name:
-                own = pieces(name)
-                if own[0] in split:
-                    return f"{own[0]}.{own[1]}"
-                return "network" if own[0].isdigit() else own[0]
-        scope = [p for p in node.name.split("/") if p][:-1]
-        return re.split(r"[.\[]", scope[0])[0] if scope else "network"
+    def top_of(path_: list[str]) -> str:
+        return re.split(r"[.\[]", path_[0])[0]
 
-    def add(node, layer, names):
+    # The legacy exporter leaves a container out of a node's scope when only its children are called.
+    owners: dict[str, set[str]] = {}
+    for node, ins, _, _ in nodes:
+        path_ = _module_path(node) if node is not None else []
+        for w in ins if path_ else ():
+            if w in init and named(w) and top_of(path_) in w.split(".")[:-1]:
+                owners.setdefault(top_of(path_), set()).add(pieces(w)[0])
+
+    def part_of(node, weights: list[str], otherwise: str = "network") -> str:
+        name = next((w for w in weights if named(w) and "." in w), None)
+        path_ = _module_path(node)
+        top = top_of(path_) if path_ else None
+        # A name outside the node's own module is a reused (tied) weight: the node's module says where it runs.
+        if name and (top is None or top in name.split(".")[:-1]):
+            own = pieces(name)
+            if own[0] in split:
+                return f"{own[0]}.{own[1]}"
+            return "network" if own[0].isdigit() else own[0]
+        if top is None:
+            return otherwise
+        if top in split and len(path_) > 1:
+            return f"{top}.{path_[1].rsplit('.', 1)[-1]}"
+        if len(owners.get(top, ())) == 1:
+            top = next(iter(owners[top]))
+        return "network" if top.isdigit() else top
+
+    def add(node, inputs, outputs, layer, names):
         name = part_of(node, names)
         part = parts.setdefault(name, Part(name))
         part.layers.append(layer)
-        into = set().union(*(flows.get(i, set()) for i in node.input), set())
+        into = set().union(*(flows.get(i, set()) for i in inputs), set())
         feeds.setdefault(name, set()).update(into - {name})
-        for out in node.output:
+        for out in outputs:
             flows[out] = {name}
         learned.update({n: init[n] for n in names})
 
-    for node in graph.node:
-        named = [(i, *same.get(i, (i, False))) for i in node.input]
-        weights = [w for _, w, _ in named if w in init]
+    def carry(inputs, outputs, gives):
+        into = set().union(*(flows.get(i, set()) for i in [*inputs, *gives]), set())
+        for out in outputs:
+            flows[out] = into
+        return into
+
+    def activation(into, name):
+        if len(into) == 1 and next(iter(into)) in parts:
+            layer = {"op": name}
+            parts[next(iter(into))].layers.append(layer)
+            return layer
+
+    def loose(node, weights):  # weights no known layer holds still get a row each
+        for w in weights:
+            if w not in learned:
+                name = part_of(node, [w], "other")
+                leaf = {"name": w.rsplit(".", 1)[-1]} if named(w) else {}
+                parts.setdefault(name, Part(name)).layers.append({"op": "Weights", **leaf, "shape": list(init[w].shape), "parameters": init[w].size})
+                learned[w] = init[w]
+
+    for node, ins, outs, gives in nodes:
+        if node is None:  # a function handing a value back
+            carry(ins, outs, gives)
+            for table in (same, last, grouped, halfway, stacked):
+                if ins[0] in table:
+                    table[outs[0]] = table[ins[0]]
+            continue
+        kind = node.op_type
+        inputs_ = [(i, *same.get(i, (i, False))) for i in ins]
         attrs = {a.name: a for a in node.attribute}
+        first = inputs_[0][1] if inputs_ else ""
+        if kind in ("Identity", "Transpose", "Cast", "DequantizeLinear") and first in init:
+            turned = inputs_[0][2]
+            perm = list(attrs["perm"].ints) if "perm" in attrs else None
+            swap = kind == "Transpose" and len(init[first].shape) == 2 and perm in (None, [1, 0])
+            same[outs[0]] = (first, turned != swap)
+            if kind == "DequantizeLinear":
+                quantized.add(first)
+            continue
+        if kind == "Constant":
+            continue
+        # The newer exporter cuts and joins large recurrent weights inside the graph.
+        if kind in ("Slice", "Concat", "Unsqueeze", "Reshape", "Split") and ins:
+            data = inputs_ if kind == "Concat" else inputs_[:1]
+            if sum(len(built.get(w, "1")) for _, w, _ in data) <= 1000 and all(w in built or (w in init and named(w) and stored(w)) for _, w, _ in data):
+                made_of = [x for _, w, _ in data for x in built.get(w, [w])]
+                for out in outs:
+                    built[out] = list(dict.fromkeys(made_of))
+                carry(ins, outs, gives)
+                continue
+        if kind not in ("LSTM", "GRU", "RNN"):
+            loose(node, [w for i in ins for w in built.get(i, [])])
+        quantized.update(w for k, (_, w, _) in enumerate(inputs_) if w in init and k in _QUANTIZED.get(kind, ()))
+        index_flows = len(ins) > 1 and bool(flows.get(ins[1]))
+        places = [k for k, (_, w, _) in enumerate(inputs_) if w in init and is_weight(w, kind, k, index_flows)]
+        weights = [inputs_[k][1] for k in places]
         shapes = [init[w].shape for w in weights]
         size = sum(init[w].size for w in weights)
-        kind = node.op_type
-        if kind in ("Identity", "Transpose", "Cast", "DequantizeLinear") and named and named[0][1] in init:
-            _, weight, turned = named[0]
-            perm = list(attrs["perm"].ints) if "perm" in attrs else None
-            swap = kind == "Transpose" and len(init[weight].shape) == 2 and perm in (None, [1, 0])
-            same[node.output[0]] = (weight, turned != swap)
-        elif kind in ("MatMul", "Gemm") and shapes and len(shapes[0]) == 2:
-            at = next(k for k, (_, w, _) in enumerate(named) if w in init)
-            turned = named[at][2]
+        # A constant next to a value that was computed: a bias, or one step of a group norm.
+        beside = next((w for _, w, _ in inputs_ if w in init and stored(w)), None) if kind in ("Add", "Mul") else None
+        made = next((i for i in ins if i in last), None)
+        norm = next((i for i in ins if i in grouped), None)
+        vector = beside is not None and sum(n != 1 for n in init[beside].shape) == 1
+        if kind in ("MatMul", "Gemm") and shapes and len(shapes[0]) == 2:
+            at = places[0]
+            turned = inputs_[at][2]
             if kind == "Gemm":
                 turned ^= bool("transB" in attrs and attrs["transB"].i) if at else not ("transA" in attrs and attrs["transA"].i)
             elif at == 0:  # weight @ x
                 turned = not turned
             n_in, n_out = shapes[0][::-1] if turned else shapes[0]
             layer = {"op": "Linear", "in": n_in, "out": n_out, "parameters": size}
-            add(node, layer, weights)
+            add(node, ins, outs, layer, weights)
             if kind == "MatMul":
-                last[node.output[0]] = layer
-        elif kind == "Gather" and named[0][1] in init and len(shapes[0]) == 2 and init[weights[0]].dtype in FLOATS:
-            rows, width = shapes[0]
-            into = flows.get(node.input[1], set()) if len(node.input) > 1 else set()
-            if into:  # looking up a constant is not an embedding
-                add(node, {"op": "Embedding", "in": rows, "out": width, "parameters": init[weights[0]].size}, weights[:1])
-        elif kind == "Add" and len(weights) == 1 and any(i in last for i in node.input) and init[weights[0]].size == last[next(i for i in node.input if i in last)]["out"]:
-            made = next(i for i in node.input if i in last)
-            last.pop(made)["parameters"] += size
-            learned[weights[0]] = init[weights[0]]
-            flows[node.output[0]] = flows[made]
+                last[outs[0]] = layer
+        elif kind == "MatMulNBits" and first not in init and len(inputs_) > 1 and inputs_[1][1] in init:
+            # ONNX Runtime packs 2 to 8-bit weights into bytes, padded to whole blocks. K, N and bits give the true size.
+            w, (n_in, n_out, bits) = inputs_[1][1], (attrs[k].i if k in attrs else 0 for k in ("K", "N", "bits"))
+            bits = bits or 4
+            if bits not in range(2, 9) or min(n_in, n_out) < 1 or n_in * n_out * bits > init[w].size * 8:
+                raise ValueError("a quantized weight's size doesn't match its layer")
+            if w not in learned:
+                init[w] = Tensor(w, f"int{bits}", _shape((n_out, n_in)))
+                packed.add(f"{bits}-bit")
+            bias = [inputs_[5][1]] if len(inputs_) > 5 and inputs_[5][1] in init else []
+            add(node, ins, outs, {"op": "Linear", "in": n_in, "out": n_out, "parameters": sum(init[x].size for x in [w, *bias])}, [w, *bias])
+            continue  # its other inputs are scales and zero points
+        elif kind == "Gather" and 0 in places and len(init[first].shape) == 2 and index_flows:
+            rows, width = init[first].shape  # looking up a constant is not an embedding
+            add(node, ins, outs, {"op": "Embedding", "in": rows, "out": width, "parameters": init[first].size}, [first])
+        elif kind == "Add" and beside and made and norm is None and init[beside].size == last[made]["out"]:
+            last.pop(made)["parameters"] += init[beside].size
+            learned[beside] = init[beside]
+            flows[outs[0]] = flows[made]
+        elif kind == "Mul" and vector and norm is not None and grouped[norm] is None:
+            layer = {"op": "Norm", "out": init[beside].size, "parameters": init[beside].size}
+            add(node, ins, outs, layer, [beside])
+            grouped[outs[0]] = layer
+        elif kind == "Add" and vector and norm is not None and grouped[norm] is not None:
+            grouped[norm]["parameters"] += init[beside].size
+            learned[beside] = init[beside]
+            carry(ins, outs, gives)
         elif kind in ("Conv", "ConvTranspose") and shapes and len(shapes[0]) > 2:
             groups = attrs["group"].i if "group" in attrs else 1
             a, b = shapes[0][:2]
             n_in, n_out = (b * groups, a) if kind == "Conv" else (a, b * groups)
-            add(node, {"op": f"{kind}{len(shapes[0]) - 2}d", "in": n_in, "out": n_out, "kernel": list(shapes[0][2:]), "parameters": size}, weights)
-        elif kind in ("LSTM", "GRU", "RNN") and len(named) > 2 and named[1][1] in init and len(init[named[1][1]].shape) == 3:
+            add(node, ins, outs, {"op": f"{kind}{len(shapes[0]) - 2}d", "in": n_in, "out": n_out, "kernel": list(shapes[0][2:]), "parameters": size}, weights)
+        elif kind in ("LSTM", "GRU", "RNN") and len(inputs_) > 2 and (inputs_[1][1] in init or inputs_[1][1] in built):
             # Slots 1 to 3 hold the weights and slot 7 the peepholes. The rest are starting states.
-            own = [named[k][1] for k in (1, 2, 3, 7) if k < len(named) and named[k][1] in init]
-            directions, _, n_in = init[own[0]].shape
-            hidden = attrs["hidden_size"].i if "hidden_size" in attrs else init[named[2][1]].shape[-1]
-            add(node, {"op": kind, "in": n_in, "out": hidden, **({"directions": 2} if directions == 2 else {}),
-                       "parameters": sum(init[w].size for w in own)}, own)
+            slots = [built.get(w, [w] if w in init else []) for _, w, _ in (inputs_[k] for k in (1, 2, 3, 7) if k < len(inputs_))]
+            own = list(dict.fromkeys(w for slot in slots for w in slot))
+            way = attrs["direction"].s if "direction" in attrs else b"forward"
+            directions, n_in = 2 if way == b"bidirectional" else 1, init[own[0]].shape[-1]
+            hidden = attrs["hidden_size"].i if "hidden_size" in attrs else init[slots[1][0]].shape[-1]
+            count = sum(init[w].size for w in own)
+            module = _module_path(node)
+            before = stacked.get(ins[0])
+            # One nn.LSTM with several layers: the same module, each fed by the one before, with its own weights.
+            if (before and module and before[0] == module and before[1]["op"] == kind and before[1]["out"] == hidden
+                    and before[1].get("directions", 1) == directions and n_in == hidden * directions and not any(w in learned for w in own)):
+                layer = before[1]
+                layer["depth"] = layer.get("depth", 1) + 1
+                layer["parameters"] += count
+                learned.update({w: init[w] for w in own})
+                name = part_of(node, own)
+                for out in outs:
+                    flows[out] = {name}
+            else:
+                layer = {"op": kind, "in": n_in, "out": hidden, **({"directions": 2} if directions == 2 else {}), "parameters": count}
+                add(node, ins, outs, layer, own)
+            stacked[outs[0]] = module, layer
         elif kind in ("LayerNormalization", "BatchNormalization", "InstanceNormalization", "GroupNormalization") and weights:
-            add(node, {"op": "Norm", "out": shapes[0][-1], "parameters": sum(init[w].size for w in weights[:2])}, weights[:2])
+            add(node, ins, outs, {"op": "Norm", "out": shapes[0][-1], "parameters": sum(init[w].size for w in weights[:2])}, weights[:2])
         else:
-            into = set().union(*(flows.get(i, set()) for i in node.input), set())
+            into = carry(ins, outs, gives)
             name = ACTIVATIONS.get(kind.lower())
-            if name and len(into) == 1 and next(iter(into)) in parts:
-                layer = {"op": name}
-                parts[next(iter(into))].layers.append(layer)
-                if kind == "Sigmoid":
-                    halves[node.output[0]] = (node.input[0], layer)
-            for x, y in (node.input, node.input[::-1]) if kind == "Mul" and len(node.input) == 2 else ():
+            if name:
+                layer = activation(into, name)
+                if layer and kind == "Sigmoid":
+                    halves[outs[0]] = (ins[0], layer)
+            for x, y in (ins, ins[::-1]) if kind == "Mul" and len(ins) == 2 else ():
                 if x in halves and halves[x][0] == y:
                     halves[x][1]["op"] = "SiLU"  # exported as x * sigmoid(x)
-            for out in node.output:
-                flows[out] = into
+                if halfway.get(y) == x:  # exported as x * (erf(x / sqrt 2) + 1) / 2
+                    activation(into, "GELU")
+                    halfway.pop(y)
+            if kind == "Div":
+                divided[outs[0]] = ins[0]
+            elif kind == "Erf" and ins[0] in divided:
+                halfway[outs[0]] = divided[ins[0]]
+            elif kind in ("Add", "Mul"):
+                for i in ins:
+                    if i in halfway:
+                        halfway[outs[0]] = halfway[i]
+            if kind in ("Reshape", "Transpose", "Squeeze", "Unsqueeze") and ins:
+                if ins[0] in stacked:
+                    stacked[outs[0]] = stacked[ins[0]]
+                if ins[0] in grouped:
+                    grouped[outs[0]] = grouped[ins[0]]
+            if kind == "InstanceNormalization" and not weights:
+                grouped[outs[0]] = None
+        loose(node, weights)
+        for _, w, _ in inputs_ if node.domain not in ("", "ai.onnx") else ():
+            # Another runtime's own packing: say that its size isn't known, instead of leaving it out of the count.
+            if w in init and w not in learned and w not in quantized and init[w].dtype in ("int4", "uint4", "int8", "uint8") and len(init[w].shape) > 1 and init[w].size >= 1024:
+                learned[w] = Tensor(w, "packed", (), count=1, packed="unknown")
+                name = part_of(node, [w], "other")
+                parts.setdefault(name, Part(name)).layers.append({"op": "Weights", "shape": list(init[w].shape)})
+    if set(parts) == {"other"}:
+        parts = {"network": Part("network", parts["other"].layers)}
     for part in parts.values():
-        part.inputs = sorted(feeds[part.id], key=lambda s: (s in parts, s))
+        part.inputs = sorted(feeds[part.id], key=lambda s: (s in parts, s)) if part.id in feeds else None
     made = set().union(*(flows.get(o.name, set()) for o in graph.output[:1]), set()) & set(parts)
 
     def width(v) -> int | None:
@@ -771,19 +1540,62 @@ def _onnx(path: Path) -> tuple[list[Tensor], list[Part], str | None, dict[str, i
     sizes = {alias[v.name]: width(v) for v in inputs}
     if graph.output:
         sizes["output"] = width(graph.output[0])
-    return list(learned.values()), list(parts.values()), next(iter(made)) if len(made) == 1 else None, sizes
+    return list(learned.values()), list(parts.values()), next(iter(made)) if len(made) == 1 else None, sizes, external, packed
 
 
 # --- describe --------------------------------------------------------------------------------------
 
 
+# Saved beside a model by trainers, and not part of it.
+TRAINING_FILE = re.compile(r"^(training_args|optimizer|optim|scheduler|scaler|rng_state)(?=[_.\-\d])")
+
+
+def _listed(files: list[Path]) -> str:
+    return ", ".join(p.name for p in files[:10]) + (f" and {len(files) - 10} more" if len(files) > 10 else "")
+
+
 def _files(path: Path) -> list[Path]:
-    """A model saved as a folder: sharded safetensors, or one ONNX file per part."""
-    for pattern in ("*.safetensors", "*.onnx"):
-        found = sorted(p for p in path.glob(pattern) if "processor" not in p.name and not p.name.startswith("."))
-        if found:
-            return found
+    """A model saved as a folder: its shards, a single checkpoint, or one ONNX file per part."""
+
+    def seen(pattern: str) -> list[Path]:
+        return sorted(p for p in path.glob(pattern) if "processor" not in p.name and not p.name.startswith("."))
+
+    if found := seen("*.safetensors"):
+        return _shards(path, found, ".safetensors")
+    if found := seen("*.onnx"):
+        stems = [re.fullmatch(r"(.*?)[_-]?\d+", p.stem) for p in found]
+        if len(found) > 1 and all(stems) and len({m.group(1) for m in stems}) == 1:
+            raise ValueError(f"the folder holds several checkpoints; give one of these files: {_listed(found)}")
+        return found
+    if found := [p for x in ("*.pt", "*.pth", "*.bin") for p in seen(x) if not TRAINING_FILE.search(p.name)]:
+        return _shards(path, found, ".bin")
     return []
+
+
+def _shards(path: Path, found: list[Path], suffix: str) -> list[Path]:
+    """The files that make one model. Refuses to guess between several models."""
+    by_name = {p.name: p for p in found}
+    indexes = sorted(path.glob(f"*{suffix}.index.json"))
+    usual = [p for p in indexes if p.name.split(".")[0] in ("model", "pytorch_model", "diffusion_pytorch_model")]
+    indexes = usual if len(usual) == 1 else indexes
+    if len(indexes) > 1:
+        raise ValueError(f"the folder holds several models; give one of these files: {_listed(found)}")
+    if indexes:
+        weight_map = _beside(path, indexes[0].name).get("weight_map")
+        if not isinstance(weight_map, dict) or not weight_map or not all(isinstance(v, str) for v in weight_map.values()):
+            raise ValueError(f"{indexes[0].name} is damaged")
+        wanted = sorted(set(weight_map.values()))
+        if missing := [name for name in wanted if name not in by_name]:
+            raise ValueError(f"{INCOMPLETE}. Missing: {', '.join(missing[:10])}")
+        return [by_name[name] for name in wanted]
+    numbered = [re.fullmatch(r"(.*)-(\d{5})-of-(\d{5})\.\w+", p.name) for p in found]
+    if all(numbered) and len({(m.group(1), m.group(3)) for m in numbered}) == 1:
+        total = int(numbered[0].group(3))
+        if len(found) != total:
+            raise ValueError(f"{INCOMPLETE}. It has {len(found)} of {total} shards")
+    elif suffix == ".bin" and len(found) > 1:
+        raise ValueError(f"the folder holds several checkpoints; give one of these files: {_listed(found)}")
+    return found
 
 
 def describe(path: str | Path) -> dict[str, Any]:
@@ -804,53 +1616,88 @@ def describe(path: str | Path) -> dict[str, Any]:
 
 def _describe(path: Path) -> dict[str, Any]:
     suffix, steps, output, dims, copies = path.suffix.lower(), None, None, {}, 0
+    apart: set[Path] = set()  # weight files kept beside the model
+    packed: set[str] = set()  # bit widths of packed ONNX weights
+    metadata: dict[str, Any] = {}
+    if path.is_file() and suffix in (".h5", ".hdf5", ".keras", ".gguf", ".tflite"):
+        raise ValueError(f"the {suffix} format isn't supported. Supported: ONNX, TorchScript, PyTorch, safetensors, Orbax, msgpack and npz")
     files = _files(path) if path.is_dir() else [path]
-    if files and files[0].suffix.lower() == ".safetensors":
+    first = files[0].suffix.lower() if files else ""
+    if first == ".safetensors":
         kind = "safetensors"
         tensors = [t for f in files for t in _safetensors(f)]
+        for f in files:
+            extra = _header(f)[0].get("__metadata__")
+            metadata |= extra if isinstance(extra, dict) else {}
         parts = None
-    elif files and files[0].suffix.lower() == ".onnx":
+    elif first == ".onnx":
+        if importlib.util.find_spec("onnx") is None:
+            raise ValueError("ONNX models need the onnx package. Install it with: pip install onnx")
         kind, tensors, parts = "onnx", [], []
         for f in files:
-            found, own, output, dims = _onnx(f)
-            tensors += [Tensor(f"{f.name}:{t.name}", t.dtype, t.shape) for t in found]
+            found, own, output, dims, beside, widths = _onnx(f)
+            apart |= beside
+            packed |= widths
+            tensors += [replace(t, name=f"{f.name}:{t.name}") for t in found]
             if len(files) > 1:  # separate files don't say how they connect
                 own = [Part(f"{f.stem} {p.id}" if len(own) > 1 else f.stem, p.layers) for p in own]
                 output, dims = None, {}
             parts += own
-    elif suffix in (".npz", ".msgpack") or path.is_dir():
+    elif suffix in (".npz", ".msgpack") or (path.is_dir() and not files):
         from .artifacts import weights
 
         kind = suffix[1:] or "orbax"
         tensors = [Tensor(k.replace("/", "."), str(v.dtype), tuple(v.shape)) for k, v in weights(path).items()]
         parts = None
     else:
-        raw, code = _torch_payload(path)
-        if code and isinstance(raw, _Inert):
-            kind = "torchscript"
-            tensors, parts, output = _script_parts(raw, code)
-        else:
-            kind, parts = "pytorch", None
-            tensors, steps = _state_tensors(raw), _training_steps(raw)
+        tensors = []
+        for i, f in enumerate(files):
+            raw, code = _torch_payload(f)
+            if code and isinstance(raw, _Inert) and len(files) == 1:
+                kind = "torchscript"
+                tensors, parts, output = _script_parts(raw, code)
+            else:
+                kind, parts = "pytorch", None
+                own = _state_tensors(raw)
+                copies += _dropped_copies(raw, own)
+                steps = steps or _training_steps(raw)
+                # Storage numbers start again in each file.
+                tensors += [replace(t, shared=(i, t.shared)) for t in own]
     parts = _in_order(parts) if parts is not None else None
-    unique = {t.shared if t.shared is not None else (t.name,): t for t in reversed(tensors)}
-    tensors = [t for t in tensors if unique[t.shared if t.shared is not None else (t.name,)] is t]
+    quantization, adapter = f"ONNX Runtime {', '.join(sorted(packed))}" if packed else None, None
     if parts is None:
+        if len(files) > 1 and len({t.name for t in tensors}) < len(tensors):
+            raise ValueError(f"these files are not parts of one model; give one of them: {_listed(files)}")
+        tensors = _without_repeats(tensors)
+        tensors, quantization = _unquantize(tensors, path if path.is_dir() else path.parent, metadata)
+        tensors, adapter = _adapter(tensors, path if path.is_dir() else path.parent)
         tensors = [t for t in tensors if t.dtype not in ("bool", "int64", "int32", "int16") and not BUFFER.search(t.name) and not STATISTIC.search(t.name)]
         # Formats store tensors in different orders, and a sharded model cuts blocks in half. Order by name instead.
-        tensors, copies = _without_copies(sorted(tensors, key=lambda t: _natural(t.name)))
+        tensors, dropped = _without_copies(sorted(tensors, key=lambda t: _natural(t.name)))
+        copies += dropped
         parts = _named_parts(tensors)
     if not tensors:
         raise ValueError("it holds no weights")
+    unknown = any(t.packed == "unknown" for t in tensors)
+    if unknown:
+        quantization = quantization if kind != "onnx" else "Packed in a way that isn't supported yet, so parameters aren't counted"
+        for part in parts:
+            _drop_partial_sums(part.layers)
     types: dict[str, int] = {}
-    for t in tensors:
+    for t in _once(tensors):  # tied weights show in each layer that uses them, but count once
         types[t.dtype] = types.get(t.dtype, 0) + t.size
     size = sum(f.stat().st_size for f in (files if path.is_dir() and files else [path] if path.is_file() else path.rglob("*")) if f.is_file())
+    size += sum(f.stat().st_size for f in apart - {f.resolve() for f in files})
 
     def fact(value, **extra):
         return {"value": value, **extra, "from": "file"}
 
-    facts = {"parameters": fact(sum(types.values())), "precision": fact(types), "file_size": fact(size, unit="bytes")}
+    facts = {} if unknown else {"parameters": fact(sum(types.values())), "precision": fact(types)}
+    facts["file_size"] = fact(size, unit="bytes")
+    if quantization:
+        facts["quantization"] = fact(quantization)
+    if adapter:
+        facts["adapter"] = fact(adapter)
     if copies:
         facts["training_copies"] = fact(copies, unit="parameters, not counted above")
     if kind == "onnx":  # the graph states its own sizes
@@ -876,7 +1723,8 @@ def _describe(path: Path) -> dict[str, Any]:
     if steps:
         facts["training_steps"] = fact(steps[0], unit=steps[1])
     return {
-        "file": path.resolve().name,
+        # Its own name, not that of a file it links to: the Hugging Face cache links to files named by hash.
+        "file": path.name if path.name not in ("", "..") else path.resolve().name,
         "format": kind,
         "facts": facts,
         "parts": [{"id": p.id, **({"inputs": p.inputs} if p.inputs else {}), "layers": p.layers} for p in parts],
@@ -905,6 +1753,8 @@ LABELS = {
     "inputs": "Inputs",
     "outputs": "Outputs",
     "activations": "Activations",
+    "quantization": "Quantization",
+    "adapter": "Adapter",
     "file_size": "File size",
     "training_steps": "Training steps",
     "training_time": "Training time",
@@ -959,7 +1809,7 @@ def policy_problem(policy: Any) -> str | None:
     def bad(layers: Any, depth: int = 0) -> bool:
         return depth > 20 or not isinstance(layers, list) or any(
             not isinstance(x, dict) or not isinstance(x.get("op"), str)
-            or any(k in x and not _is_count(x[k]) for k in ("in", "out", "parameters", "count", "depth", "directions"))
+            or any(k in x and not _is_count(x[k]) for k in ("in", "out", "parameters", "count", "depth", "directions", "rank"))
             or ("layers" in x and bad(x["layers"], depth + 1))
             for x in layers
         )
@@ -975,66 +1825,317 @@ def policy_problem(policy: Any) -> str | None:
 # mockup/app/model.js does the same for recordings opened in the page. Keep the two in step.
 
 
-def _key(layer: dict[str, Any]) -> str:
-    return json.dumps({k: v for k, v in layer.items() if k != "name"}, sort_keys=True)
+ACTS = set(ACTIVATIONS.values())
+SILENT = {"pytorch", "safetensors", "npz", "msgpack", "orbax"}  # these hold names and sizes, not what runs between
+OPPOSITES = [("in", "out"), ("input", "output"), ("down", "up"), ("encoder", "decoder")]
 
 
-def _worth(layer: dict[str, Any]) -> int:
+def _bare(layer: dict[str, Any], quiet: bool) -> dict[str, Any]:
+    """What makes two layers alike. ``quiet``: one file can't record activations, so leave them out."""
+    out = {k: v for k, v in layer.items() if k not in ("name", "layers")}
+    if "layers" in layer:
+        out["layers"] = [_bare(x, quiet) for x in layer["layers"] if not (quiet and x["op"] in ACTS)]
+    return out
+
+
+def _key(layer: dict[str, Any], quiet: bool = False) -> str:
+    return json.dumps(_bare(layer, quiet), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _worth(layer: dict[str, Any], quiet: bool = False) -> int:
+    if layer["op"] == "Block":
+        return sum(_worth(x, quiet) for x in layer.get("layers", []))
+    if layer["op"] in ACTS:  # an activation has no size, so a match says little
+        return 0 if quiet else 1
     return 4 if layer.get("parameters") else 1
 
 
-def align(a: list[dict], b: list[dict]) -> tuple[list[tuple[dict | None, dict | None]], float]:
-    """Line up two lists of layers in order, and say how alike they are from 0 to 1."""
+class _Unit(NamedTuple):
+    """One layer, or one block of a run of blocks, so that a run can be split where the other model differs."""
+
+    layer: dict[str, Any]
+    blocks: int
+    parameters: int
+    key: str
+    worth: int
+
+
+def _units(layers: list[dict], quiet: bool) -> list[_Unit]:
+    total = sum(x.get("count", 1) for x in layers if x["op"] == "Block")
+    units = []
+    for x in layers:
+        size = x.get("parameters", 0)
+        if x["op"] != "Block":
+            units.append(_Unit(x, 1, size, _key(x, quiet), _worth(x, quiet)))
+            continue
+        count = x.get("count", 1)
+        split = count if count and total <= 2000 else 1  # a recording can claim any count
+        one = _Unit(x, count // split, size // split, _key({k: v for k, v in x.items() if k not in ("count", "parameters")}, quiet), _worth(x, quiet))
+        units += [one._replace(parameters=one.parameters + size % split), *[one] * (split - 1)]
+    return units
+
+
+def _flat(layer: dict[str, Any], quiet: bool, out: list[tuple[str, str]]) -> None:
+    """The layers a block stands for, written out, as (key, op). Stops growing after a few hundred."""
+    if layer["op"] == "Block":
+        for _ in range(min(layer.get("count", 1), 500)):
+            had = len(out)
+            for x in layer.get("layers", []):
+                if len(out) > 500:
+                    return
+                _flat(x, quiet, out)
+            if len(out) == had:  # empty blocks, nested with large counts, would take forever
+                return
+    elif not (quiet and layer["op"] in ACTS):
+        out.append((_key(layer, quiet), layer["op"]))
+
+
+def _fold(layers: list[dict], other: list[dict], quiet: bool) -> list[dict]:
+    """Write layers as blocks where the other model has a block of the same layers, as with one camera against two."""
+    blocks: dict[str, list] = {}
+    for x in other:
+        if x["op"] == "Block":
+            want: list[tuple[str, str]] = []
+            for kid in x.get("layers", []):
+                _flat(kid, quiet, want)
+            if 1 < len(want) <= 500:
+                blocks.setdefault(json.dumps(sorted(want)), want)
+    if len(layers) > 2000:
+        return layers
+    for want in list(blocks.values())[:50]:
+        keys, ops = sorted(k for k, _ in want), sorted(op for _, op in want)
+
+        def end(i: int) -> int | None:
+            """Where one written-out copy of the block that starts at i ends."""
+            got: list[tuple[str, str]] = []
+            j = i
+            while j < len(layers) and len(got) < len(want):
+                _flat(layers[j], quiet, got)
+                j += 1
+            if len(got) != len(want) or (j - i == 1 and layers[i]["op"] == "Block"):
+                return None
+            left = list(keys)
+            for k, _ in got:
+                if k in left:
+                    left.remove(k)
+            # Nearly the same is enough for a long block: one size may differ between the two models.
+            if left and (len(want) < 8 or len(left) * 4 > len(want) or sorted(op for _, op in got) != ops):
+                return None
+            while quiet and j < len(layers) and layers[j]["op"] in ACTS:
+                j += 1
+            return j
+
+        out, i = [], 0
+        while i < len(layers):
+            first = j = end(i)
+            runs = 0
+            while j is not None:
+                runs, last = runs + 1, j
+                j = end(last)
+                if j is not None and _key({"op": "", "layers": layers[last:j]}, quiet) != _key({"op": "", "layers": layers[i:first]}, quiet):
+                    j = None
+            # One copy of a few layers proves little, unless it is all there is.
+            if runs and (runs > 1 or len(want) >= 8 or (i == 0 and last == len(layers))):
+                out.append({"op": "Block", "count": runs, "layers": layers[i:first], "parameters": _count(layers[i:last])})
+                i = last
+            else:
+                out.append(layers[i])
+                i += 1
+        layers = out
+    return layers
+
+
+def _table(a: list[_Unit], b: list[_Unit], quiet: bool, seen: dict) -> tuple[list[list[int]], Any]:
     if len(a) * len(b) > 4_000_000:
         raise ValueError("These models have too many layers to line up")
-    ka, kb = [_key(x) for x in a], [_key(x) for x in b]
     best = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]
 
-    def score(i, j):  # an activation has no size, so a match says little
-        return _worth(a[i]) if ka[i] == kb[j] else 1 if a[i]["op"] == b[j]["op"] else 0
+    def score(i, j):
+        u, v = a[i], b[j]
+        if u.key == v.key:
+            return u.worth
+        x, y = u.layer, v.layer
+        if x["op"] == "Block" and y["op"] == "Block":
+            if (u.key, v.key) not in seen:
+                inner = _table(_units(x.get("layers", []), quiet), _units(y.get("layers", []), quiet), quiet, seen)[0][0][0]
+                seen[u.key, v.key] = max(inner, 1)  # the more alike two blocks are inside, the more likely a pair
+            return seen[u.key, v.key]
+        if x["op"] == y["op"]:
+            return 1
+        return int("LoRA" in (x["op"], y["op"]) and (x.get("in"), x.get("out")) == (y.get("in"), y.get("out")))
 
     for i in range(len(a) - 1, -1, -1):
         for j in range(len(b) - 1, -1, -1):
             s = score(i, j)
             best[i][j] = max(best[i + 1][j], best[i][j + 1], best[i + 1][j + 1] + s if s else 0)
+    return best, score
+
+
+def align(a: list[dict], b: list[dict], quiet: bool = False) -> tuple[list[tuple[dict | None, dict | None]], float]:
+    """Line up two lists of layers in order, and say how alike they are from 0 to 1."""
+    rows, alike, _ = _lined(a, b, quiet)
+    return [(x and x.layer, y and y.layer) for x, y in rows], alike
+
+
+def _lined(a: list[dict], b: list[dict], quiet: bool) -> tuple[list[tuple[_Unit | None, _Unit | None]], float, float]:
+    """The same, block by block, plus how much of both lists matched, which tells near-ties apart."""
+    ua, ub = _units(_fold(a, b, quiet), quiet), _units(_fold(b, a, quiet), quiet)
+    swap = [u.key for u in ub] < [u.key for u in ua]  # work one way round, so that swapping A and B mirrors the result
+    if swap:
+        ua, ub = ub, ua
+    best, score = _table(ua, ub, quiet, {})
     rows, i, j = [], 0, 0
-    while i < len(a) or j < len(b):
-        if i < len(a) and j < len(b) and score(i, j) and best[i][j] == best[i + 1][j + 1] + score(i, j):
-            rows.append((a[i], b[j]))
+    while i < len(ua) or j < len(ub):
+        if i < len(ua) and j < len(ub) and score(i, j) and best[i][j] == best[i + 1][j + 1] + score(i, j):
+            rows.append((ua[i], ub[j]))
             i, j = i + 1, j + 1
-        elif i < len(a) and (j == len(b) or best[i][j] == best[i + 1][j]):
-            rows.append((a[i], None))
+        elif i < len(ua) and (j == len(ub) or best[i][j] == best[i + 1][j]):
+            rows.append((ua[i], None))
             i += 1
         else:
-            rows.append((None, b[j]))
+            rows.append((None, ub[j]))
             j += 1
-    return rows, best[0][0] / max(sum(map(_worth, a)), sum(map(_worth, b)), 1)
+    if swap:
+        rows = [(y, x) for x, y in rows]
+    ta, tb = sum(u.worth for u in ua), sum(u.worth for u in ub)
+    return rows, best[0][0] / max(ta, tb, 1), 2 * best[0][0] / max(ta + tb, 1)
 
 
-def _any_order(rows: list[tuple[dict | None, dict | None]]) -> list[tuple[dict | None, dict | None]]:
-    """Also pair identical layers that sit in different places, for files that list layers by name only."""
-    spare: dict[str, list[int]] = {}
-    for n, (x, y) in enumerate(rows):
-        if x is None:
-            spare.setdefault(_key(y), []).append(n)
-    gone, out = set(), []
-    for x, y in rows:
-        if y is None and spare.get(_key(x)):
-            n = spare[_key(x)].pop(0)
-            gone.add(n)
-            y = rows[n][1]
-        out.append((x, y))
-    return [r for n, r in enumerate(out) if n not in gone]
+def _any_order(rows: list[tuple]) -> list[tuple]:
+    """Pair identical layers that sit in different places first, for files that list layers by name only."""
+    spare: tuple[dict, dict] = ({}, {})  # key -> rows with a layer on that side still looking for its twin
+    moved: dict[int, list] = {}  # a row can be the earlier half of two pairs, one for each of its sides
+    taken: set[tuple[int, int]] = set()  # (side, row)
+    for n, row in enumerate(rows):
+        if all(row) and row[0].key == row[1].key:
+            continue
+        for side in 0, 1:
+            if not row[side]:
+                continue
+            waiting = spare[1 - side].get(row[side].key)
+            if waiting:  # the pair goes where the first of the two was, whichever side that is
+                m = waiting.pop(0)
+                pair = (rows[m][0], row[1]) if side else (row[0], rows[m][1])
+                moved.setdefault(m, []).append(((n, sorted(u.key for u in pair)), pair))
+                taken |= {(side, n), (1 - side, m)}
+            else:
+                spare[side].setdefault(row[side].key, []).append(n)
+    out = []
+    for n, row in enumerate(rows):
+        left = tuple(None if (side, n) in taken else row[side] for side in (0, 1))
+        out += [pair for _, pair in sorted(moved.get(n, []), key=lambda entry: entry[0])]
+        out += [left] if any(left) else []
+    return out
 
 
 def _status(x: Any, y: Any, same: bool) -> str:
     return "only in A" if y is None else "only in B" if x is None else "same" if same else "changed"
 
 
+def _runs(rows: list[tuple]) -> list[tuple[list[_Unit], list[_Unit]]]:
+    """Put neighbouring blocks that line up the same way back together, extra copies included."""
+
+    def kind(run):  # the inner layers too: blocks alike but for an activation stay apart, so that none is hidden
+        return tuple((side[0].key, side[0].layer.get("layers")) if side else None for side in run)
+
+    def extra(more, run):  # one-sided copies of the block that a two-sided run already holds
+        one = [k for k in range(2) if more[k]]
+        return len(one) == 1 and all(run) and all(u.layer["op"] == "Block" for side in (*more, *run) for u in side[:1]) and kind(more)[one[0]] == kind(run)[one[0]]
+
+    out: list[tuple[list, list]] = []
+    for x, y in rows:
+        run = ([x] if x else [], [y] if y else [])
+        if out and kind(out[-1]) == kind(run) and all(u.layer["op"] == "Block" for u in (x, y) if u):
+            out[-1][0].extend(run[0])
+            out[-1][1].extend(run[1])
+        else:
+            out.append(run)
+    done: list[tuple[list, list]] = []
+    for run in out:
+        if done and extra(run, done[-1]):
+            done[-1] = (done[-1][0] + run[0], done[-1][1] + run[1])
+        elif done and extra(done[-1], run):
+            done[-1] = (done[-1][0] + run[0], done[-1][1] + run[1])
+        else:
+            done.append(run)
+    return done
+
+
+def _side(units: list[_Unit]) -> dict[str, Any] | None:
+    if not units:
+        return None
+    layer = units[0].layer
+    if layer["op"] != "Block":
+        return layer
+    count, size = sum(u.blocks for u in units), sum(u.parameters for u in units)
+    if count == layer.get("count", 1) and size == layer.get("parameters", 0):
+        return layer
+    return {**layer, "count": count, **({"parameters": size} if "parameters" in layer else {})}
+
+
+def _rows(a: list[dict], b: list[dict], quiet: bool, ordered: bool, silent: tuple[bool, bool]) -> list[dict[str, Any]]:
+    lined = _lined(a, b, quiet)[0]
+    if not ordered:
+        lined = _any_order(lined)
+    out = []
+    for ua, ub in _runs(lined):
+        x, y = _side(ua), _side(ub)
+        extra: dict[str, Any] = {}
+        if x is None or y is None:
+            missing = silent[1] if y is None else silent[0]
+            status = "not recorded" if missing and (x or y)["op"] in ACTS else _status(x, y, False)
+        elif x["op"] == y["op"] == "Block":
+            inner = _rows(x.get("layers", []), y.get("layers", []), quiet, ordered, silent) if ua[0].key != ub[0].key else []
+            differ = any(r["status"] not in ("same", "not recorded") for r in inner)
+            counts = x.get("count", 1), y.get("count", 1)
+            if differ:
+                extra["layers"] = inner
+            if counts[0] != counts[1]:
+                extra["note"] = f"{counts[0]} vs {counts[1]} blocks"
+            status = "changed" if differ or counts[0] != counts[1] else "same"
+        else:
+            status = _status(x, y, ua[0].key == ub[0].key)
+        out.append({"a": x, "b": y, "status": status, **extra})
+    return out
+
+
+def _name_alike(x: str, y: str) -> float:
+    """How alike two part names are, from 0 to 1, or -1 for opposites such as mlp_in and mlp_out."""
+    wx, wy = (set(re.split(r"[._ ]+", s.lower())) - {""} for s in (x, y))
+    for one, two in OPPOSITES:
+        for p, q in ((one, two), (two, one)):
+            if p in wx - wy and q in wy - wx:
+                return -1
+    ex, ey = x.partition(".")[2], y.partition(".")[2]
+    if ex and ex in (y, ey) or ey and ey == x:  # the same part under another prefix
+        return 0.9
+    return len(wx & wy) / max(len(wx | wy), 1)
+
+
+def _widened(x: dict, y: dict) -> bool:
+    """Whether two parts could be one that changed size: mostly the same types, taking or giving the same size."""
+    a: list[tuple[str, str]] = []
+    b: list[tuple[str, str]] = []
+    for part, out in ((x, a), (y, b)):
+        for layer in part["layers"]:
+            _flat(layer, True, out)
+    left = [op for _, op in b]
+    for _, op in a:
+        if op in left:
+            left.remove(op)
+    if 2 * (len(b) - len(left)) < max(len(a), len(b), 1):
+        return False
+    sizes = [[[z[k] for z in part["layers"] if k in z] for k in ("in", "out")] for part in (x, y)]
+    (xi, xo), (yi, yo) = sizes
+    return xi[:1] == yi[:1] != [] or xo[-1:] == yo[-1:] != []
+
+
 def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     """Line up the facts and parts of two described models."""
     pa, pb = list(a["parts"]), list(b["parts"])
     pairs: list[tuple[dict, dict]] = []
+    silent = a.get("format") in SILENT, b.get("format") in SILENT
+    quiet = any(silent)
 
     def take(x, y):
         pairs.append((x, y))
@@ -1045,20 +2146,37 @@ def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         y = next((p for p in pb if p["id"] == x["id"]), None)
         if y:
             take(x, y)
+
+    def best(enough_name: float, enough: float):
+        """Take the most alike pairs first, judged by name and then by layers."""
+        found = []
+        for i, x in enumerate(pa):
+            for j, y in enumerate(pb):
+                name = _name_alike(x["id"], y["id"])
+                if name < enough_name:
+                    continue
+                _, s, both = _lined(x["layers"], y["layers"], quiet)
+                if s >= enough:
+                    first = (name, both) if enough_name > 0 else (both, name)
+                    found.append(((*first, -i - j, -abs(i - j)), sorted((x["id"], y["id"])), x, y))
+        for *_, x, y in sorted(found, key=lambda r: r[:2], reverse=True):
+            if any(p is x for p in pa) and any(p is y for p in pb):
+                take(x, y)
+
+    big = sum(len(p["layers"]) for p in pa) * sum(len(p["layers"]) for p in pb) > 4_000_000
+    if not big:
+        best(0.6, 0.25)  # names that nearly match
     roles = [(lambda m, p: p["id"] == m.get("output"), 0.3), (lambda m, p: p.get("inputs") == ["input"], 0.5)]
     for role, enough in roles:  # the same job, if the layers are alike too
         x, y = next((p for p in pa if role(a, p)), None), next((p for p in pb if role(b, p)), None)
-        if x and y and align(x["layers"], y["layers"])[1] >= enough:
+        if x and y and _name_alike(x["id"], y["id"]) >= 0 and align(x["layers"], y["layers"], quiet)[1] >= enough:
             take(x, y)
-    big = sum(len(p["layers"]) for p in pa) * sum(len(p["layers"]) for p in pb) > 4_000_000
-    alike = [] if big else sorted(
-        ((align(x["layers"], y["layers"])[1], -i, -j, x, y) for i, x in enumerate(pa) for j, y in enumerate(pb)),
-        key=lambda r: r[:3], reverse=True,
-    )
-    for s, _, _, x, y in alike:
-        if s >= 0.5 and any(p is x for p in pa) and any(p is y for p in pb):
-            take(x, y)
+    if not big:
+        best(0, 0.5)
+    if len(pa) == len(pb) == 1 and _name_alike(pa[0]["id"], pb[0]["id"]) >= 0 and _widened(pa[0], pb[0]):
+        take(pa[0], pb[0])  # nothing else could match either of them
     rows = []
+    notes: list[str] = []
     in_b = {id(y): x for x, y in pairs}
     in_a = {id(x): y for x, y in pairs}
     names = {x["id"]: y["id"] for x, y in pairs}
@@ -1070,17 +2188,22 @@ def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         at = next((k + 1 for k, (_, q) in enumerate(order) if q is before and before is not None), 0)
         order.insert(at, (None, y))
     for x, y in order:
-        lined = align(x["layers"] if x else [], y["layers"] if y else [])[0]
-        if x and y and not (x.get("inputs") and y.get("inputs")):
-            lined = _any_order(lined)
-        layers = [{"a": p, "b": q, "status": _status(p, q, bool(p and q) and _key(p) == _key(q))} for p, q in lined]
+        ordered = not (x and y) or bool(x.get("inputs") and y.get("inputs"))
+        layers = _rows(x["layers"] if x else [], y["layers"] if y else [], quiet, ordered, silent)
         fed = bool(x and y and x.get("inputs") and y.get("inputs")) and {names.get(i, i) for i in x["inputs"]} != set(y["inputs"])
         rows.append({
             "a": x and x["id"], "b": y and y["id"],
-            "status": _status(x, y, not fed and all(r["status"] == "same" for r in layers)),
+            "status": _status(x, y, not fed and all(r["status"] in ("same", "not recorded") for r in layers)),
             "inputs_differ": fed,
             "layers": layers,
         })
+        for r in layers if x and y else []:  # a table the size of an output layer may be one weight saved twice
+            z = r["a"] or r["b"]
+            if r["status"].startswith("only") and z["op"] == "Embedding" and all(
+                any(w["op"] == "Linear" and (w.get("in"), w.get("out")) == (z.get("out"), z.get("in")) for w in p["layers"]) for p in (x, y)
+            ):
+                notes.append(f"Only one file stores an Embedding of {z.get('in')} x {z.get('out')}, the size of an output layer in both. "
+                             "Some files save one shared weight twice; names and sizes can't tell whether this is one.")
     fa, fb = _facts(a), _facts(b)
     keys = [k for k in LABELS if k in fa or k in fb or k == "training_steps"]
     keys += [k for k in [*fa, *fb] if k not in LABELS and k not in keys]
@@ -1091,10 +2214,18 @@ def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         same = bool(x and y) and (
             show_fact(k, {**x, "from": ""}) == show_fact(k, {**y, "from": ""})
             if k == "precision"
+            else sorted(str(x["value"]).split(", ")) == sorted(str(y["value"]).split(", "))  # the same set
+            if k == "activations"
             else (x["value"], x.get("unit") or "") == (y["value"], y.get("unit") or "")
         )
-        facts.append({"key": k, "a": x, "b": y, "status": _status(x, y, same) if x or y else "not provided"})
-    return {"facts": facts, "parts": rows}
+        status = _status(x, y, same) if x or y else "not provided"
+        if k == "activations" and (x is None and silent[0] or y is None and silent[1]):
+            status = "not recorded"
+        adapter = k == "parameters" and x and y and ("adapter" in fa) != ("adapter" in fb)
+        facts.append({"key": k, "a": x, "b": y, "status": status, **({"note": "one is an adapter"} if adapter else {})})
+    if all(silent) and "activations" not in fa and "activations" not in fb:
+        notes.append("Neither file records activations or the order layers run in, so differences in those can't be seen.")
+    return {"facts": facts, "parts": rows, "notes": list(dict.fromkeys(notes))}
 
 
 def _facts(policy: dict[str, Any]) -> dict[str, Any]:
@@ -1102,7 +2233,7 @@ def _facts(policy: dict[str, Any]) -> dict[str, Any]:
 
     def walk(layers):
         for x in layers:
-            if x["op"] in ACTIVATIONS.values() and x["op"] not in names:
+            if x["op"] in ACTS and x["op"] not in names:
                 names.append(x["op"])
             walk(x.get("layers", []))
 
@@ -1125,13 +2256,33 @@ def _number(value: float) -> str:
     return text.rstrip("0").rstrip(".")
 
 
+def _share(count: int, total: int) -> str:
+    percent = math.floor(count / total * 100 + 0.5)
+    return "<1%" if count and not percent else ">99%" if percent == 100 and count < total else f"{percent}%"
+
+
+def _apart(x: float, y: float, many: str = "many", fewer: str = "fewer") -> str:
+    """How two sizes differ, in the same words as the review page."""
+    r = y / x
+    percent = math.floor(abs(r - 1) * 100 + 0.5)
+    if abs(r - 1) < 0.005:
+        return "under 1% apart"
+    if r >= 2:
+        for size, word in ((1e9, " billion"), (1e6, " million")):
+            if r >= size:
+                return f"{float(f'{r / size:.2g}'):,.0f}{word} times as {many}"
+        times = f"{math.floor(r + 0.5):,}" if r >= 10 else f"{round(r, 1):g}"
+        return f"{times} times as {many}"
+    return f"over 99% {fewer}" if r < 1 and percent == 100 and y else f"{'+' if r > 1 else '-'}{percent}%"
+
+
 def show_fact(key: str, fact: dict[str, Any] | None) -> str:
     if not fact:
         return "Not provided"
     value, unit = fact["value"], fact.get("unit")
     if key == "precision":
         total = sum(value.values()) or 1
-        text = ", ".join(t if len(value) == 1 else f"{t} {math.floor(n / total * 100 + 0.5)}%" for t, n in sorted(value.items(), key=lambda v: (-v[1], v[0])))
+        text = ", ".join(t if len(value) == 1 else f"{t} {_share(n, total)}" for t, n in sorted(value.items(), key=lambda v: (-v[1], v[0])))
     elif key == "file_size":
         text = next((f"{value / s:.1f} {u}" for s, u in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")) if value >= s), f"{value} bytes")
     else:
@@ -1144,8 +2295,11 @@ def show_layer(layer: dict[str, Any] | None) -> str:
     if not layer:
         return "-"
     text = layer["op"]
-    if text == "Block":
-        return f"{layer.get('count', 1)} blocks of {len(layer.get('layers', []))} layers"
+    if text == "LoRA" and "name" in layer:
+        text += f" {layer['name']},"
+    if layer["op"] == "Block":
+        count, size = layer.get("count", 1), len(layer.get("layers", []))
+        return f"{count} block{'' if count == 1 else 's'} of {size} layer{'' if size == 1 else 's'}"
     if "in" in layer:
         text += f" {layer['in']} > {layer.get('out', '?')}"
     elif "out" in layer:
@@ -1154,11 +2308,14 @@ def show_layer(layer: dict[str, Any] | None) -> str:
         text += " " + (" x ".join(map(str, layer["shape"])) or "1")
     if isinstance(layer.get("kernel"), list):
         text += ", kernel " + "x".join(map(str, layer["kernel"]))
+    text += f", rank {layer['rank']}" if "rank" in layer else ""
     text += f", {layer['depth']} deep" if "depth" in layer else ""
     return text + (", both directions" if layer.get("directions") == 2 else "")
 
 
 def _same_size(part: dict[str, Any]) -> bool:
+    if any("parameters" not in r[k] and r[k]["op"] not in ACTS for r in part["layers"] for k in "ab" if r[k]):
+        return False  # some sizes aren't known
     a, b = (_count([r[k] for r in part["layers"] if r[k]]) for k in "ab")
     return a == b > 0
 
@@ -1169,18 +2326,32 @@ def as_text(a: dict[str, Any], b: dict[str, Any]) -> str:
     for f in result["facts"]:
         note = {"same": "same", "changed": "changed"}.get(f["status"], "")
         x, y = f["a"], f["b"]
-        if f["key"] == "parameters" and x and y and x["value"] != y["value"] and x["value"]:
-            times = y["value"] / x["value"]
-            note = f"{times:.0f} times" if times >= 10 else f"{times:.2g} times" if times >= 2 else "under 1% apart" if abs(times - 1) < 0.005 else f"{times - 1:+.0%}"
-        rows.append((LABELS.get(f["key"], f["key"].replace("_", " ").capitalize()), show_fact(f["key"], x), show_fact(f["key"], y), note))
+        if x and y and (x.get("unit") or "") != (y.get("unit") or ""):
+            note = "different units"
+        elif f["status"] == "changed" and f["key"] in ("parameters", "file_size") and x["value"]:
+            note = _apart(x["value"], y["value"], *(("large", "smaller") if f["key"] == "file_size" else ()))
+        values = [show_fact(f["key"], v) for v in (x, y)]
+        if f["status"] == "not recorded":
+            note, values = "", ["Not recorded" if v is None else text for v, text in zip((x, y), values)]
+        rows.append((LABELS.get(f["key"], f["key"].replace("_", " ").capitalize()), *values, f.get("note", note)))
     for part in result["parts"]:
         rows.append(None)
         name = part["a"] or part["b"]
         rows.append((name, part["a"] or "none", part["b"] or "none", part["status"] + (", different inputs" if part["inputs_differ"] else ", same parameter count" if part["status"] == "changed" and _same_size(part) else "")))
-        for layer in part["layers"]:
-            rows.append(("", "  " + show_layer(layer["a"]), "  " + show_layer(layer["b"]), "" if layer["status"] == "same" else layer["status"]))
+        def show(layers, indent):  # a changed block lists its own layers under it
+            for row in layers:
+                x, y, status = row["a"], row["b"], row["status"]
+                cells = [indent + show_layer(v) for v in (x, y)]
+                if status == "not recorded":
+                    cells = [c if v else indent + "not recorded" for v, c in zip((x, y), cells)]
+                note = "" if status in ("same", "not recorded") else status + (f": {row['note']}" if "note" in row else "")
+                rows.append(("", *cells, note))
+                show([r for r in row.get("layers", []) if r["status"] != "same"], indent + "  ")
+
+        show(part["layers"], "  ")
     widths = [min(44, max(len(r[i]) for r in rows if r)) for i in range(3)]
-    return "\n".join("" if r is None else "  ".join([*(c.ljust(w) for c, w in zip(r, widths)), r[3]]).rstrip() for r in rows)
+    table = "\n".join("" if r is None else "  ".join([*(c.ljust(w) for c, w in zip(r, widths)), r[3]]).rstrip() for r in rows)
+    return "\n\n".join([table, *result["notes"]])
 
 
 # --- commands ---------------------------------------------------------------------------------------------------------
@@ -1197,7 +2368,14 @@ def load_policies(models: list[Any], info: list[Any] | None) -> list[dict[str, A
         if str(extra) != "-":
             if policy is None:
                 raise ValueError(f"{Path(extra).name} describes a model that was left out")
+            if Path(extra).suffix.lower() in (".yaml", ".yml") and importlib.util.find_spec("yaml") is None:
+                raise ValueError("YAML files need the yaml package. Install it with: pip install pyyaml")
+            own = policy["facts"].get("training_steps")
             policy = with_info(policy, extra)
+            typed = policy["facts"].get("training_steps")
+            if own and typed != own:
+                print(f"Note: training steps for {model} come from {Path(extra).name}: {show_fact('training_steps', typed)}. "
+                      f"The model file says {show_fact('training_steps', own)}.", file=sys.stderr)
         out.append(policy)
     return out
 
@@ -1224,6 +2402,16 @@ def register(subparsers) -> None:
 
 
 def run(args) -> int:
+    try:
+        return _run(args)
+    except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError) as exc:
+        print(f"policydiff policies: {exc}", file=sys.stderr)  # without the usage text, which hides the reason
+        return 2
+
+
+def _run(args) -> int:
+    if args.add_to and args.json:
+        raise ValueError("--json prints a comparison and --add-to writes a recording. Use one at a time")
     if bool(args.add_to) != bool(args.output):
         raise ValueError("Use --add-to PAIR and -o OUTPUT together")
     if args.models == ["-", "-"]:
@@ -1244,6 +2432,9 @@ def run(args) -> int:
             validate(ep)
         _write_json(args.output, episodes)
         print(f"Wrote {args.output} with model info for {'both policies' if a and b else 'one policy'}.")
+        for model, run_, policy in zip(args.models, episodes[0]["runs"], (a, b)):
+            if policy is not None:
+                print(f"  {model} -> run {run_.get('name', '?')!r}")
     elif args.json:
         print(json.dumps({"a": a, "b": b, **compare(a, b)}, indent=2))
     else:

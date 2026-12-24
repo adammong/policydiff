@@ -57,6 +57,15 @@ policydiff policies baseline.pt candidate.onnx --info baseline.yaml candidate.ya
 
 This prints both models' parameters, precision, inputs, outputs and training steps, then lines up their layers and marks what is the same, changed or only in one. `--json` prints everything. `--add-to` stores both summaries in a recording, which the new review page in `mockup/` then shows in its Model tab. The viewer that `policydiff compare` opens doesn't show it yet.
 
+To open the review page, run these from a checkout of the repository, then drop `pair-with-models.json.gz` on either box:
+
+```bash
+python3 mockup/app/build.py          # writes mockup/site/index.html
+open mockup/site/index.html          # or open that file in any modern browser
+```
+
+The terminal and the page use the same words for differences: "Same", "Changed", "Different units", "+27%", "3 times as many" and "Under 1% apart" (the terminal writes them in lower case). A share too small to round to 1% shows as "<1%".
+
 - **Formats**. TorchScript, PyTorch checkpoints, safetensors, ONNX (`onnx` extra), and Orbax, msgpack and npz (`weights` or `jax` extra). A folder can hold sharded safetensors, or one ONNX file per part of a policy.
 - **Safety**. Model code is never run. PyTorch files are read by an allow-list: the classes they name are never imported, and very large or endlessly nested files are refused. PyTorch and safetensors files are read from their index, so size doesn't matter much. An ONNX file is loaded whole, unless its weights are stored in a separate file.
 - **Connections**. ONNX and most TorchScript files say how their parts connect. Checkpoints and safetensors hold names and sizes only.
@@ -69,6 +78,10 @@ hardware: one RTX 4090
 ```
 
 Files that hold only names list their layers by name, and two files can name or merge the same layers differently. When a part is marked changed but has the same parameter count, it may be the same design saved another way.
+
+Layers are lined up block by block. A changed block lists the layers that changed inside it, and a different number of blocks reads as such ("30 vs 40 blocks"), as with one camera against two. Parts are paired by name before shape, so a `_in` layer is never paired with an `_out` one. Activations that a checkpoint, safetensors, npz, Orbax or msgpack file can't record show as "not recorded", not as a difference. Comparing a LoRA adapter with a whole model gives no parameter percentage, because an adapter only holds the changes to its base model.
+
+**Quantized models** (GPTQ, AWQ, bitsandbytes, FP8, and ONNX Runtime's packed weights) are counted at their true size, and a `Quantization` row names the method. Keep `config.json` beside the weights: without it some files don't say how many bits they use, and then no parameter count is shown. A folder can hold one checkpoint or all the shards of one. If it holds several checkpoints, you are asked to pick one.
 
 Optimizer state is never counted. A training-only copy of a network, such as `target_encoder` beside `encoder`, is listed apart from the parameters.
 

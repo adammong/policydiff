@@ -5,6 +5,7 @@ import copyreg
 import importlib.util
 import io
 import json
+import math
 import pickle
 import struct
 import sys
@@ -29,16 +30,19 @@ def has(*names):
     return all(importlib.util.find_spec(n) for n in names)
 
 
-def safetensors(path, tensors, *, size=None):
-    """Write only the index, as if the weights followed it."""
+def safetensors(path, tensors):
+    """Write the index and leave room for the weights, without writing them."""
+    width = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U8": 1, "BOOL": 1}
     index, at = {}, 0
     for name, (dtype, shape) in tensors.items():
-        index[name] = {"dtype": dtype, "shape": shape, "data_offsets": [at, at]}
+        real = isinstance(shape, list) and len(shape) < 9 and all(type(n) is int and n >= 0 for n in shape)
+        end = at + (math.prod(shape) * width[dtype] if real else 0)
+        index[name] = {"dtype": dtype, "shape": shape, "data_offsets": [at, end]}
+        at = end
     head = json.dumps(index).encode()
-    path.write_bytes(struct.pack("<Q", len(head)) + head)
-    if size:
-        with path.open("r+b") as fh:
-            fh.truncate(size)
+    with path.open("wb") as fh:
+        fh.write(struct.pack("<Q", len(head)) + head)
+        fh.truncate(8 + len(head) + at)
     return path
 
 
@@ -71,11 +75,12 @@ class Temp(unittest.TestCase):
 
 class Files(Temp):
     def test_a_huge_file_is_read_from_its_index(self):
-        path = safetensors(self.dir / "big.safetensors", {"actor.0.weight": ("BF16", [60000, 50000])}, size=6_000_000_000)
+        path = safetensors(self.dir / "big.safetensors", {"actor.0.weight": ("BF16", [60000, 50000])})
         got = describe(path)
         self.assertEqual(got["facts"]["parameters"], {"value": 3_000_000_000, "from": "file"})
         self.assertEqual(got["facts"]["precision"]["value"], {"bfloat16": 3_000_000_000})
-        self.assertEqual(got["facts"]["file_size"]["value"], 6_000_000_000)
+        self.assertEqual(got["facts"]["file_size"]["value"], path.stat().st_size)
+        self.assertGreater(path.stat().st_size, 6_000_000_000)
 
     def test_repeated_blocks_are_stored_once_and_counted(self):
         tensors = {"embed.weight": ("F32", [10, 4])}
@@ -205,7 +210,7 @@ class Torch(Temp):
                 got = describe(path)
                 self.assertEqual(got["facts"]["precision"]["value"], {"float32": 16, "float16": 8})
                 self.assertEqual(got["facts"]["training_steps"], {"value": 1500, "unit": "iterations", "from": "file"})
-                self.assertEqual([p["id"] for p in got["parts"]], ["actor"])
+                self.assertEqual([p["id"] for p in got["parts"]], ["actor", "tied"])  # shown, but counted once
 
     def test_training_leftovers_are_not_part_of_the_model(self):
         import torch

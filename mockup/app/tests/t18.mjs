@@ -14,7 +14,7 @@ export default async (a, p) => {
 
   if (process.env.CASES) {
     const cases = JSON.parse(readFileSync(process.env.CASES, 'utf8')); let bad = 0; await a.go(p);
-    for (let i = 0; i < cases.length; i += 50) bad += await a.ev(`const C=${JSON.stringify(cases.slice(i, i + 50))};return C.filter(c=>{const r=compareModels(c.a,c.b);return !policyOk(c.a)||JSON.stringify([r.facts.map(f=>[f.key,f.status]),r.facts.map(f=>factText(f.key,f.a)),r.parts.map(q=>[q.a?.id??null,q.b?.id??null,q.status,q.fed,q.layers.map(l=>l.status)])])!==JSON.stringify([c.facts,c.text,c.parts])}).length`);
+    for (let i = 0; i < cases.length; i += 50) bad += await a.ev(`const C=${JSON.stringify(cases.slice(i, i + 50))};const sort=o=>Array.isArray(o)?o.map(sort):o&&typeof o==='object'?Object.fromEntries(Object.keys(o).sort().map(k=>[k,sort(o[k])])):o,rows=L=>L.map(l=>[l.status,l.note??null,l.a,l.b,rows(l.layers||[])]);return C.filter(c=>{const r=compareModels(c.a,c.b);return !policyOk(c.a)||JSON.stringify(sort([r.facts.map(f=>[f.key,f.status]),r.facts.map(f=>factText(f.key,f.a)),r.parts.map(q=>[q.a?.id??null,q.b?.id??null,q.status,q.fed,rows(q.layers)]),r.notes,r.facts.map(f=>f.note??null)]))!==JSON.stringify(sort([c.facts,c.text,c.parts,c.notes,c.factNotes]))}).length`);
     ok(`page and command agree on ${cases.length} random pairs`, !bad, bad);
   }
 

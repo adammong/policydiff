@@ -33,7 +33,7 @@ export default async (a, p) => {
   await a.go(p); await same({ has_rewards: true, score: 5 }, { has_rewards: true, score: 1 }); ok('equal signals don’t hide a score', /signals are identical, but the scores differ/.test(await text('#happened')), await text('#happened'));
   await a.go(p); await same({}, {}); ok('identical runs say so', /are identical/.test(await text('#happened')), await text('#happened'));
   const s = { has_rewards: true, score: 3 }; await a.go(p); await files(write('part.json', [ep([run('policy-old', s), run('policy-new', s)]), ep([run('policy-old'), run('policy-new')], { seed: 1 })]));
-  ok('equal scores name the seed they cover', /Seed 0’s scores are equal/.test(await text('#verdict')), await text('#verdict')); ok('names that start alike become Current and New', await a.ev("return cmp.sides.join()==='Current,New'"));
+  ok('equal scores name the seed they cover', /Seed 0’s scores are equal/.test(await text('#verdict')), await text('#verdict')); ok('short names that start alike keep their own', await a.ev("return cmp.sides.join()==='policy-old,policy-new'"));
   await a.ev("$('#newBtn').click()"); await a.sleep(300); ok('New comparison moves the focus to the first box', await a.ev("return document.activeElement===$('.slot')"));
 
   await a.go(p); await files(write('new.json', [ep([run('A'), run('B')], { format: 2 })])); ok('a newer format is refused', !(await open()) && /format 2/.test(await said()), await said());

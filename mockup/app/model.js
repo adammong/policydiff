@@ -1,52 +1,146 @@
 // ---------- the models behind the policies
 // Lines up two models the way policydiff/policy_info.py does. Keep the two in step.
-const FACTS={parameters:'Parameters',training_copies:'Training-only copies',precision:'Precision',inputs:'Inputs',outputs:'Outputs',activations:'Activations',file_size:'File size',training_steps:'Training steps',training_time:'Training time'};
+const FACTS={parameters:'Parameters',training_copies:'Training-only copies',precision:'Precision',inputs:'Inputs',outputs:'Outputs',activations:'Activations',quantization:'Quantization',adapter:'Adapter',file_size:'File size',training_steps:'Training steps',training_time:'Training time'};
 const ACTS=['ELU','ReLU','Tanh','SiLU','GELU','LeakyReLU','Sigmoid','Softplus','Mish','Softmax','CELU','SELU'];
 const isCount=v=>Number.isInteger(v)&&v>=0,sorted=o=>Array.isArray(o)?o.map(sorted):isObj(o)?Object.fromEntries(Object.keys(o).sort().map(k=>[k,sorted(o[k])])):o;
-const layerKey=x=>{const{name,...q}=x;return JSON.stringify(sorted(q))};
 function policyOk(p){if(!isObj(p)||!isObj(p.facts)||!Array.isArray(p.parts)||typeof p.file!=='string'||typeof p.format!=='string'||!['string','undefined'].includes(typeof p.output))return false;
  const fact=([k,f])=>{if(!isObj(f)||!['file','you'].includes(f.from)||!['string','undefined'].includes(typeof f.unit))return false;const v=f.value;return k==='precision'?isObj(v)&&Object.keys(v).length>0&&Object.values(v).every(isCount):['parameters','inputs','outputs','file_size'].includes(k)?isCount(v):typeof v==='string'||isNum(v)};
- const layers=(L,d=0)=>d<=20&&Array.isArray(L)&&L.every(x=>isObj(x)&&typeof x.op==='string'&&['in','out','parameters','count','depth','directions'].every(k=>!(k in x)||isCount(x[k]))&&(!('layers'in x)||layers(x.layers,d+1)));
+ const layers=(L,d=0)=>d<=20&&Array.isArray(L)&&L.every(x=>isObj(x)&&typeof x.op==='string'&&['in','out','parameters','count','depth','directions','rank'].every(k=>!(k in x)||isCount(x[k]))&&(!('layers'in x)||layers(x.layers,d+1)));
  return Object.entries(p.facts).every(fact)&&p.parts.every(q=>isObj(q)&&typeof q.id==='string'&&layers(q.layers)&&(q.inputs===undefined||Array.isArray(q.inputs)&&q.inputs.every(s=>typeof s==='string')))&&new Set(p.parts.map(q=>q.id)).size===p.parts.length}
-const worth=x=>x.parameters?4:1,total=L=>L.reduce((s,x)=>s+worth(x),0);
-function alignLayers(a,b){if(a.length*b.length>4e6)throw Error('These models have too many layers to line up');const A=a.map(layerKey),B=b.map(layerKey),best=Array.from({length:a.length+1},()=>new Int32Array(b.length+1)),score=(i,j)=>A[i]===B[j]?worth(a[i]):a[i].op===b[j].op?1:0;
+const SILENT=['pytorch','safetensors','npz','msgpack','orbax'],OPPOSITES=[['in','out'],['input','output'],['down','up'],['encoder','decoder']];
+// What makes two layers alike. quiet: one file can't record activations, so leave them out.
+const alikePart=(x,quiet)=>{const{name,layers,...q}=x;if(layers)q.layers=layers.filter(k=>!(quiet&&ACTS.includes(k.op))).map(k=>alikePart(k,quiet));return q};
+const layerKey=(x,quiet)=>JSON.stringify(sorted(alikePart(x,quiet)));
+const worth=(x,quiet)=>x.op==='Block'?(x.layers||[]).reduce((s,k)=>s+worth(k,quiet),0):ACTS.includes(x.op)?(quiet?0:1):x.parameters?4:1;
+// One layer, or one block of a run of blocks, so that a run can be split where the other model differs.
+function unitsOf(L,quiet){const total=L.reduce((s,x)=>s+(x.op==='Block'?x.count??1:0),0),out=[];
+ for(const x of L){const size=x.parameters||0;if(x.op!=='Block'){out.push({x,n:1,p:size,key:layerKey(x,quiet),worth:worth(x,quiet)});continue}
+  const count=x.count??1,split=count&&total<=2000?count:1,{count:c,parameters:q,...rest}=x,one={x,n:Math.floor(count/split),p:Math.floor(size/split),key:layerKey(rest,quiet),worth:worth(x,quiet)};
+  out.push({...one,p:one.p+size%split});for(let i=1;i<split;i++)out.push(one)}
+ return out}
+// The layers a block stands for, written out, as [key, op]. Stops growing after a few hundred.
+function flat(x,quiet,out){if(x.op==='Block'){for(let i=0,n=Math.min(x.count??1,500);i<n;i++){const had=out.length;for(const k of x.layers||[]){if(out.length>500)return out;flat(k,quiet,out)}if(out.length===had)break}}// empty blocks, nested with large counts, would take forever
+else if(!(quiet&&ACTS.includes(x.op)))out.push([layerKey(x,quiet),x.op]);return out}
+// Write layers as blocks where the other model has a block of the same layers, as with one camera against two.
+function fold(layers,other,quiet){const blocks=new Map;for(const x of other)if(x.op==='Block'){const want=[];for(const k of x.layers||[])flat(k,quiet,want);const id=want.map(w=>w[0]).sort().join('\n');if(want.length>1&&want.length<=500&&!blocks.has(id))blocks.set(id,want)}
+ if(layers.length>2000)return layers;
+ for(const want of[...blocks.values()].slice(0,50)){const keys=want.map(w=>w[0]),ops=want.map(w=>w[1]).sort().join();
+  const end=i=>{const got=[];let j=i;while(j<layers.length&&got.length<want.length)flat(layers[j++],quiet,got);if(got.length!==want.length||j-i===1&&layers[i].op==='Block')return null;
+   const left=[...keys];for(const[k]of got){const at=left.indexOf(k);if(at>=0)left.splice(at,1)}
+   // Nearly the same is enough for a long block: one size may differ between the two models.
+   if(left.length&&(want.length<8||left.length*4>want.length||got.map(w=>w[1]).sort().join()!==ops))return null;
+   while(quiet&&j<layers.length&&ACTS.includes(layers[j].op))j++;return j};
+  const out=[],run=(i,j)=>layerKey({op:'',layers:layers.slice(i,j)},quiet);
+  for(let i=0;i<layers.length;){const first=end(i);let j=first,runs=0,last=i;while(j!==null){runs++;last=j;j=end(last);if(j!==null&&run(last,j)!==run(i,first))j=null}
+   // One copy of a few layers proves little, unless it is all there is.
+   if(runs&&(runs>1||want.length>=8||i===0&&last===layers.length)){out.push({op:'Block',count:runs,layers:layers.slice(i,first),parameters:layers.slice(i,last).reduce((s,x)=>s+(x.parameters||0),0)});i=last}else out.push(layers[i++])}
+  layers=out}
+ return layers}
+function table(a,b,quiet,seen){if(a.length*b.length>4e6)throw Error('These models have too many layers to line up');const best=Array.from({length:a.length+1},()=>new Int32Array(b.length+1));
+ const score=(i,j)=>{const u=a[i],v=b[j],x=u.x,y=v.x;if(u.key===v.key)return u.worth;
+  if(x.op==='Block'&&y.op==='Block'){const id=u.key+'\n'+v.key;if(!seen.has(id))seen.set(id,Math.max(table(unitsOf(x.layers||[],quiet),unitsOf(y.layers||[],quiet),quiet,seen).best[0][0],1));return seen.get(id)}
+  return x.op===y.op?1:(x.op==='LoRA'||y.op==='LoRA')&&x.in===y.in&&x.out===y.out?1:0};
  for(let i=a.length-1;i>=0;i--)for(let j=b.length-1;j>=0;j--){const s=score(i,j);best[i][j]=Math.max(best[i+1][j],best[i][j+1],s?best[i+1][j+1]+s:0)}
- const rows=[];let i=0,j=0;while(i<a.length||j<b.length){if(i<a.length&&j<b.length&&score(i,j)&&best[i][j]===best[i+1][j+1]+score(i,j))rows.push([a[i++],b[j++]]);else if(i<a.length&&(j===b.length||best[i][j]===best[i+1][j]))rows.push([a[i++],null]);else rows.push([null,b[j++]])}
- return{rows,alike:best[0][0]/Math.max(total(a),total(b),1)}}
-// Files that list layers by name only can hold the same layers in another order.
-function anyOrder(rows){const spare=new Map,gone=new Set;rows.forEach(([x,y],n)=>{if(!x){const k=layerKey(y);spare.set(k,[...spare.get(k)||[],n])}});return rows.map(([x,y])=>{if(!y){const q=spare.get(layerKey(x));if(q?.length){const n=q.shift();gone.add(n);y=rows[n][1]}}return[x,y]}).filter((r,n)=>!gone.has(n))}
+ return{best,score}}
+const before=(A,B)=>{for(let i=0;i<Math.min(A.length,B.length);i++)if(A[i].key!==B[i].key)return A[i].key<B[i].key;return A.length<B.length};
+// Lines up two lists block by block. alike is from 0 to 1; both tells near-ties apart.
+function alignLayers(a,b,quiet){let ua=unitsOf(fold(a,b,quiet),quiet),ub=unitsOf(fold(b,a,quiet),quiet);const swap=before(ub,ua);if(swap)[ua,ub]=[ub,ua];// one way round, so that swapping A and B mirrors the result
+ const{best,score}=table(ua,ub,quiet,new Map);let rows=[],i=0,j=0;
+ while(i<ua.length||j<ub.length){if(i<ua.length&&j<ub.length&&score(i,j)&&best[i][j]===best[i+1][j+1]+score(i,j))rows.push([ua[i++],ub[j++]]);else if(i<ua.length&&(j===ub.length||best[i][j]===best[i+1][j]))rows.push([ua[i++],null]);else rows.push([null,ub[j++]])}
+ if(swap)rows=rows.map(([x,y])=>[y,x]);const ta=ua.reduce((s,u)=>s+u.worth,0),tb=ub.reduce((s,u)=>s+u.worth,0);
+ return{rows,alike:best[0][0]/Math.max(ta,tb,1),both:2*best[0][0]/Math.max(ta+tb,1)}}
+// Files that list layers by name only can hold the same layers in another order, so identical ones are paired first.
+function anyOrder(rows){const spare=[new Map,new Map],moved=new Map,taken=[new Set,new Set];
+ rows.forEach((row,n)=>{if(row[0]&&row[1]&&row[0].key===row[1].key)return;for(const side of[0,1]){if(!row[side])continue;const key=row[side].key,m=spare[1-side].get(key)?.shift();
+  if(m===undefined){if(!spare[side].has(key))spare[side].set(key,[]);spare[side].get(key).push(n)}else{const pair=side?[rows[m][0],row[1]]:[row[0],rows[m][1]];if(!moved.has(m))moved.set(m,[]);moved.get(m).push({n,ids:pair.map(u=>u.key).sort(),pair});taken[side].add(n);taken[1-side].add(m)}}});// the pair goes where the first of the two was
+ const cmp=(p,q)=>p<q?-1:p>q?1:0;
+ return rows.flatMap((row,n)=>{const left=[0,1].map(k=>taken[k].has(n)?null:row[k]);return[...(moved.get(n)||[]).sort((p,q)=>p.n-q.n||cmp(p.ids[0],q.ids[0])||cmp(p.ids[1],q.ids[1])).map(e=>e.pair),...(left[0]||left[1]?[left]:[])]})}
 const status=(x,y,same)=>!y?'only in A':!x?'only in B':same?'same':'changed';
-function compareModels(a,b){const pa=[...a.parts],pb=[...b.parts],pairs=[],take=(x,y)=>{pairs.push([x,y]);pa.splice(pa.indexOf(x),1);pb.splice(pb.indexOf(y),1)};
+// Puts neighbouring blocks that line up the same way back together, extra copies included.
+// the inner layers too: blocks alike but for an activation stay apart, so that none is hidden
+function runsOf(rows){const kind=r=>JSON.stringify(r.map(s=>s.length?[s[0].key,sorted(s[0].x.layers||null)]:null)),block=u=>u.x.op==='Block';
+ // one-sided copies of the block that a two-sided run already holds
+ const extra=(more,run)=>{const one=[0,1].filter(k=>more[k].length);return one.length===1&&run.every(s=>s.length)&&[...more,...run].every(s=>s.slice(0,1).every(block))&&kind([more[one[0]]])===kind([run[one[0]]])};
+ const out=[],join=(p,q)=>[0,1].forEach(k=>{for(const u of q[k])p[k].push(u)});
+ for(const[x,y]of rows){const run=[x?[x]:[],y?[y]:[]],last=out[out.length-1];if(last&&kind(last)===kind(run)&&[x,y].every(u=>!u||block(u)))join(last,run);else out.push(run)}
+ const done=[];for(const run of out){const last=done[done.length-1];if(last&&(extra(run,last)||extra(last,run)))join(last,run);else done.push(run)}
+ return done}
+function sideOf(U){if(!U.length)return null;const x=U[0].x;if(x.op!=='Block')return x;const count=U.reduce((s,u)=>s+u.n,0),size=U.reduce((s,u)=>s+u.p,0);
+ return count===(x.count??1)&&size===(x.parameters||0)?x:{...x,count,...('parameters'in x?{parameters:size}:{})}}
+function layerRows(a,b,quiet,ordered,silent){let lined=alignLayers(a,b,quiet).rows;if(!ordered)lined=anyOrder(lined);
+ return runsOf(lined).map(([U,V])=>{const x=sideOf(U),y=sideOf(V),more={};let s;
+  if(!x||!y)s=silent[y?0:1]&&ACTS.includes((x||y).op)?'not recorded':status(x,y,false);
+  else if(x.op==='Block'&&y.op==='Block'){const inner=U[0].key!==V[0].key?layerRows(x.layers||[],y.layers||[],quiet,ordered,silent):[],differ=inner.some(r=>r.status!=='same'&&r.status!=='not recorded'),m=x.count??1,n=y.count??1;if(differ)more.layers=inner;if(m!==n)more.note=`${m} vs ${n} blocks`;s=differ||m!==n?'changed':'same'}
+  else s=status(x,y,U[0].key===V[0].key);
+  return{a:x,b:y,status:s,...more}})}
+// How alike two part names are, from 0 to 1, or -1 for opposites such as mlp_in and mlp_out.
+function nameAlike(x,y){const words=s=>new Set(s.toLowerCase().split(/[._ ]+/).filter(Boolean)),wx=words(x),wy=words(y);
+ for(const[one,two]of OPPOSITES)for(const[p,q]of[[one,two],[two,one]])if(wx.has(p)&&!wy.has(p)&&wy.has(q)&&!wx.has(q))return-1;
+ const tail=s=>s.includes('.')?s.slice(s.indexOf('.')+1):'',ex=tail(x),ey=tail(y);
+ if(ex&&(ex===y||ex===ey)||ey&&ey===x)return .9;// the same part under another prefix
+ const shared=[...wx].filter(w=>wy.has(w)).length;return shared/Math.max(wx.size+wy.size-shared,1)}
+// Whether two parts could be one that changed size: mostly the same types, taking or giving the same size.
+function widened(x,y){const[a,b]=[x,y].map(p=>{const out=[];p.layers.forEach(l=>flat(l,true,out));return out}),left=b.map(w=>w[1]);for(const[,op]of a){const at=left.indexOf(op);if(at>=0)left.splice(at,1)}
+ if(2*(b.length-left.length)<Math.max(a.length,b.length,1))return false;
+ const sizes=p=>['in','out'].map(k=>p.layers.filter(z=>k in z).map(z=>z[k])),[xi,xo]=sizes(x),[yi,yo]=sizes(y);
+ return xi.length>0&&xi[0]===yi[0]||xo.length>0&&xo[xo.length-1]===yo[yo.length-1]}
+function compareModels(a,b){const pa=[...a.parts],pb=[...b.parts],pairs=[],silent=[SILENT.includes(a.format),SILENT.includes(b.format)],quiet=silent.includes(true),take=(x,y)=>{pairs.push([x,y]);pa.splice(pa.indexOf(x),1);pb.splice(pb.indexOf(y),1)};
  for(const x of[...pa]){const y=pb.find(p=>p.id===x.id);if(y)take(x,y)}
- for(const[role,enough]of[[(m,p)=>p.id===m.output,.3],[(m,p)=>p.inputs?.length===1&&p.inputs[0]==='input',.5]]){const x=pa.find(p=>role(a,p)),y=pb.find(p=>role(b,p));if(x&&y&&alignLayers(x.layers,y.layers).alike>=enough)take(x,y)}
- const many=L=>L.reduce((s,p)=>s+p.layers.length,0);if(many(pa)*many(pb)<=4e6)pa.flatMap((x,i)=>pb.map((y,j)=>({s:alignLayers(x.layers,y.layers).alike,i,j,x,y}))).sort((p,q)=>q.s-p.s||p.i-q.i||p.j-q.j).forEach(({s,x,y})=>{if(s>=.5&&pa.includes(x)&&pb.includes(y))take(x,y)});
+ // takes the most alike pairs first, judged by name and then by layers
+ const best=(enoughName,enough)=>{const found=[];pa.forEach((x,i)=>pb.forEach((y,j)=>{const name=nameAlike(x.id,y.id);if(name<enoughName)return;const{alike,both}=alignLayers(x.layers,y.layers,quiet);if(alike>=enough)found.push({r:[...(enoughName>0?[name,both]:[both,name]),-i-j,-Math.abs(i-j)],ids:[x.id,y.id].sort(),x,y})}));
+  const cmp=(p,q)=>p<q?-1:p>q?1:0;found.sort((p,q)=>{for(let k=0;k<4;k++)if(p.r[k]!==q.r[k])return q.r[k]-p.r[k];return cmp(q.ids[0],p.ids[0])||cmp(q.ids[1],p.ids[1])}).forEach(({x,y})=>{if(pa.includes(x)&&pb.includes(y))take(x,y)})};
+ const many=L=>L.reduce((s,p)=>s+p.layers.length,0),big=many(pa)*many(pb)>4e6;if(!big)best(.6,.25);// names that nearly match
+ for(const[role,enough]of[[(m,p)=>p.id===m.output,.3],[(m,p)=>p.inputs?.length===1&&p.inputs[0]==='input',.5]]){const x=pa.find(p=>role(a,p)),y=pb.find(p=>role(b,p));if(x&&y&&nameAlike(x.id,y.id)>=0&&alignLayers(x.layers,y.layers,quiet).alike>=enough)take(x,y)}
+ if(!big)best(0,.5);
+ if(pa.length===1&&pb.length===1&&nameAlike(pa[0].id,pb[0].id)>=0&&widened(pa[0],pb[0]))take(pa[0],pb[0]);// nothing else could match either of them
  const order=a.parts.map(x=>[x,pairs.find(p=>p[0]===x)?.[1]||null]);b.parts.forEach((y,n)=>{if(pairs.some(p=>p[1]===y))return;const prev=b.parts[n-1];order.splice(n?order.findIndex(p=>p[1]===prev)+1:0,0,[null,y])});
- const twin=new Map(pairs.map(([x,y])=>[x.id,y.id])),parts=order.map(([x,y])=>{const fed=!!(x?.inputs?.length&&y?.inputs?.length)&&[...new Set(x.inputs.map(i=>twin.get(i)??i))].sort().join('\0')!==[...new Set(y.inputs)].sort().join('\0');const lined=alignLayers(x?.layers||[],y?.layers||[]).rows,layers=(x&&y&&!(x.inputs?.length&&y.inputs?.length)?anyOrder(lined):lined).map(([p,q])=>({a:p,b:q,status:status(p,q,p&&q&&layerKey(p)===layerKey(q))}));return{a:x,b:y,status:status(x,y,!fed&&layers.every(r=>r.status==='same')),fed,layers}});
- return{facts:factRows(a,b),parts}}
+ const twin=new Map(pairs.map(([x,y])=>[x.id,y.id])),notes=new Set,parts=order.map(([x,y])=>{const fed=!!(x?.inputs?.length&&y?.inputs?.length)&&[...new Set(x.inputs.map(i=>twin.get(i)??i))].sort().join('\0')!==[...new Set(y.inputs)].sort().join('\0');
+  const layers=layerRows(x?.layers||[],y?.layers||[],quiet,!(x&&y)||!!(x.inputs?.length&&y.inputs?.length),silent);
+  if(x&&y)for(const r of layers){const z=r.a||r.b;if(r.status.startsWith('only')&&z.op==='Embedding'&&[x,y].every(p=>p.layers.some(w=>w.op==='Linear'&&w.in===z.out&&w.out===z.in)))notes.add(`Only one file stores an Embedding of ${z.in} x ${z.out}, the size of an output layer in both. Some files save one shared weight twice; names and sizes can't tell whether this is one.`)}
+  return{a:x,b:y,status:status(x,y,!fed&&layers.every(r=>r.status==='same'||r.status==='not recorded')),fed,layers}});
+ const facts=factRows(a,b);if(silent[0]&&silent[1]&&!facts.some(f=>f.key==='activations'))notes.add("Neither file records activations or the order layers run in, so differences in those can't be seen.");
+ return{facts,parts,notes:[...notes]}}
 function factsOf(p){if(!p)return{};const names=new Set,walk=L=>L.forEach(x=>{if(ACTS.includes(x.op))names.add(x.op);walk(x.layers||[])});p.parts.forEach(q=>walk(q.layers));return{...(names.size?{activations:{value:[...names].join(', '),from:'file'}}:{}),...p.facts}}
-function factRows(a,b){const A=factsOf(a),B=factsOf(b),own=k=>Object.hasOwn(A,k)||Object.hasOwn(B,k),keys=[...Object.keys(FACTS).filter(k=>own(k)||k==='training_steps'),...new Set([...Object.keys(A),...Object.keys(B)].filter(k=>!Object.hasOwn(FACTS,k)))];
- return keys.map(k=>{const x=Object.hasOwn(A,k)?A[k]:null,y=Object.hasOwn(B,k)?B[k]:null;return{key:k,a:x,b:y,status:x||y?status(x,y,x&&y&&factText(k,x)===factText(k,y)&&(k==='precision'||x.value===y.value&&(x.unit||'')===(y.unit||''))):'not provided'}})}
+function factRows(a,b){const A=factsOf(a),B=factsOf(b),own=k=>Object.hasOwn(A,k)||Object.hasOwn(B,k),keys=[...Object.keys(FACTS).filter(k=>own(k)||k==='training_steps'),...new Set([...Object.keys(A),...Object.keys(B)].filter(k=>!Object.hasOwn(FACTS,k)))],set=v=>String(v).split(', ').sort().join(', ');
+ return keys.map(k=>{const x=Object.hasOwn(A,k)?A[k]:null,y=Object.hasOwn(B,k)?B[k]:null,same=x&&y&&(k==='activations'?set(x.value)===set(y.value):factText(k,x)===factText(k,y)&&(k==='precision'||x.value===y.value&&(x.unit||'')===(y.unit||'')));
+  const unrecorded=k==='activations'&&(!x&&SILENT.includes(a?.format)||!y&&SILENT.includes(b?.format)),adapter=k==='parameters'&&x&&y&&Object.hasOwn(A,'adapter')!==Object.hasOwn(B,'adapter');
+  return{key:k,a:x,b:y,status:unrecorded?'not recorded':x||y?status(x,y,same):'not provided',...(adapter?{note:'one is an adapter'}:{})}})}
 const whole=v=>{if(v&&Math.abs(v)<1e-3){const[d,e]=v.toExponential(2).split('e');return`${+d}e${+e}`}return v.toLocaleString('en-US',{maximumFractionDigits:6})},brief=v=>v>=1e9?+(v/1e9).toPrecision(3)+'B':v>=1e6?+(v/1e6).toPrecision(3)+'M':v>=1e4?Math.round(v/1e3)+'K':whole(v);
-function factText(k,f){if(!f)return'Not provided';const v=f.value;if(k==='precision'){const t=Object.values(v).reduce((s,n)=>s+n,0)||1,e=Object.entries(v).sort((p,q)=>q[1]-p[1]||(p[0]<q[0]?-1:1));return e.map(([n,c])=>e.length>1?`${n} ${Math.floor(c/t*100+.5)}%`:n).join(', ')}
+// Short texts for two counts, with a digit more if needed to tell them apart. null if they still look alike.
+const briefs=(x,y)=>{const p=[brief(x),brief(y)];if(x===y||p[0]!==p[1])return p;const[s,u]=[[1e9,'B'],[1e6,'M'],[1,'K']].find(([s])=>x>=s||s===1),q=[x,y].map(v=>(v/(u==='K'?1e3:s)).toPrecision(4)+u);return q[0]!==q[1]?q:null};
+const share=(c,t)=>{const p=Math.floor(c/t*100+.5);return c&&!p?'<1%':p===100&&c<t?'>99%':p+'%'};
+function factText(k,f){if(!f)return'Not provided';const v=f.value;if(k==='precision'){const t=Object.values(v).reduce((s,n)=>s+n,0)||1,e=Object.entries(v).sort((p,q)=>q[1]-p[1]||(p[0]<q[0]?-1:1));return e.map(([n,c])=>e.length>1?`${n} ${share(c,t)}`:n).join(', ')}
  if(k==='file_size'){const[s,u]=[[1e9,'GB'],[1e6,'MB'],[1e3,'KB'],[1,'bytes']].find(([s])=>v>=s||s===1);return(s===1?v:(v/s).toFixed(1))+' '+u}
  return(typeof v==='number'?whole(v):v)+(f.unit?' '+f.unit:'')}
 function layerText(x){if(!x)return'';if(x.op==='Block')return`${plural(x.count??1,'block')} of ${plural(x.layers?.length||0,'layer')}`;
- return x.op+('in'in x?` ${x.in} → ${x.out??'?'}`:'out'in x?' '+x.out:Array.isArray(x.shape)?' '+(x.shape.join(' × ')||1):'')+(Array.isArray(x.kernel)?`, kernel ${x.kernel.join('×')}`:'')+('depth'in x?`, ${x.depth} deep`:'')+(x.directions===2?', both directions':'')}
+ return x.op+('in'in x?` ${x.in} → ${x.out??'?'}`:'out'in x?' '+x.out:Array.isArray(x.shape)?' '+(x.shape.join(' × ')||1):'')+(Array.isArray(x.kernel)?`, kernel ${x.kernel.join('×')}`:'')+('rank'in x?`, rank ${x.rank}`:'')+('depth'in x?`, ${x.depth} deep`:'')+(x.directions===2?', both directions':'')}
+// Layers with every block written out, so that a stack of 28 blocks doesn't read as one layer.
+const deep=L=>L.reduce((s,x)=>s+(x.op==='Block'?(x.count??1)*deep(x.layers||[]):1),0);
 const modelsOf=c=>[0,1].map(k=>c.raw.map(e=>e.runs[k]?.policy).find(Boolean)||null),hasModels=c=>modelsOf(c).some(Boolean);
 // "2× as many" reads better than a large percentage.
-function ratio(x,y){if(!x||x===y)return'';const r=y/x;return Math.abs(r-1)<.005?'Under 1% apart':r>=2?`${r>=10?Math.round(r):+r.toFixed(1)} times as many`:(r>1?'+':'−')+Math.round(Math.abs(r-1)*100)+'%'}
-function modelLine(){const[a,b]=modelsOf(cmp),bits=[],two=(k,w)=>{const x=a?.facts[k]?.value,y=b?.facts[k]?.value;if(x==null&&y==null)return;const t=v=>v==null?'?':brief(v);bits.push(x==null||y==null?`${cmp.sides[x==null?1:0]}: ${t(x??y)} ${w}`:x===y?`${t(x)} ${w} each`:`${t(x)} vs ${t(y)} ${w}`)};two('parameters','parameters');if(a?.facts.inputs&&b?.facts.inputs)two('inputs','inputs');$('#modelsT').replaceChildren(bits[0]||'',...(bits[1]?[span('wide',' · '+bits[1])]:[]))}
+const times=r=>{const[s,w]=r>=1e9?[1e9,' billion']:r>=1e6?[1e6,' million']:[1,''];return(w?+(r/s).toPrecision(2):r>=10?Math.round(r):+r.toFixed(1)).toLocaleString('en-US')+w};
+function ratio(x,y,many='many',fewer='fewer'){if(!x||x===y)return'';const r=y/x,p=Math.round(Math.abs(r-1)*100);return Math.abs(r-1)<.005?'Under 1% apart':r>=2?`${times(r)} times as ${many}`:r<1&&p===100&&y?`Over 99% ${fewer}`:(r>1?'+':'−')+p+'%'}
+function modelLine(){const[a,b]=modelsOf(cmp),bits=[],two=(k,w)=>{const x=a?.facts[k]?.value,y=b?.facts[k]?.value;if(x==null&&y==null)return;if(x==null||y==null)return bits.push(`${cmp.sides[x==null?1:0]}: ${brief(x??y)} ${w}`);const t=briefs(x,y);bits.push(!t?`about ${brief(x)} ${w} each`:x===y?`${t[0]} ${w} each`:`${t[0]} vs ${t[1]} ${w}`)};two('parameters','parameters');if(a?.facts.inputs&&b?.facts.inputs)two('inputs','inputs');$('#modelsT').replaceChildren(bits[0]||'',...(bits[1]?[span('wide',' · '+bits[1])]:[]))}
 function modelView(){const[a,b]=modelsOf(cmp),box=$('.body>.model'),[A,B]=cmp.sides,say={same:'Same',changed:'Changed','only in A':'Only in '+A,'only in B':'Only in '+B},both=a&&b;
  const tag=s=>span('st '+(s==='same'?'':s==='only in A'?'ca':s==='only in B'?'cb':'ch'),say[s]||'');
- const T=el('table'),H=el('tr');H.append(el('td'),...[[a,A,'ca',0],[b,B,'cb',1]].map(([m,n,c,k])=>{const h=el('th',c,n);h.scope='col';h.title=names()[k];h.append(el('small','soft',m?m.file:'No model info'));return h}),el('td'));T.append(H);
- factRows(a,b).forEach(f=>{const r=el('tr'),h=el('th','',Object.hasOwn(FACTS,f.key)?FACTS[f.key]:cap(f.key.replace(/_/g,' ')));h.scope='row';const cell=x=>{const d=el('td',x?'':'soft',factText(f.key,x));if(x?.from==='you')d.append(el('small','soft','typed in'));return d};
-  const units=f.a&&f.b&&(f.a.unit||'')!==(f.b.unit||'');r.append(h,cell(f.a),cell(f.b),el('td','soft',!f.a||!f.b?'':units?'Different units':f.status==='same'?'Same':f.key==='parameters'?ratio(f.a.value,f.b.value):''));T.append(r)});
+ // Long names may wrap after _ - / or a dot before a letter, never inside a number.
+ const wraps=(e,s)=>{e.append(...String(s).split(/(?<=[_\/-]|\.(?=[A-Za-z]))/).flatMap((p,i)=>i?[el('wbr'),p]:[p]));return e},keep=(e,s)=>{s.split(', ').forEach((p,i)=>e.append(i?', ':'',p.length>18?p:span('nw',p)));return e},role=(e,r)=>{e.setAttribute('role',r);return e};
+ const T=role(el('table'),'table'),H=role(el('tr'),'row');H.append(el('td'),...[[a,A,'ca',0],[b,B,'cb',1]].map(([m,n,c,k])=>{const h=role(el('th',c,n),'columnheader');h.scope='col';h.title=names()[k];h.append(wraps(el('small','soft'),m?m.file:'No model info'));return h}),el('td'));T.append(H);
+ factRows(a,b).forEach(f=>{const r=role(el('tr'),'row'),h=role(el('th','',Object.hasOwn(FACTS,f.key)?FACTS[f.key]:cap(f.key.replace(/_/g,' '))),'rowheader');h.scope='row';const cell=x=>{const d=keep(el('td',x?'':'soft'),!x&&f.status==='not recorded'?'Not recorded':factText(f.key,x));if(x?.from==='you')d.append(el('small','soft','typed in'));return d};
+  const units=f.a&&f.b&&(f.a.unit||'')!==(f.b.unit||''),apart=f.key==='parameters'?ratio(f.a?.value,f.b?.value):f.key==='file_size'?ratio(f.a?.value,f.b?.value,'large','smaller'):'';r.append(h,role(cell(f.a),'cell'),role(cell(f.b),'cell'),role(keep(el('td','soft'),f.note?cap(f.note):!f.a||!f.b||f.status==='not recorded'?'':units?'Different units':f.status==='same'?'Same':apart||(f.status==='changed'?'Changed':'')),'cell'));T.append(r)});
  const out=[T,el('p','soft','Read from the model files. An exported file can leave out parts used only in training.')];
  let c=null;try{c=both?compareModels(a,b):{parts:(a||b).parts.map(p=>({a:a?p:null,b:b?p:null,status:'',layers:p.layers.map(x=>({a:a?x:null,b:b?x:null,status:''}))}))}}catch(e){out.push(el('p','',e.message+'.'))}
  if(c?.parts.length){out.push(el('h3','','Structure'));
-  const fed=p=>p.inputs?.length?'Takes '+p.inputs.map(i=>i==='input'?'the input':i).join(' and '):null,num1=p=>p.layers.reduce((s,x)=>s+(x.parameters||0),0);
-  const card=(p,k)=>{const d=el('span','pc '+(p?'':'gone'));if(!p){d.append(span('soft',both?'None':''));return d}d.append(el('b',k?'cb':'ca',p.id),el('small','soft',`${plural(p.layers.length,'layer')}, ${brief(num1(p))} parameters`));if(fed(p))d.append(el('small','soft',fed(p)));return d};
-  c.parts.forEach(p=>{const d=el('details','part'),s=el('summary');const T=tag(p.status);if(p.fed)T.append(el('small','soft','Different inputs'));else if(p.status==='changed'&&num1(p.a)&&num1(p.a)===num1(p.b))T.append(el('small','soft','Same parameter count'));s.append(card(p.a,0),card(p.b,1),T);d.append(s);d.ontoggle=()=>{if(!d.open||d.children.length>1)return;const L=el('div','ly'),row=(role,...cells)=>{const d=el('div','lr');d.setAttribute('role','row');cells.forEach(c=>c.setAttribute('role',role));d.append(...cells);L.append(d)};L.setAttribute('role','table');L.setAttribute('aria-label','Layers');row('columnheader',span('sr',A),span('sr',B),span('sr','Difference'));p.layers.forEach(r=>{const cell=x=>{const c=span(x?'':'soft',x?layerText(x):p.a&&p.b?'–':'');if(x?.op==='Block'&&x.layers?.length)c.append(el('small','soft',x.layers.map(layerText).join(', ')));if(x?.name)c.append(el('small','soft',String(x.name)));return c};row('cell',cell(r.a),cell(r.b),p.a&&p.b&&r.status!=='same'?tag(r.status):span(''))});d.append(L)};out.push(d)});
+  const fed=p=>p.inputs?.length?'Takes '+p.inputs.map(i=>i==='input'?'the input':i).join(' and '):null,num1=p=>p.layers.some(x=>!('parameters'in x)&&!ACTS.includes(x.op))?null:p.layers.reduce((s,x)=>s+(x.parameters||0),0);
+  const card=(p,k,n)=>{const d=el('span','pc '+(p?'':'gone'));if(!p){d.append(span('soft',both?'None':''));return d}d.append(wraps(el('b',k?'cb':'ca'),p.id),el('small','soft',`${whole(deep(p.layers))} layer${deep(p.layers)===1?'':'s'}, ${n?n+' parameters':'size not known'}`));if(fed(p))d.append(el('small','soft',fed(p)));return d};
+  const counts=p=>{const v=[p.a,p.b].map(q=>q&&num1(q));return v[0]!=null&&v[1]!=null?briefs(...v)||v.map(whole):v.map(n=>n!=null&&brief(n))};
+  c.parts.forEach(p=>{const d=el('details','part'),s=el('summary');const T=tag(p.status);if(p.fed)T.append(el('small','soft','Different inputs'));else if(p.status==='changed'&&num1(p.a)&&num1(p.a)===num1(p.b))T.append(el('small','soft','Same parameter count'));const n=counts(p);s.append(card(p.a,0,n[0]),card(p.b,1,n[1]),T);d.append(s);d.ontoggle=()=>{if(!d.open||d.children.length>1)return;const L=el('div','ly'),row=(role,...cells)=>{const d=el('div','lr');d.setAttribute('role','row');cells.forEach(c=>c.setAttribute('role',role));d.append(...cells);L.append(d)};L.setAttribute('role','table');L.setAttribute('aria-label','Layers');row('columnheader',span('sr',A),span('sr',B),span('sr','Difference'));const show=(layers,deep)=>layers.forEach(r=>{const skip=r.status==='not recorded',cell=x=>{const c=span(x?'':'soft',x?layerText(x):skip?'not recorded':p.a&&p.b?'–':'');if(deep)c.style.paddingLeft=deep*14+'px';if(x?.op==='Block'&&x.layers?.length)c.append(el('small','soft',x.layers.map(layerText).join(', ')));if(x?.name)c.append(wraps(el('small','soft'),{W:'weight',w:'weight',b:'bias'}[String(x.name)]||x.name));return c};let note=span('');if(p.a&&p.b&&r.status!=='same'&&!skip){note=tag(r.status);if(r.note)note.append(el('small','soft',cap(r.note)))}row('cell',cell(r.a),cell(r.b),note);
+   // A changed block lists its own layers under it.
+   if(r.layers)show(r.layers.filter(k=>k.status!=='same'),deep+1)});show(p.layers,0);d.append(L)};out.push(d)});
+  out.push(...(c.notes||[]).map(n=>el('p','soft',n)));
   const dark=[a,b].map((m,k)=>m&&!m.parts.some(p=>p.inputs?.length)?cmp.sides[k]:null).filter(Boolean);if(dark.length)out.push(el('p','soft',`${dark.join(' and ')}: the file doesn’t say how its parts connect.`));
   if(both)out.push(el('p','soft','Same means the same shape, not the same weights. Two files can also name or merge the same layers differently. A difference here doesn’t show what caused a difference in behaviour.'))}
- box.replaceChildren(...out);box.scrollTop=0}
+ box.replaceChildren(...out);box.scrollTop=0;
+ // Say so when the structure starts below the bottom of the box.
+ box.seen?.disconnect();const head=$('h3',box);if(!head)return;const more=el('button','below','Structure below ↓');more.type='button';more.hidden=true;more.onclick=()=>{box.scrollTop+=head.getBoundingClientRect().top-box.getBoundingClientRect().top-8;box.focus({preventScroll:true})};box.append(more);
+ box.seen=new IntersectionObserver(([e])=>more.hidden=e.isIntersecting||!e.rootBounds||e.boundingClientRect.top<e.rootBounds.top,{root:box});box.seen.observe(head)}
