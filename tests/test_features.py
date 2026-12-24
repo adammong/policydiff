@@ -3629,8 +3629,8 @@ class TabularAdapterTests(unittest.TestCase):
             self.assertAlmostEqual(got[1], exp[1])
         # Actions use zero-order hold: 1.0 at t=0.0, 2.0 at t=0.1..0.3, 3.0 at t=0.4
         self.assertEqual([a[0] for a in out_a], [1.0, 2.0, 2.0, 2.0, 3.0])
-        for got, exp in zip(out_r, [0.0, 1.0, 2.0, 3.0, 4.0]):
-            self.assertAlmostEqual(got, exp)
+        # Each reward lands on one frame, so the return stays 5.0.
+        self.assertEqual(out_r, [0.0, 1.0, 0.0, 0.0, 4.0])
 
         # Dict inputs and rewards=None
         _, dict_s, dict_a, none_r = resample_samples(
@@ -3674,7 +3674,7 @@ class TabularAdapterTests(unittest.TestCase):
         # At t=0.15 (index 3): state linearly interpolated to 1.5, action ZOH held at 3.0
         self.assertAlmostEqual(run_auto.frames[3][1], 1.5)
         self.assertAlmostEqual(run_auto.frames[3][2], 3.0)
-        self.assertAlmostEqual(run_auto.frames[3][0], 1.5)
+        self.assertAlmostEqual(sum(f[0] for f in run_auto.frames), 7.0)
 
         # Explicit dt resamples to requested interval
         run_dt, dt_explicit = csv_log(
@@ -3684,6 +3684,7 @@ class TabularAdapterTests(unittest.TestCase):
         self.assertTrue(run_dt.resampled)
         self.assertEqual(len(run_dt.frames), 4)  # 0.0, 0.1, 0.2, 0.3
         self.assertAlmostEqual(run_dt.frames[2][1], 2.0)
+        self.assertAlmostEqual(sum(f[0] for f in run_dt.frames), 7.0)
         self.assertAlmostEqual(run_dt.frames[2][2], 3.0)
 
     def test_tabular_error_cases(self):

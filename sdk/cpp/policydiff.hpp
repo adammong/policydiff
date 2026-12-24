@@ -52,6 +52,15 @@ inline constexpr int kFormatVersion = 1;
 // Ordered (signal_name, value) pair mirroring Python dict insertion order.
 using Field = std::pair<std::string_view, double>;
 
+// A frame reward that may be missing. Converts from double. Unlike
+// std::optional<double>, the conversion is noexcept on every standard library.
+struct Reward {
+    double value = 0.0;
+    bool measured = false;
+    constexpr Reward() noexcept = default;
+    constexpr Reward(double v) noexcept : value(v), measured(true) {}
+};
+
 struct Options {
     std::string task = "Robot";
     std::int64_t seed = 0;
@@ -59,7 +68,8 @@ struct Options {
     std::string name = "Controller";
     std::string source = "Hardware";
     std::string outcome = "Recorded";
-    // Optional hint matching Section 11.1 `has_rewards` (nullopt omits field).
+    // Optional hint matching Section 11.1 `has_rewards` (nullopt infers it from
+    // whether log() is given rewards).
     std::optional<bool> has_rewards = std::nullopt;
     // Flush after this many frames (1 = flush every frame, 0 = flush only when
     // the I/O buffer fills or on explicit flush()/close()).
@@ -391,6 +401,8 @@ public:
           use_gzip_(other.use_gzip_),
           closed_(other.closed_),
           header_written_(other.header_written_),
+          header_unscored_(other.header_unscored_),
+          reward_logged_(other.reward_logged_),
           schema_locked_(other.schema_locked_),
           io_failed_(other.io_failed_),
           ts_mode_(other.ts_mode_),
@@ -427,6 +439,8 @@ public:
             use_gzip_ = other.use_gzip_;
             closed_ = other.closed_;
             header_written_ = other.header_written_;
+            header_unscored_ = other.header_unscored_;
+            reward_logged_ = other.reward_logged_;
             schema_locked_ = other.schema_locked_;
             io_failed_ = other.io_failed_;
             ts_mode_ = other.ts_mode_;
@@ -527,13 +541,15 @@ public:
     }
 
     // Log one frame. Mirrors Python Run.log(state, action, reward, jpeg) with
-    // optional frame timestamp. Never throws; returns false and populates
+    // optional frame timestamp. Omit reward (or pass {}) when it was not
+    // measured, so reward checks report the run as unscored instead of
+    // comparing zeros. Never throws; returns false and populates
     // last_error() on validation or I/O failure.
     bool log(const Field* state,
              std::size_t state_count,
              const Field* action,
              std::size_t action_count,
-             double reward = 0.0,
+             Reward reward = {},
              const std::uint8_t* jpeg = nullptr,
              std::size_t jpeg_size = 0,
              std::optional<double> timestamp = std::nullopt) noexcept {
@@ -561,7 +577,7 @@ public:
         if (jpeg_size > 0 && jpeg == nullptr) {
             return fail("jpeg pointer is null with non-zero jpeg_size");
         }
-        if (!std::isfinite(reward)) {
+        if (!std::isfinite(reward.value)) {
             return fail("Reward must be a finite number");
         }
         for (std::size_t i = 0; i < state_count; ++i) {
@@ -590,7 +606,7 @@ public:
         // frame never leaves a partial record in the stream.
         line_buf_.clear();
         bool ok_fmt = line_buf_.append_sv("{\"type\":\"frame\",\"frame\":[");
-        ok_fmt = ok_fmt && line_buf_.append_double(reward);
+        ok_fmt = ok_fmt && line_buf_.append_double(reward.value);
         for (std::size_t i = 0; ok_fmt && i < state_count; ++i) {
             ok_fmt = line_buf_.append_char(',') &&
                      line_buf_.append_double(state[i].second);
@@ -630,6 +646,7 @@ public:
             }
         }
         if (!header_written_) {
+            header_unscored_ = !options_.has_rewards.has_value() && !reward.measured;
             if (!write_header()) {
                 return false;
             }
@@ -640,7 +657,8 @@ public:
         }
         ts_mode_ = has_ts ? TimestampMode::Present : TimestampMode::Absent;
         ++frame_count_;
-        score_ += reward;
+        score_ += reward.value;
+        reward_logged_ = reward_logged_ || reward.measured;
         ++frames_since_flush_;
         if (options_.flush_interval > 0 &&
             frames_since_flush_ >= options_.flush_interval) {
@@ -654,7 +672,7 @@ public:
 
     bool log(std::initializer_list<Field> state,
              std::initializer_list<Field> action,
-             double reward = 0.0,
+             Reward reward = {},
              const std::uint8_t* jpeg = nullptr,
              std::size_t jpeg_size = 0,
              std::optional<double> timestamp = std::nullopt) noexcept {
@@ -664,7 +682,7 @@ public:
 
     bool log(const std::vector<Field>& state,
              const std::vector<Field>& action,
-             double reward = 0.0,
+             Reward reward = {},
              const std::uint8_t* jpeg = nullptr,
              std::size_t jpeg_size = 0,
              std::optional<double> timestamp = std::nullopt) noexcept {
@@ -715,6 +733,10 @@ public:
                 ok_sum = ok_sum && line_buf_.append_sv(",\"frames\":");
                 ok_sum = ok_sum && line_buf_.append_uint64(
                                        static_cast<std::uint64_t>(frame_count_));
+                if (header_unscored_ && reward_logged_) {
+                    // Rewards started after the header said there were none.
+                    ok_sum = ok_sum && line_buf_.append_sv(",\"has_rewards\":true");
+                }
                 ok_sum = ok_sum && line_buf_.append_sv("}\n");
                 if (!ok_sum) {
                     io_failed_ = true;
@@ -955,6 +977,8 @@ private:
         if (ok_hdr && options_.has_rewards.has_value()) {
             ok_hdr = header_buf.append_sv(",\"has_rewards\":") &&
                      header_buf.append_sv(*options_.has_rewards ? "true" : "false");
+        } else if (ok_hdr && header_unscored_) {
+            ok_hdr = header_buf.append_sv(",\"has_rewards\":false");
         }
         ok_hdr = ok_hdr && header_buf.append_sv("}\n");
         if (!ok_hdr) {
@@ -1086,6 +1110,8 @@ private:
     bool use_gzip_ = false;
     bool closed_ = false;
     bool header_written_ = false;
+    bool header_unscored_ = false;
+    bool reward_logged_ = false;
     bool schema_locked_ = false;
     bool io_failed_ = false;
     TimestampMode ts_mode_ = TimestampMode::Unset;

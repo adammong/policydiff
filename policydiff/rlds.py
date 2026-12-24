@@ -882,9 +882,9 @@ def rlds_from_steps(
                 action = _select_keys(combined, field_mapping.action, "action", "mapping.action")
             state, action = field_mapping.apply(state, action)
 
-        raw_reward = raw_step.get("reward", 0.0)
+        raw_reward = raw_step.get("reward")
         if raw_reward is None:
-            reward = 0.0
+            reward = None
         else:
             reward = _validate_finite(raw_reward, "reward", step_idx)
 

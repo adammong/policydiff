@@ -421,7 +421,7 @@ def maniskill_sample(
     run: Run,
     env: Any,
     action: Any,
-    reward: Any = 0.0,
+    reward: Any = None,
     *,
     env_index: int = 0,
     include_velocities: bool = True,
@@ -438,7 +438,7 @@ def maniskill_sample(
         include_tcp=include_tcp,
     )
     act_row = _as_float_row(action, idx, "action")
-    reward_val = _as_scalar_float(reward, idx, "reward")
+    reward_val = None if reward is None else _as_scalar_float(reward, idx, "reward")
     jpeg = _encode_jpeg(image, image_size, env_index=idx)
     run.log(state, _action_dict(act_row), reward=reward_val, jpeg=jpeg)
     return run

@@ -205,7 +205,7 @@ def robosuite_sample(
     run: Run,
     obs: Mapping[str, Any],
     action: Any,
-    reward: float = 0.0,
+    reward: float | None = None,
     *,
     robots: Iterable[str | int] | str | None = None,
     include_velocities: bool = True,
@@ -291,7 +291,7 @@ def robosuite_sample(
     if not act_vals:
         raise ValueError("Action vector must not be empty")
     action_map = {f"action_{idx}": val for idx, val in enumerate(act_vals)}
-    reward_val = _to_finite_float(reward, "reward")
+    reward_val = None if reward is None else _to_finite_float(reward, "reward")
 
     jpeg = None
     if camera is not None:

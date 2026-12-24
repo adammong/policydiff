@@ -889,7 +889,8 @@ def register(cmd):
     p.add_argument("--json", action="store_true")
     suite = cmd.add_parser("test", help="Run offline behavioral thresholds")
     suite.add_argument("suite", type=Path)
-    suite.add_argument("trace", type=Path, nargs="?")
+    suite.add_argument("trace", type=Path, nargs="?", help="Recording to test")
+    suite.add_argument("--demo", action="store_true", help="Test the bundled Hopper demo")
     suite.add_argument("--json", action="store_true")
 
 
@@ -899,6 +900,10 @@ def run(args):
     if args.command == "test":
         from .gates import test_suite
 
+        if args.demo and args.trace is not None:
+            raise ValueError("Choose a recording or --demo")
+        if not args.demo and args.trace in (None, Path("")):
+            raise ValueError("test needs a recording; pass a file, or --demo for the bundled demo")
         rows = test_suite(args.suite, args.trace)
         if args.json:
             print(json.dumps(rows, indent=2, allow_nan=False))

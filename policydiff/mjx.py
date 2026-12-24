@@ -139,6 +139,8 @@ def runs_from_rollout(model, rollout, name, *, source="MuJoCo Playground",
     import numpy as np
 
     qpos, action, reward, done = (rollout[k] for k in ("qpos", "action", "reward", "done"))
+    if reward is None:
+        reward = np.full(done.shape, None)
     states = joint_columns(model)
     actions = action_columns(model, action.shape[-1])
     extra = _observation_columns(rollout["obs"]) if observations else []
@@ -151,7 +153,7 @@ def runs_from_rollout(model, rollout, name, *, source="MuJoCo Playground",
             state = dict(zip(states, map(float, qpos[t, b])))
             if extra:
                 state.update(zip(extra, map(float, _flat_obs(rollout["obs"], t, b))))
-            run.log(state, dict(zip(actions, map(float, action[t, b]))), float(reward[t, b]))
+            run.log(state, dict(zip(actions, map(float, action[t, b]))), reward[t, b])
         run.outcome = "Terminated" if ended.size else "Time limit"
         if attach:
             attach_model(run, model, qpos[:length, b])
@@ -236,7 +238,7 @@ def mjx_rollout(model, policy, name, seeds=(0,), *, steps, substeps=1,
         qpos=qpos,
         obs=None,
         action=ctrl,
-        reward=np.zeros(qpos.shape[:2]),
+        reward=None,
         done=np.zeros(qpos.shape[:2]),
     )
     return runs_from_rollout(model, rollout, name, source=source, attach=attach)

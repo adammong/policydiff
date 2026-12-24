@@ -366,7 +366,7 @@ def hdf5(
             _require_finite_array(rew_arr, f"rewards dataset {rewards_key!r}", np)
             rewards = rew_arr.tolist()
         else:
-            rewards = [0.0] * num_steps
+            rewards = [None] * num_steps
 
         action_rows = action_arr.tolist()
 

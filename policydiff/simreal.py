@@ -303,7 +303,8 @@ def replay(
         return buf.getvalue()
 
     sim = Run(name, "Simulation")
-    real_run = Run(real["name"], real.get("source", "Hardware"))
+    real_run = Run(real["name"], real.get("source", "Hardware"),
+                   has_rewards=real.get("has_rewards"))
     data.time = 0.0
     for index, f in enumerate(frames):
         state = jmap.from_model([float(data.qpos[k]) for k in qadr])

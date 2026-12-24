@@ -414,8 +414,9 @@ def interval(times, *, tol=DEFAULT_INTERVAL_TOL, fps=None, dt_tol=None):
 def resample(run, timestamps, *, dt, method="linear", action_method="zoh"):
     """Resample a :class:`Run` onto a uniform grid with spacing ``dt``.
 
-    Continuous state and reward signals use ``method`` (default ``"linear"``),
-    while action commands use ``action_method`` (default ``"zoh"``).
+    Continuous state signals use ``method`` (default ``"linear"``), while action
+    commands use ``action_method`` (default ``"zoh"``). Each reward moves to its nearest
+    output frame, so the episode return is unchanged.
     Returns a new :class:`Run` with ``run.resampled = True`` and structured
     ``run.resampling`` metadata attached.
     """
@@ -675,6 +676,7 @@ class NativeAdapter:
         result = Run(
             ref.name or run_data["name"],
             ref.source or run_data["source"],
+            has_rewards=run_data.get("has_rewards"),
         )
         generic = "signals" in ep
         if generic:
@@ -2914,7 +2916,7 @@ register_adapter(Hdf5Adapter())
 register_adapter(TabularAdapter())
 
 
-def isaac_sample(run, env, actions, index=0, reward=0, robot="robot"):
+def isaac_sample(run, env, actions, index=0, reward=None, robot="robot"):
     """Log one environment from Isaac Lab before applying the next action."""
     obj = env.unwrapped.scene[robot]
     q = obj.data.joint_pos[index].detach().cpu().tolist()

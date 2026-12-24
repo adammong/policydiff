@@ -271,6 +271,18 @@ CPP_TEST_SOURCE = textwrap.dedent(
             require(b.close("Moved"), "close moved");
         }
 
+        // 5b. Omitted rewards mark the header unscored; a later reward corrects it.
+        {
+            for (const bool late : {false, true}) {
+                policydiff::StreamingRun run(dir + (late ? "/late_reward.pdrec.jsonl" : "/no_reward.pdrec.jsonl"));
+                require(run.log({{"q", 0.0}}, {{"tau", 1.0}}), "no reward frame 0");
+                policydiff::StreamingRun moved(std::move(run));
+                require(late ? moved.log({{"q", 0.1}}, {{"tau", 1.0}}, 1.0)
+                             : moved.log({{"q", 0.1}}, {{"tau", 1.0}}), "no reward frame 1");
+                require(moved.close(), "close no reward");
+            }
+        }
+
         // 6. Gzip handling: rejected without POLICYDIFF_USE_ZLIB, zero-alloc + live flush with it.
     #ifndef POLICYDIFF_USE_ZLIB
         {
@@ -426,6 +438,12 @@ class CppSdkTests(unittest.TestCase):
             self.assertEqual(base64.b64decode(frames[3][-1]), b"f")
             self.assertIsNone(frames[4][-1])
             self.assertEqual(z_ep[0]["runs"][0]["outcome"], "Done")
+
+            no_reward = recorder.read_jsonl(tmp_path / "no_reward.pdrec.jsonl")[0]["runs"][0]
+            self.assertIs(no_reward["has_rewards"], False)
+            late = recorder.read_jsonl(tmp_path / "late_reward.pdrec.jsonl")[0]["runs"][0]
+            self.assertNotIn("has_rewards", late)
+            self.assertEqual(late["score"], 1.0)
 
             # Warm-up without summary: readable, computed score, has_rewards preserved in raw header.
             raw_warmup = (tmp_path / "warmup.pdrec.jsonl").read_text(encoding="utf8").splitlines()

@@ -1359,13 +1359,12 @@ def _extract_raw_tabular(
     ordered = sorted(records, key=lambda rec: rec[0])
     times = [float(rec[0]) for rec in ordered]
     run = Run(ref.name or path.stem, ref.source or "Hardware")
-    has_reward = reward_col is not None
     for rec in ordered:
         s_dict = dict(zip(state_cols, rec[1]))
         a_dict = dict(zip(action_cols, rec[2]))
         if field_mapping is not None and (field_mapping.renames or field_mapping.units):
             s_dict, a_dict = field_mapping.apply(s_dict, a_dict)
-        run.log(s_dict, a_dict, reward=rec[3] if has_reward else 0.0)
+        run.log(s_dict, a_dict, reward=rec[3] if reward_col is not None else None)
     return run, times
 
 
@@ -1481,7 +1480,6 @@ def _extract_raw_lerobot(
         if use_default_action
         else None
     )
-    has_reward = any("next.reward" in r and r["next.reward"] is not None for r in rows)
     run = Run(ref.name or f"episode_{ep_id}", ref.source or "Hardware")
     for row in rows:
         state = (
@@ -1496,7 +1494,7 @@ def _extract_raw_lerobot(
         )
         if field_mapping is not None:
             state, action = field_mapping.apply(state, action)
-        reward = float(row["next.reward"]) if has_reward and row.get("next.reward") is not None else 0.0
+        reward = float(row["next.reward"]) if row.get("next.reward") is not None else None
         run.log(state, action, reward=reward)
     return run, times
 
@@ -1600,7 +1598,6 @@ def _resample_run_dict(
         if k not in ("timestamps", "alt_actions", "skeleton")
     }
     updated["frames"] = new_frames
-    updated["score"] = sum(new_rewards or [])
     return updated
 
 
@@ -1808,16 +1805,20 @@ def _read_side(
     adapter,
     *,
     mapping: FieldMapping | None,
-    episode_arg: str | int | None,
+    episode_arg: str | int | EpisodeRef | dict[str, Any] | None,
     run_name: str | None,
     source: str | None,
     task_override: str | None,
     stream: TextIO,
     actions: list[str] | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    refs = _episode_refs(adapter, path) if adapter.name != "native" else None
+    """Load one episode. ``episode_arg`` may be an entry already picked from _episode_catalog()."""
+    picked = isinstance(episode_arg, (EpisodeRef, dict))
+    refs = _episode_refs(adapter, path) if adapter.name != "native" and not picked else None
     if adapter.name == "native":
-        raw_eps = _read_native_payload(path)
+        raw_eps = [episode_arg] if picked else _read_native_payload(path)
+        if picked:
+            episode_arg = None
         if episode_arg is not None:
             raw_str = str(episode_arg).strip()
             if ":" in raw_str:
@@ -1858,9 +1859,11 @@ def _read_side(
             ep["task"] = task_override
         return ep, True
 
-    assert refs is not None
-    chosen_ref, _ = _select_episode_ref(refs, episode_arg, path)
-    if len(refs) > 1 and episode_arg is None:
+    if picked:
+        chosen_ref = episode_arg
+    else:
+        chosen_ref, _ = _select_episode_ref(refs, episode_arg, path)
+    if not picked and len(refs) > 1 and episode_arg is None:
         avail = ", ".join(_episode_label(r) for r in refs[:8])
         more = f", ..." if len(refs) > 8 else ""
         choice = "/topic" if adapter.name in _ROS_ADAPTERS else "N"
@@ -1952,6 +1955,65 @@ def _read_side(
             ),
             False,
         )
+
+
+def _episode_catalog(path: Path, adapter) -> list[tuple[Any, str | None, int]] | None:
+    """List (selection, task, seed) for each episode, or None if entries aren't episodes."""
+    if adapter.name == "native":
+        payload = _read_native_payload(path)
+        if not all(isinstance(ep, dict) for ep in payload):
+            return None
+        return [(ep, ep.get("task"), ep.get("seed")) for ep in payload]
+    if adapter.name in _ROS_ADAPTERS:
+        return None  # A bag lists the topics of a single run.
+    return [(ref, ref.task, ref.seed) for ref in adapter.episodes(path)]
+
+
+def _match_episodes(
+    catalog_a: list[tuple[Any, str | None, int]],
+    catalog_b: list[tuple[Any, str | None, int]],
+    *,
+    by_task: bool,
+) -> tuple[list[tuple[int, Any, Any]], list[Issue]]:
+    """Pair every episode by seed (and task). Returns (seed, a, b) rows and any issues."""
+
+    def label(key):
+        return f"{key[0]} seed {key[1]}" if key[0] is not None else f"seed {key[1]}"
+
+    def listed(keys):
+        shown = ", ".join(label(k) for k in keys[:8])
+        return shown + (f" and {len(keys) - 8} more" if len(keys) > 8 else "")
+
+    issues: list[Issue] = []
+    sides: list[dict[tuple[str | None, int], Any]] = []
+    for name, catalog in (("a", catalog_a), ("b", catalog_b)):
+        keyed: dict[tuple[str | None, int], Any] = {}
+        repeated = []
+        for selection, task, seed in catalog:
+            key = (task if by_task else None, seed)
+            if key in keyed:
+                repeated.append(key)
+            keyed.setdefault(key, selection)
+        if repeated:
+            issues.append(
+                Issue(
+                    "duplicate_episode_key", "error", name,
+                    f"More than one episode for {listed(repeated)}",
+                )
+            )
+        sides.append(keyed)
+    left, right = sides
+    for name, own, other in (("a", left, right), ("b", right, left)):
+        missing = [key for key in own if key not in other]
+        if missing:
+            issues.append(
+                Issue(
+                    "unmatched_episode_key", "error", name,
+                    f"{len(missing)} of {len(own)} episode(s) have no match in the other "
+                    f"input: {listed(missing)}",
+                )
+            )
+    return [(key[1], left[key], right[key]) for key in left if key in right], issues
 
 
 def _combine_pair(ep_a: dict[str, Any], ep_b: dict[str, Any]) -> dict[str, Any]:
@@ -2332,185 +2394,246 @@ def import_recordings(
         (episode_a, episode_b), numbered = _pair_episode_args(
             [(adp_a, paths[0]), (adp_b, paths[1])], episode
         )
-    ep_a, native_a = _load_one_side(
-        paths[0],
-        adp_a,
-        mapping=field_mapping,
-        episode_arg=episode_a,
-        run_name=name_a,
-        source=source,
-        task_override=effective_task,
-        stream=out,
-        actions=actions,
-    )
-    ep_b, native_b = _load_one_side(
-        paths[1],
-        adp_b,
-        mapping=field_mapping,
-        episode_arg=episode_b,
-        run_name=name_b,
-        source=source,
-        task_override=effective_task,
-        stream=out,
-        actions=actions,
-    )
+    def build_pair(pick_a, pick_b, *, prefix: str, prompt: bool):
+        """Load, fix and combine one pair.
 
-    for side, chosen, ep, other in (("A", episode_a, ep_a, ep_b), ("B", episode_b, ep_b, ep_a)):
-        if numbered and chosen is None:
-            print(f"  {side} holds a single run, so --episode {episode} applies to the other file", file=out)
-            ep["seed"] = other["seed"]
-
-    if effective_seed is not None:
-        ep_a["seed"] = effective_seed
-        ep_b["seed"] = effective_seed
-
-    if names is None:
-        ra = ep_a["runs"][0]
-        rb = ep_b["runs"][0]
-        if ra["name"] == rb["name"]:
-            ra["name"] = f"A ({ra['name']})"
-            rb["name"] = f"B ({rb['name']})"
-
-    # For non-native inputs where task defaults to the filename stem, unify
-    # task name cleanly unless the user supplied --task or both inputs are native.
-    if effective_task is None and not (native_a and native_b):
-        shared_task = ep_a.get("task") if ep_a.get("task") == ep_b.get("task") else "Robot"
-        ep_a["task"] = shared_task
-        ep_b["task"] = shared_task
-
-    if task is not None:
-        saved_map.task = task
-
-    applied_fixes = []
-    if effective_dt is not None:
-        if not _is_close_dt(float(ep_a["dt"]), effective_dt) or _has_irregular_issue(ep_a):
-            old_a = float(ep_a["dt"])
-            ep_a = _resample_episode_dict(ep_a, effective_dt)
-            saved_map.dt = effective_dt
-            applied_fixes.append(_resampled_note("A", old_a, effective_dt))
-        if not _is_close_dt(float(ep_b["dt"]), effective_dt) or _has_irregular_issue(ep_b):
-            old_b = float(ep_b["dt"])
-            ep_b = _resample_episode_dict(ep_b, effective_dt)
-            saved_map.dt = effective_dt
-            applied_fixes.append(_resampled_note("B", old_b, effective_dt))
-
-    if loaded_map is not None and loaded_map.reorder and "signals" in ep_a and "signals" in ep_b:
-        sa, aa = ep_a["signals"]
-        sb, ab = ep_b["signals"]
-        if len(sa) == len(sb) and set(sa) == set(sb) and len(aa) == len(ab) and set(aa) == set(ab):
-            if ep_a["signals"] != ep_b["signals"]:
-                ep_b = _reorder_episode_signals(ep_b, ep_a["signals"])
-                applied_fixes.append("reordered B's signal columns to match A")
-
-    if loaded_map is not None and loaded_map.lag_trim is not None and loaded_map.lag_trim.samples > 0:
-        lt = loaded_map.lag_trim
-        if lt.side == "b":
-            ep_b = _trim_episode_leading(ep_b, lt.samples)
-            applied_fixes.append(f"trimmed {lt.samples} leading sample(s) from B")
-        else:
-            ep_a = _trim_episode_leading(ep_a, lt.samples)
-            applied_fixes.append(f"trimmed {lt.samples} leading sample(s) from A")
-
-    if yes or interactive_mode:
-        cut_a, cut_b, dropped = _drop_role_prefixes(ep_a, ep_b)
-        if dropped:
-            listed = ", ".join(map(repr, dropped))
-            accept = yes
-            if not accept:
-                try:
-                    accept = _ask_yes_no(f"\nMatch signal names without {listed}?", default=True)
-                except _PromptEOF:
-                    print("\nInput ended (EOF); leaving signal names as they are.", file=out)
-            if accept:
-                _record_renames(
-                    saved_map,
-                    _changed_names((ep_a, ep_b), (cut_a["signals"], cut_b["signals"])),
-                )
-                ep_a, ep_b = cut_a, cut_b
-                applied_fixes.append(f"matched signal names without {listed}")
-
-    issues = check_pair(ep_a, ep_b)
-    errors = [i for i in issues if i.severity == "error"]
-    warnings = [i for i in issues if i.severity == "warning"]
-
-    lag_detected = False
-    if interactive_mode and not has_map and not errors:
-        lag_info = _estimate_lag_between_runs(ep_a, ep_b)
-        if (
-            lag_info is not None
-            and lag_info["shift_samples"] != 0
-            and lag_info["aligned_rmse"] < lag_info["rmse"] * 0.99
-        ):
-            lag_detected = True
-
-    should_wizard = interactive_mode and (
-        bool(errors)
-        or bool(warnings)
-        or lag_detected
-        or (not has_map and robot_joints is not None)
-    )
-    if should_wizard:
-        ep_a, ep_b, wiz_applied, _ = _interactive_wizard_pair(
-            ep_a,
-            ep_b,
-            saved_map,
-            robot_joints=robot_joints,
-            dt_override=effective_dt,
-            save_map_path=save_map_path,
-            out=out,
+        Returns the episode and the fixes applied, or None and advice for the user.
+        """
+        ep_a, native_a = _load_one_side(
+            paths[0],
+            adp_a,
+            mapping=field_mapping,
+            episode_arg=pick_a,
+            run_name=name_a,
+            source=source,
+            task_override=effective_task,
+            stream=out,
+            actions=actions,
         )
-        applied_fixes.extend(wiz_applied)
-        issues = check_pair(ep_a, ep_b)
-        errors = [i for i in issues if i.severity == "error"]
-        warnings = [i for i in issues if i.severity == "warning"]
-    elif errors and yes:
-        ep_a, ep_b, auto_applied = _apply_safe_fixes_pair(
-            ep_a, ep_b, issues, dt_override=effective_dt
+        ep_b, native_b = _load_one_side(
+            paths[1],
+            adp_b,
+            mapping=field_mapping,
+            episode_arg=pick_b,
+            run_name=name_b,
+            source=source,
+            task_override=effective_task,
+            stream=out,
+            actions=actions,
         )
-        applied_fixes.extend(auto_applied)
-        if "reordered B's signal columns to match A" in auto_applied:
-            saved_map.reorder = True
-        if any(fix.startswith("resampled") for fix in auto_applied):
-            saved_map.dt = float(ep_a["dt"])
+
+        for side, chosen, ep, other in (("A", pick_a, ep_a, ep_b), ("B", pick_b, ep_b, ep_a)):
+            if numbered and chosen is None:
+                print(f"  {side} holds a single run, so --episode {episode} applies to the other file", file=out)
+                ep["seed"] = other["seed"]
+
+        if effective_seed is not None:
+            ep_a["seed"] = effective_seed
+            ep_b["seed"] = effective_seed
+
+        if names is None:
+            ra = ep_a["runs"][0]
+            rb = ep_b["runs"][0]
+            if ra["name"] == rb["name"]:
+                ra["name"] = f"A ({ra['name']})"
+                rb["name"] = f"B ({rb['name']})"
+
+        # For non-native inputs where task defaults to the filename stem, unify
+        # task name cleanly unless the user supplied --task or both inputs are native.
+        if effective_task is None and not (native_a and native_b):
+            shared_task = ep_a.get("task") if ep_a.get("task") == ep_b.get("task") else "Robot"
+            ep_a["task"] = shared_task
+            ep_b["task"] = shared_task
+
+        if task is not None:
+            saved_map.task = task
+
+        applied_fixes: list[str] = []
+        if effective_dt is not None:
+            if not _is_close_dt(float(ep_a["dt"]), effective_dt) or _has_irregular_issue(ep_a):
+                old_a = float(ep_a["dt"])
+                ep_a = _resample_episode_dict(ep_a, effective_dt)
+                saved_map.dt = effective_dt
+                applied_fixes.append(_resampled_note("A", old_a, effective_dt))
+            if not _is_close_dt(float(ep_b["dt"]), effective_dt) or _has_irregular_issue(ep_b):
+                old_b = float(ep_b["dt"])
+                ep_b = _resample_episode_dict(ep_b, effective_dt)
+                saved_map.dt = effective_dt
+                applied_fixes.append(_resampled_note("B", old_b, effective_dt))
+
+        if loaded_map is not None and loaded_map.reorder and "signals" in ep_a and "signals" in ep_b:
+            sa, aa = ep_a["signals"]
+            sb, ab = ep_b["signals"]
+            if len(sa) == len(sb) and set(sa) == set(sb) and len(aa) == len(ab) and set(aa) == set(ab):
+                if ep_a["signals"] != ep_b["signals"]:
+                    ep_b = _reorder_episode_signals(ep_b, ep_a["signals"])
+                    applied_fixes.append("reordered B's signal columns to match A")
+
+        if loaded_map is not None and loaded_map.lag_trim is not None and loaded_map.lag_trim.samples > 0:
+            lt = loaded_map.lag_trim
+            if lt.side == "b":
+                ep_b = _trim_episode_leading(ep_b, lt.samples)
+                applied_fixes.append(f"trimmed {lt.samples} leading sample(s) from B")
+            else:
+                ep_a = _trim_episode_leading(ep_a, lt.samples)
+                applied_fixes.append(f"trimmed {lt.samples} leading sample(s) from A")
+
+        if yes or prompt:
+            cut_a, cut_b, dropped = _drop_role_prefixes(ep_a, ep_b)
+            if dropped:
+                listed = ", ".join(map(repr, dropped))
+                accept = yes
+                if not accept:
+                    try:
+                        accept = _ask_yes_no(f"\nMatch signal names without {listed}?", default=True)
+                    except _PromptEOF:
+                        print("\nInput ended (EOF); leaving signal names as they are.", file=out)
+                if accept:
+                    _record_renames(
+                        saved_map,
+                        _changed_names((ep_a, ep_b), (cut_a["signals"], cut_b["signals"])),
+                    )
+                    ep_a, ep_b = cut_a, cut_b
+                    applied_fixes.append(f"matched signal names without {listed}")
+
         issues = check_pair(ep_a, ep_b)
         errors = [i for i in issues if i.severity == "error"]
         warnings = [i for i in issues if i.severity == "warning"]
 
-    for w in warnings:
-        print(format_issue(w), file=err)
+        lag_detected = False
+        if prompt and not has_map and not errors:
+            lag_info = _estimate_lag_between_runs(ep_a, ep_b)
+            if (
+                lag_info is not None
+                and lag_info["shift_samples"] != 0
+                and lag_info["aligned_rmse"] < lag_info["rmse"] * 0.99
+            ):
+                lag_detected = True
 
-    if errors:
-        for issue in errors:
-            print(format_issue(issue), file=err)
-        if not yes and any(i.fix and i.fix.get("op") in ("resample", "reorder") for i in errors):
-            print("Re-run with --yes to apply safe automatic fixes.", file=err)
-        elif not yes and _drop_role_prefixes(ep_a, ep_b)[2]:
-            print("Re-run with --yes to match these names without their prefixes.", file=err)
-        hint = _unnamed_hint(ep_a, ep_b)
-        if hint:
-            print(hint, file=err)
+        should_wizard = prompt and (
+            bool(errors)
+            or bool(warnings)
+            or lag_detected
+            or (not has_map and robot_joints is not None)
+        )
+        if should_wizard:
+            ep_a, ep_b, wiz_applied, _ = _interactive_wizard_pair(
+                ep_a,
+                ep_b,
+                saved_map,
+                robot_joints=robot_joints,
+                dt_override=effective_dt,
+                save_map_path=save_map_path,
+                out=out,
+            )
+            applied_fixes.extend(wiz_applied)
+            issues = check_pair(ep_a, ep_b)
+            errors = [i for i in issues if i.severity == "error"]
+            warnings = [i for i in issues if i.severity == "warning"]
+        elif errors and yes:
+            ep_a, ep_b, auto_applied = _apply_safe_fixes_pair(
+                ep_a, ep_b, issues, dt_override=effective_dt
+            )
+            applied_fixes.extend(auto_applied)
+            if "reordered B's signal columns to match A" in auto_applied:
+                saved_map.reorder = True
+            if any(fix.startswith("resampled") for fix in auto_applied):
+                saved_map.dt = float(ep_a["dt"])
+            issues = check_pair(ep_a, ep_b)
+            errors = [i for i in issues if i.severity == "error"]
+            warnings = [i for i in issues if i.severity == "warning"]
+
+        for w in warnings:
+            print(prefix + format_issue(w), file=err)
+
+        if errors:
+            for issue in errors:
+                print(prefix + format_issue(issue), file=err)
+            advice = []
+            if not yes and any(i.fix and i.fix.get("op") in ("resample", "reorder") for i in errors):
+                advice.append("Re-run with --yes to apply safe automatic fixes.")
+            elif not yes and _drop_role_prefixes(ep_a, ep_b)[2]:
+                advice.append("Re-run with --yes to match these names without their prefixes.")
+            advice.append(_unnamed_hint(ep_a, ep_b))
+            return None, [text for text in advice if text]
+
+        applied_fixes = [prefix + msg for msg in applied_fixes]
+        return _combine_pair(ep_a, ep_b), applied_fixes
+
+    # Import every episode the two files share. Taking only the first would let a gate
+    # pass without ever seeing the other seeds.
+    catalogs = (
+        (None, None)
+        if episode is not None
+        else (_episode_catalog(paths[0], adp_a), _episode_catalog(paths[1], adp_b))
+    )
+    if all(catalogs) and max(map(len, catalogs)) > 1:
+        if effective_seed is not None:
+            raise ValueError("The mapping sets one seed for several episodes; pass --episode N")
+        both_native = adp_a.name == adp_b.name == "native"
+        same_keys = {c[1:] for c in catalogs[0]} == {c[1:] for c in catalogs[1]}
+        matched, issues = _match_episodes(
+            *catalogs, by_task=effective_task is None and (both_native or same_keys)
+        )
+        if issues:
+            for issue in issues:
+                print(format_issue(issue), file=err)
+            print("Pass --episode N to import a single pair.", file=err)
+            return 2
+        print(f"Pairing all {len(matched)} episodes by seed (use --episode N for one)", file=out)
+        results = [
+            build_pair(pick_a, pick_b, prefix=f"seed {seed}: ", prompt=False)
+            for seed, pick_a, pick_b in matched
+        ]
+    else:
+        results = [build_pair(episode_a, episode_b, prefix="", prompt=interactive_mode)]
+
+    payload = [ep for ep, _ in results if ep is not None]
+    if len(payload) < len(results):
+        if len(results) > 1:
+            print(
+                f"{len(results) - len(payload)} of {len(results)} episodes cannot be paired; "
+                "nothing was written.",
+                file=err,
+            )
+        for text in dict.fromkeys(t for ep, advice in results if ep is None for t in advice):
+            print(text, file=err)
+        if interactive_mode and len(results) > 1:
+            print("Pass --episode N --save-map PATH to fix one pair interactively, "
+                  "then --map PATH for the rest.", file=err)
         return 2
 
+    if effective_dt is None and len({ep["dt"] for ep in payload}) > 1 and saved_map.dt is not None:
+        saved_map.dt = None
+        if save_map_path is not None:
+            print("  the episodes have different intervals, so the saved map leaves dt out", file=out)
     if save_map_path is not None:
         written = save_import_mapping(saved_map, save_map_path)
         print(f"Saved mapping to {written}", file=out)
 
-    for msg in applied_fixes:
-        print(f"Applied fix: {msg}", file=out)
+    for _, applied in results:
+        for msg in applied:
+            print(f"Applied fix: {msg}", file=out)
 
-    combined = _combine_pair(ep_a, ep_b)
     if described:
-        attach([combined], described)
-    validate(combined)
+        attach(payload, described)
+    for ep in payload:
+        validate(ep)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    _write_json(out_path, [combined])
-    ra, rb = combined["runs"]
-    print(
-        f"Wrote {out_path} ({combined['task']} seed {combined['seed']}: "
-        f"{ra['name']} [{len(ra['frames'])} steps] vs {rb['name']} [{len(rb['frames'])} steps], "
-        f"dt={combined['dt']:g}s).",
-        file=out,
-    )
+    _write_json(out_path, payload)
+    ra, rb = payload[0]["runs"]
+    if len(payload) > 1:
+        print(
+            f"Wrote {out_path} ({len(payload)} paired episodes: {ra['name']} vs {rb['name']}).",
+            file=out,
+        )
+    else:
+        print(
+            f"Wrote {out_path} ({payload[0]['task']} seed {payload[0]['seed']}: "
+            f"{ra['name']} [{len(ra['frames'])} steps] vs {rb['name']} [{len(rb['frames'])} steps], "
+            f"dt={payload[0]['dt']:g}s).",
+            file=out,
+        )
     return 0
 
 
@@ -2546,7 +2669,8 @@ def register(subparsers) -> None:
     )
     imp.add_argument(
         "--episode",
-        help="Episode index or ID to import (default: all for paired native, first otherwise)",
+        help="Episode index or ID to import (default: all episodes when importing two files "
+        "or a native file, first otherwise)",
     )
     imp.add_argument(
         "--dt",

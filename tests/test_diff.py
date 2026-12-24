@@ -822,6 +822,18 @@ class DiffCLI(unittest.TestCase):
                     status = exc.code
             return status, stdout.getvalue(), stderr.getvalue()
 
+        # Gates never fall back to the demo when a path is missing or an empty variable
+        suite = Path(__file__).resolve().parents[1] / "examples" / "suite.json"
+        for argv in (["check"], ["check", ""], ["check", " "], ["test", suite], ["test", suite, ""]):
+            with self.subTest(argv=argv):
+                status, out, err = run_cli(*argv)
+                self.assertEqual((status, out), (2, ""))
+                self.assertIn("--demo", err)
+        self.assertEqual(run_cli("check", "--demo", "--tolerance", 5)[0], 0)
+        self.assertEqual(run_cli("test", suite, "--demo")[0], 1)
+        for argv in (["check", "x.json", "--demo"], ["test", suite, "x.json", "--demo"]):
+            self.assertEqual(run_cli(*argv)[0], 2)
+
         # Moving vs stationary without rewards
         unscored_a = Run("moving", "CSV", has_rewards=False)
         unscored_b = Run("stationary", "CSV", has_rewards=False)

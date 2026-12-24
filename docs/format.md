@@ -82,7 +82,7 @@ Each entry in `episode.runs` describes one policy rollout.
 | `source` | `string` | Yes | Rollout origin (e.g. `"Simulation"`, `"Hardware"`, `"MuJoCo Playground"`). |
 | `outcome` | `string` | Yes | Episode outcome label (e.g. `"Recorded"`, `"Terminated"`, `"Time limit"`, `"Success at step 84"`). |
 | `score` | `number` | Yes | Finite scalar episode return. In `Run.data()`, this is the undiscounted sum of frame rewards (`sum(f[0] for f in frames)`). |
-| `has_rewards` | `boolean` | Optional | Whether frame rewards were measured. Omitted or `true` means rewards are available; `false` marks placeholder rewards as unscored (emitted by `Run.data()` when `has_rewards=False`, e.g. CSV/Parquet imports without `--reward`). |
+| `has_rewards` | `boolean` | Optional | Whether frame rewards were measured. Omitted or `true` means rewards are available; `false` marks placeholder rewards as unscored (emitted by `Run.data()` when `has_rewards=False` or no frame was logged with a reward, e.g. CSV/Parquet imports without `--reward`). |
 | `frames` | `Frame[]` | Yes | At least `2` frame rows (`len(frames) >= 2`). Runs A and B may have different lengths; comparisons and heatmaps operate over the shared prefix `min(len(A), len(B))`. |
 | `policy` | `Policy` | Optional | Size and structure of the model behind this run, written by `policydiff import --policies` or `policydiff policies --add-to`. Holds `file`, `format`, `facts`, `parts` and sometimes `output`, and never weights. Each fact says whether it came from the model `file` or from `you`. |
 | `alt_actions` | `(number[] \| null)[]` | Optional | Per-run counterfactual / same-input action predictions from the paired policy evaluated on this run's observations. Length MUST equal `len(frames)`. Each element is either an array of `len(signals[1])` finite numbers matching `signals[1]` in order, or `null` if unavailable for that frame. When `episode.same_input` is omitted, readers use `runs[0].alt_actions` for **Same input** mode. |
@@ -208,7 +208,7 @@ Written automatically by `policydiff.resample()`, `policydiff.align_pair()`, `po
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `method` | `"linear" \| "zoh"` | Yes | Interpolation method used for continuous state and reward signals. |
+| `method` | `"linear" \| "zoh"` | Yes | Interpolation method used for continuous state signals. Rewards are never interpolated: each one moves to its nearest output frame, which preserves their sum. |
 | `action_method` | `"linear" \| "zoh"` | Yes | Interpolation method used for action commands (default `"zoh"`). |
 | `target_dt` | `number` | Yes | Uniform sampling interval in seconds (`0.00001 <= target_dt <= 60`). |
 | `source_samples` | `integer` (`>= 2`) | Yes | Number of input samples before resampling. |
@@ -396,6 +396,7 @@ With optional finite timestamp:
 | `outcome` | `string` | Optional | Overrides `header.run.outcome`. |
 | `score` | `number` | Optional | Finite scalar return overriding `sum(f[0] for f in frames)`. |
 | `frames` | `integer` | Optional | Total frame count; must exactly equal the number of `frame` lines read. |
+| `has_rewards` | `boolean` | Optional | Overrides `header.has_rewards`. Written as `true` when the first frame had no reward but a later one did. |
 
 When the `summary` line is absent (for example, while a writer is still running or after a crash), readers compute `score` as `sum(f[0] for f in frames)` and use `header.run.outcome` (defaulting to `"Recorded"`).
 
