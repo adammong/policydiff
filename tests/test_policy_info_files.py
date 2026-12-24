@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import struct
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -160,6 +161,17 @@ class Adapters(Temp):
         self.assertEqual(show_layer(row), "LoRA q_proj, 32 > 64, rank 4")
         self.assertIsNone(policy_problem(got))
         self.assertEqual(value(got, "parameters"), 400)
+
+
+class Pipelines(unittest.TestCase):
+    def test_a_folder_of_several_models_is_not_counted_as_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "transformer").mkdir()
+            for name in ("model.safetensors", "model_index.json", "transformer/model.safetensors"):
+                (root / name).write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "several models.*transformer"):
+                describe(root)
 
 
 class Folders(Temp):

@@ -15,12 +15,17 @@ import pickle
 import re
 import struct
 import sys
+import textwrap
 import zipfile
 import zlib
 from collections import ChainMap, Counter
 from dataclasses import dataclass, field, replace
+from decimal import ROUND_HALF_UP, Decimal
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple
+
+from . import policy_config, policy_roles
 
 MAX_INDEX = 100_000_000  # bytes of index to read before giving up, the same limit safetensors uses
 # Training counters that common libraries save next to the weights, and what each one counts.
@@ -1621,6 +1626,9 @@ def _describe(path: Path) -> dict[str, Any]:
     metadata: dict[str, Any] = {}
     if path.is_file() and suffix in (".h5", ".hdf5", ".keras", ".gguf", ".tflite"):
         raise ValueError(f"the {suffix} format isn't supported. Supported: ONNX, TorchScript, PyTorch, safetensors, Orbax, msgpack and npz")
+    if path.is_dir() and (path / "model_index.json").is_file():  # Diffusers keeps each network in a folder of its own
+        kids = sorted({p.parent for p in path.glob("*/*.safetensors")} | {p.parent for p in path.glob("*/*.bin")})
+        raise ValueError(f"it is a pipeline of several models; give one of its folders or files{': ' + _listed(kids) if kids else ''}")
     files = _files(path) if path.is_dir() else [path]
     first = files[0].suffix.lower() if files else ""
     if first == ".safetensors":
@@ -1722,7 +1730,9 @@ def _describe(path: Path) -> dict[str, Any]:
         facts["outputs"] = fact(given)
     if steps:
         facts["training_steps"] = fact(steps[0], unit=steps[1])
-    return {
+    for key, stated in policy_config.read(path).items():
+        facts.setdefault(key, stated)  # what the weights say is never replaced by a config
+    described = {
         # Its own name, not that of a file it links to: the Hugging Face cache links to files named by hash.
         "file": path.name if path.name not in ("", "..") else path.resolve().name,
         "format": kind,
@@ -1730,6 +1740,7 @@ def _describe(path: Path) -> dict[str, Any]:
         "parts": [{"id": p.id, **({"inputs": p.inputs} if p.inputs else {}), "layers": p.layers} for p in parts],
         **({"output": output} if output else {}),
     }
+    return policy_roles.add(described, tensors)
 
 
 def _in_order(parts: list[Part]) -> list[Part]:
@@ -1756,7 +1767,17 @@ LABELS = {
     "quantization": "Quantization",
     "adapter": "Adapter",
     "file_size": "File size",
+    "policy_type": "Policy type",
+    "cameras": "Cameras",
+    "state_size": "State size",
+    "action_size": "Action size",
+    "action_chunk": "Actions predicted at once",
+    "action_steps": "Actions run per prediction",
+    "observation_steps": "Observation steps used",
     "training_steps": "Training steps",
+    "planned_training_steps": "Training steps planned",
+    "batch_size": "Batch size",
+    "dataset": "Dataset",
     "training_time": "Training time",
 }
 
@@ -1765,8 +1786,9 @@ def with_info(policy: dict[str, Any], path: str | Path) -> dict[str, Any]:
     """Add facts from a YAML or JSON file, marked as typed in by a person."""
     from .artifacts import config
 
+    policy, info = policy_roles.apply_labels(policy, config(Path(path)), Path(path).name)
     facts = dict(policy["facts"])
-    for key, value in config(Path(path)).items():
+    for key, value in info.items():
         given = value if isinstance(value, dict) else {"value": value}
         if key in ("parameters", "training_copies", "precision", "inputs", "outputs", "file_size"):
             raise ValueError(f"{Path(path).name}: {key!r} is read from the model file, so it can't be typed in")
@@ -1800,8 +1822,10 @@ def policy_problem(policy: Any) -> str | None:
             good = _is_count(value)
         else:
             good = isinstance(value, str) or isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-        if not good or fact.get("from") not in ("file", "you") or not isinstance(fact.get("unit", ""), str):
+        if not good or fact.get("from") not in ("file", "config", "you") or not isinstance(fact.get("unit", ""), str):
             return f"the fact {key!r} is not valid"
+    if problem := policy_roles.roles_problem(policy):
+        return problem
     ids = [p.get("id") if isinstance(p, dict) else None for p in policy["parts"]]
     if not all(isinstance(i, str) for i in ids) or len(set(ids)) != len(ids):
         return "each part needs its own name"
@@ -2268,11 +2292,7 @@ def _apart(x: float, y: float, many: str = "many", fewer: str = "fewer") -> str:
     if abs(r - 1) < 0.005:
         return "under 1% apart"
     if r >= 2:
-        for size, word in ((1e9, " billion"), (1e6, " million")):
-            if r >= size:
-                return f"{float(f'{r / size:.2g}'):,.0f}{word} times as {many}"
-        times = f"{math.floor(r + 0.5):,}" if r >= 10 else f"{round(r, 1):g}"
-        return f"{times} times as {many}"
+        return f"{_times(r)} times as {many}"
     return f"over 99% {fewer}" if r < 1 and percent == 100 and y else f"{'+' if r > 1 else '-'}{percent}%"
 
 
@@ -2284,11 +2304,266 @@ def show_fact(key: str, fact: dict[str, Any] | None) -> str:
         total = sum(value.values()) or 1
         text = ", ".join(t if len(value) == 1 else f"{t} {_share(n, total)}" for t, n in sorted(value.items(), key=lambda v: (-v[1], v[0])))
     elif key == "file_size":
-        text = next((f"{value / s:.1f} {u}" for s, u in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")) if value >= s), f"{value} bytes")
+        text = next((f"{_fixed(value / s, '.1'):.1f} {u}" for s, u in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")) if value >= s), f"{value} bytes")
     else:
         text = _number(value) if isinstance(value, (int, float)) else value
         text += f" {unit}" if unit else ""
-    return text + (" (typed in)" if fact.get("from") == "you" else "")
+    return text + {"you": " (typed in)", "config": " (from a config file)"}.get(fact.get("from"), "")
+
+
+# --- summary ------------------------------------------------------------------------------------------------
+# mockup/app/model.js writes the same sentences. Keep the two in step.
+
+JOBS = policy_roles.NAMES
+_SETUP = ("policy_type", "cameras", "state_size", "action_size", "action_chunk")
+
+
+def _fixed(value: float, spec: str) -> float:
+    """Round half up, as JavaScript's toFixed and toPrecision do. ``spec`` is ".1" (decimals) or "3g" (digits)."""
+    exact = Decimal(value)
+    places = 1 if spec == ".1" else int(spec[0]) - 1 - exact.adjusted()
+    return float(exact.quantize(Decimal(1).scaleb(-places), ROUND_HALF_UP)) if value else 0.0
+
+
+def _times(r: float) -> str:
+    for size, word in ((1e9, " billion"), (1e6, " million")):
+        if r >= size:
+            return f"{_number(_fixed(r / size, '2g'))}{word}"
+    return f"{math.floor(r + 0.5):,}" if r >= 10 else f"{_fixed(r, '.1'):g}"
+
+
+def _brief(v: int) -> str:
+    for size, letter in ((1e9, "B"), (1e6, "M")):
+        if v >= size:
+            return f"{_fixed(v / size, '3g'):.15g}{letter}"
+    return f"{math.floor(v / 1e3 + 0.5)}K" if v >= 1e4 else _number(v)
+
+
+def _briefs(x: int, y: int) -> tuple[str, str] | None:
+    """Short texts for two counts, with a digit more if needed to tell them apart. None if they still look alike."""
+    short = _brief(x), _brief(y)
+    if x == y or short[0] != short[1]:
+        return short
+    size, letter = next(u for u in ((1e9, "B"), (1e6, "M"), (1, "K")) if x >= u[0] or u[0] == 1)
+
+    def longer(v):
+        d = Decimal(v / (1e3 if letter == "K" else size))
+        return f"{d.quantize(Decimal(1).scaleb(d.adjusted() - 3), ROUND_HALF_UP):f}{letter}"
+
+    q = longer(x), longer(y)
+    return q if q[0] != q[1] else None
+
+
+def _value(policy: dict | None, key: str) -> Any:
+    fact = policy["facts"].get(key) if policy else None
+    return fact.get("value") if fact else None
+
+
+def _roles(policy: dict | None) -> list[dict[str, Any]] | None:
+    """Parameters per job, in the order of JOBS. None unless the entries add up to the parameter count."""
+    total = _value(policy, "parameters")
+    if not policy or not isinstance(policy.get("roles"), list) or not total or "adapter" in policy["facts"]:
+        return None
+    every, typed = Counter(), Counter()
+    for r in policy["roles"]:
+        if not (isinstance(r, dict) and r.get("role") in tuple(JOBS) and _is_count(r.get("parameters"))
+                and r.get("from") in ("file", "config", "you")):
+            return None
+        every[r["role"]] += r["parameters"]
+        typed[r["role"]] += r["parameters"] if r["from"] == "you" else 0
+    if sum(every.values()) != total:
+        return None
+    return [{"role": k, "n": every[k], "typed": typed[k], "share": every[k] / total, "text": _share(every[k], total)}
+            for k in JOBS if every[k]]
+
+
+def _listed_words(words: list[str]) -> str:
+    return "".join(words) if len(words) < 2 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def _job_words(roles: list[str]) -> str:
+    return _listed_words([JOBS[r].lower() for r in roles])
+
+
+def _labelled(roles: list[dict]) -> list[str]:
+    return [r["role"] for r in roles if r["role"] != "unlabelled"]
+
+
+def _size_line(policies: list[dict], names: list[str]) -> str:
+    n = [_value(p, "parameters") for p in policies]
+    adapter = ["adapter" in p["facts"] for p in policies]
+    if len(policies) == 1:
+        if adapter[0]:
+            return f"{names[0]}’s file is an adapter, so it holds only part of a model."
+        return f"{names[0]}’s size isn’t known." if n[0] is None else f"{names[0]} has {_brief(n[0])} parameters."
+    if all(adapter):
+        return "Both files are adapters, which hold only part of a model, so sizes aren’t compared."
+    if any(adapter):
+        return f"{names[0 if adapter[0] else 1]}’s file is an adapter, which holds only part of a model, so sizes aren’t compared."
+    if n == [None, None]:
+        return "Neither size is known."
+    if None in n:
+        k = 1 if n[0] is None else 0
+        return f"{names[k]} has {_brief(n[k])} parameters; {names[1 - k]}’s size isn’t known."
+    if n[0] == n[1]:
+        return f"Both have {_brief(n[0])} parameters."
+    big = 0 if n[0] > n[1] else 1
+    if not n[1 - big]:
+        return f"{names[big]} has {_brief(n[big])} parameters and {names[1 - big]} has 0."
+    r = n[big] / n[1 - big]
+    if r >= 2:
+        return f"{names[big]} is {_times(r)} times as large."
+    return "Their sizes are under 1% apart." if r - 1 < 0.005 else f"{names[big]} is {math.floor((r - 1) * 100 + 0.5)}% larger."
+
+
+def _job_lines(policies: list[dict], names: list[str]) -> list[str]:
+    """ "Only" is said of labels, since a part that isn't labelled could do any job."""
+    roles = [_roles(p) for p in policies]
+    found = [None if r is None else _labelled(r) for r in roles]
+
+    def have(k, jobs):
+        return f"{names[k]} has {_job_words(jobs)} parts."
+
+    def none(k):
+        return f"Nothing in {names[k]} is labelled by job."
+
+    if len(policies) == 1 or roles[0] is None or roles[1] is None:
+        k = 0 if roles[0] is not None else 1
+        if k >= len(roles) or roles[k] is None:
+            return []
+        return [have(k, found[k]) if found[k] else none(k)]
+    if not found[0] or not found[1]:
+        k = 0 if found[0] else 1
+        return [have(k, found[k]), none(1 - k)] if found[k] else ["Nothing in either file is labelled by job."]
+    both = [r for r in found[0] if r in found[1]]
+    own = [(k, [r for r in found[k] if r not in both]) for k in (0, 1)]
+    own = sorted((o for o in own if o[1]), key=lambda o: list(JOBS).index(o[1][0]))
+    out = [f"Both have {_job_words(both)} parts."] if both else []
+    out += [f"Only {names[k]} has parts labelled {_job_words(jobs)}." if both else have(k, jobs) for k, jobs in own]
+    grey = [next((r["share"] for r in side if r["role"] == "unlabelled"), 0) for side in roles]
+    much = [g > 0.2 for g in grey]
+    if all(much):
+        return [*out, "Much of both isn’t labelled in the file, so shares aren’t compared."]
+    if any(much):
+        k = 0 if much[0] else 1
+        text = next(r["text"] for r in roles[k] if r["role"] == "unlabelled")
+        return [*out, f"{text} of {names[k]} isn’t labelled in the file, so shares aren’t compared."]
+    # A share is only called larger if the other model's unlabelled weights couldn't close the gap.
+    best = None
+    for role in both:
+        v = [next(r for r in side if r["role"] == role) for side in roles]
+        high = 0 if v[0]["share"] > v[1]["share"] else 1
+        d = v[high]["share"] - v[1 - high]["share"]
+        if d >= 0.05 and d > grey[1 - high] + 1e-9 and (best is None or d > best[0] + 1e-9):
+            best = d, role, high, v
+    if best:
+        _, role, high, v = best
+        out.append(f"{JOBS[role]} is a larger share of {names[high]} ({v[high]['text']} vs {v[1 - high]['text']}).")
+    return out
+
+
+def _camera_count(value: Any) -> int | None:
+    """How many cameras a list such as "top (3 x 96 x 96), wrist (3 x 96 x 96)" names, or None if it isn't one."""
+    if not isinstance(value, str):
+        return None
+    items = re.split(r"(?<=\)), ", value)
+    return len(items) if all(re.fullmatch(r"[^()]+ \([^()]*\)", c) for c in items) else None
+
+
+def _given(fact: dict, text: Any = None) -> str:
+    if text is None:
+        value, unit = fact["value"], fact.get("unit")
+        text = (_number(value) if isinstance(value, (int, float)) else value) + (f" {unit}" if unit else "")
+    return f"{text}" + (" (typed in)" if fact.get("from") == "you" else "")
+
+
+def _setup_lines(policies: list[dict]) -> list[str]:
+    out = []
+    for key in _SETUP:
+        facts = [p["facts"].get(key) for p in policies]
+        if not all(facts):
+            continue
+        label = LABELS[key]
+        if key == "cameras":
+            count = [_camera_count(f["value"]) for f in facts]
+            if len(facts) == 1:
+                out += [f"{label}: {_given(facts[0], count[0])}."] if count[0] else []
+            elif facts[0]["value"] != facts[1]["value"]:
+                if not all(count):
+                    out.append("Cameras differ.")
+                elif count[0] == count[1]:
+                    out.append(f"Cameras differ, {count[0]} each.")
+                else:
+                    out.append(f"{label}: {_given(facts[0], count[0])} vs {_given(facts[1], count[1])}.")
+            continue
+        if len(facts) == 2 and _given({**facts[0], "from": ""}) == _given({**facts[1], "from": ""}):
+            continue
+        out.append(f"{label}: {' vs '.join(map(_given, facts))}.")
+    return out
+
+
+def _chain(policy: dict) -> str | None:
+    """The widths of a plain stack of linear layers: the only part, or the one that gives the output."""
+    parts = policy["parts"]
+    part = parts[0] if len(parts) == 1 else next((p for p in parts if p["id"] == policy.get("output")), None)
+    if not part:
+        return None
+    widths: list[int] = []
+    for x in part["layers"]:
+        if x["op"] in ACTS:
+            continue
+        if (x["op"] != "Linear" or not x.get("in") or not x.get("out") or widths and widths[-1] != x["in"]
+                or policy.get("format") in SILENT and x["in"] == x["out"]):
+            return None
+        widths = widths or [x["in"]]
+        widths.append(x["out"])
+    if not 1 < len(widths) < 9:
+        return None
+    return " → ".join(map(_number, widths)) + (f" in {part['id']}" if len(parts) > 1 else "")
+
+
+def _shape_lines(policies: list[dict], names: list[str]) -> list[str]:
+    out = []
+    for key, label, verb in (("inputs", "Inputs", "take"), ("outputs", "Outputs", "give")):
+        v = [_value(p, key) for p in policies]
+        if None in v:
+            continue
+        if len(v) == 1:
+            out.append(f"{label}: {_number(v[0])}.")
+        elif v[0] == v[1]:
+            out.append(f"Both {verb} {_number(v[0])} {key}.")
+        else:
+            out.append(f"{label}: {_number(v[0])} vs {_number(v[1])}.")
+    chains = [_chain(p) for p in policies]
+    if len(chains) == 2 and all(chains):
+        same = chains[0] == chains[1]
+        out.append(f"Layer widths in both: {chains[0]}." if same else f"Layer widths: {chains[0]} vs {chains[1]}.")
+    else:
+        out += [f"Layer widths in {names[k]}: {w}." for k, w in enumerate(chains) if w]
+    return out
+
+
+def summary(a: dict | None, b: dict | None, names: list[str]) -> list[str]:
+    """Up to two lines: size and jobs, then what differs in the set-up. Either policy may be None."""
+    has = [k for k, p in enumerate((a, b)) if p]
+    policies, names = [(a, b)[k] for k in has], [names[k] for k in has]
+    if not policies:
+        return []
+    plain = not any(_labelled(_roles(p) or []) for p in policies)
+    lines = [" ".join([_size_line(policies, names), *_job_lines(policies, names)]),
+             " ".join(_setup_lines(policies) + (_shape_lines(policies, names) if plain else []))]
+    return [line for line in lines if line]
+
+
+def layer_counts(result: dict[str, Any], names: list[str]) -> str:
+    """How many layers, or blocks, are the same, changed or in one model only."""
+    rows = [r for part in result["parts"] for r in part["layers"]]
+    n = Counter(r["status"] for r in rows)
+    words = (("same", "same"), ("changed", "changed"), ("only in A", f"only in {names[0]}"),
+             ("only in B", f"only in {names[1]}"), ("not recorded", "not recorded"))
+    items = [f"{n[k]:,} {w}" for k, w in words if n[k]]
+    head = "Layers and blocks: " if any((r["a"] or r["b"])["op"] == "Block" for r in rows) else "Layers: "
+    return head + " · ".join(items) if items else ""
 
 
 def show_layer(layer: dict[str, Any] | None) -> str:
@@ -2322,6 +2597,7 @@ def _same_size(part: dict[str, Any]) -> bool:
 
 def as_text(a: dict[str, Any], b: dict[str, Any]) -> str:
     result = compare(a, b)
+    names = [a["file"], b["file"]] if a["file"] != b["file"] else ["A", "B"]
     rows: list[tuple[str, ...] | None] = [("", a["file"], b["file"], "")]
     for f in result["facts"]:
         note = {"same": "same", "changed": "changed"}.get(f["status"], "")
@@ -2333,7 +2609,24 @@ def as_text(a: dict[str, Any], b: dict[str, Any]) -> str:
         values = [show_fact(f["key"], v) for v in (x, y)]
         if f["status"] == "not recorded":
             note, values = "", ["Not recorded" if v is None else text for v, text in zip((x, y), values)]
-        rows.append((LABELS.get(f["key"], f["key"].replace("_", " ").capitalize()), *values, f.get("note", note)))
+        # A long list, such as cameras, takes a line for each item.
+        cells = [textwrap.wrap(v, 44, break_long_words=False, break_on_hyphens=False) if len(v) > 44 else [v] for v in values]
+        for i, (left, right) in enumerate(zip_longest(*cells, fillvalue="")):
+            label = "" if i else LABELS.get(f["key"], f["key"].replace("_", " ").capitalize())
+            rows.append((label, left, right, "" if i else f.get("note", note)))
+    roles = [_roles(a), _roles(b)]
+    if any(roles):
+        rows += [None, ("Parameters by job", "", "", "")]
+        for key, label in JOBS.items():
+            found = [next((r for r in side or [] if r["role"] == key), None) for side in roles]
+            if not any(found):
+                continue
+            cells = []
+            for side, r in zip(roles, found):
+                typed = "" if not r or not r["typed"] else " (typed in)" if r["typed"] == r["n"] else f" ({_brief(r['typed'])} typed in)"
+                cells.append(f"{r['text']}, {_brief(r['n'])}{typed}" if r else "none labelled" if side else "-")
+            rows.append(("  " + label, *cells, ""))
+    counts = layer_counts(result, names)
     for part in result["parts"]:
         rows.append(None)
         name = part["a"] or part["b"]
@@ -2351,7 +2644,11 @@ def as_text(a: dict[str, Any], b: dict[str, Any]) -> str:
         show(part["layers"], "  ")
     widths = [min(44, max(len(r[i]) for r in rows if r)) for i in range(3)]
     table = "\n".join("" if r is None else "  ".join([*(c.ljust(w) for c, w in zip(r, widths)), r[3]]).rstrip() for r in rows)
-    return "\n\n".join([table, *result["notes"]])
+    if counts:  # just above the first part
+        head = table.split("\n\n")
+        first = 1 + any(roles)
+        table = "\n\n".join([*head[:first], counts, *head[first:]])
+    return "\n\n".join([*(textwrap.fill(line, 100, break_long_words=False, break_on_hyphens=False) for line in summary(a, b, names)), table, *result["notes"]])
 
 
 # --- commands ---------------------------------------------------------------------------------------------------------
@@ -2375,7 +2672,7 @@ def load_policies(models: list[Any], info: list[Any] | None) -> list[dict[str, A
             typed = policy["facts"].get("training_steps")
             if own and typed != own:
                 print(f"Note: training steps for {model} come from {Path(extra).name}: {show_fact('training_steps', typed)}. "
-                      f"The model file says {show_fact('training_steps', own)}.", file=sys.stderr)
+                      f"The {'config' if own['from'] == 'config' else 'model file'} says {show_fact('training_steps', {**own, 'from': 'file'})}.", file=sys.stderr)
         out.append(policy)
     return out
 

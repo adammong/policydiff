@@ -1,7 +1,7 @@
 """Write random pairs of models with the Python comparison's answers, for t18.mjs to check the page against."""
 import json, random, sys
 
-from policydiff.policy_info import compare, policy_problem, show_fact
+from policydiff.policy_info import compare, layer_counts, policy_problem, show_fact, summary
 
 R = random.Random(7)
 
@@ -43,7 +43,45 @@ def name():
     return R.choice(["", "model.", "unet."]) + R.choice(["actor", "encoder", "mlp_in", "mlp_out", "time_mlp_in", "down_modules", "network"])
 
 
+def extras(m):
+    """Jobs and config facts, so that the summary sentences get every branch."""
+    facts = m["facts"]
+    if R.random() < .05:
+        facts.pop("parameters", None)
+    n = facts.get("parameters", {}).get("value")
+    if n and "adapter" not in facts and R.random() < .7:
+        jobs = R.sample(["vision", "language", "world", "action", "unlabelled"], R.randint(1, 5))
+        jobs += R.choice([[], [jobs[0]]])
+        cuts = sorted(R.choice([R.randint(0, n), n // 2, n // 100]) for _ in jobs[1:])
+        got = {}
+        for j, lo, hi in zip(jobs, [0, *cuts], [*cuts, n]):
+            key = j, R.choice(["file", "file", "you"])
+            got[key] = got.get(key, 0) + hi - lo
+        m["roles"] = [{"role": j, "parameters": v, "from": source} for (j, source), v in got.items() if v]
+    for key, values in (("policy_type", ["act", "pi05"]), ("state_size", [6, 8, 14, "8"]), ("action_size", [6, 7]), ("action_chunk", [50, 100]),
+                        ("cameras", ["top (3 x 96 x 96)", "wrist (3 x 96 x 96)", "a (3 x 4 x 4), b (3 x 4 x 4)", "two"])):
+        if R.random() < .4:
+            facts[key] = {"value": R.choice(values), "from": R.choice(["config", "config", "you", "file"])}
+    for key in ("inputs", "outputs"):
+        if R.random() < .4:
+            facts[key] = {"value": R.choice([4, 45, 270]), "from": "file"}
+    return m
+
+
+def stack():
+    """A small control policy: a plain stack of linear layers."""
+    w = [R.choice([4, 45, 64, 270])] + [R.choice([12, 64, 128]) for _ in range(R.randint(1, 4))]
+    layers = [x for i, o in zip(w, w[1:]) for x in ({"op": "Linear", "in": i, "out": o, "parameters": i * o + o}, {"op": "ELU"})]
+    n = sum(x.get("parameters", 0) for x in layers)
+    return {"file": "m", "format": R.choice(["onnx", "pytorch"]), "facts": {"parameters": {"value": n, "from": "file"}},
+            "parts": [{"id": R.choice(["actor", "network"]), "layers": layers}]}
+
+
 def model():
+    return extras(stack() if R.random() < .2 else plain_model())
+
+
+def plain_model():
     if R.random() < .5:
         ids = list(dict.fromkeys(name() for _ in range(R.randint(1, 3))))
         parts = [{"id": i, "layers": layers()} for i in ids]
@@ -58,7 +96,7 @@ def model():
         return {"file": "m", "format": R.choice(["onnx", "pytorch", "safetensors", "torchscript"]), "facts": facts, "parts": parts}
     ids = R.sample(["actor", "encoder", "pi", "critic", "vision"], R.randint(1, 4))
     parts = [{"id": i, "layers": [layer() for _ in range(R.randint(1, 7))], **({"inputs": R.choice([["input"], [ids[0]]])} if R.random() < .5 else {})} for i in ids]
-    n = R.choice([5, 90, 12345, 3_616_757_520])
+    n = R.choice([5, 90, 12345, 18_000_001, 18_000_002, 449_250_000, 3_616_757_520])
     facts = {"parameters": {"value": n, "from": "file"}, "precision": {"value": R.choice([{"float32": n}, {"float32": 1, "bfloat16": 3}, {"bfloat16": 9, "float32": 9}, {"float32": 9, "bfloat16": 9}, {"float32": 1, "float16": 199}, {"float32": 1, "float16": 1000}]), "from": "file"}, "file_size": {"value": n, "from": "file"}}
     if R.random() < .5:
         facts["training_steps"] = {"value": R.choice([1500, 2e6]), "unit": R.choice(["iterations", "epochs", ""]), "from": "you"}
@@ -77,5 +115,7 @@ for _ in range(1200):
     cases.append({"a": a, "b": b, "facts": [[f["key"], f["status"]] for f in c["facts"]],
                   "text": [show_fact(f["key"], f["a"] and {**f["a"], "from": ""}) for f in c["facts"]],
                   "parts": [[p["a"], p["b"], p["status"], p["inputs_differ"], rows(p["layers"])] for p in c["parts"]],
-                  "notes": c["notes"], "factNotes": [f.get("note") for f in c["facts"]]})
+                  "notes": c["notes"], "factNotes": [f.get("note") for f in c["facts"]],
+                  "summary": summary(a, b, ["A1", "B2"]), "one": [summary(a, None, ["A1", "B2"]), summary(None, b, ["A1", "B2"])],
+                  "counts": layer_counts(c, ["A1", "B2"])})
 json.dump(cases, open(sys.argv[1], "w"))

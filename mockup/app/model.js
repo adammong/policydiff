@@ -1,12 +1,16 @@
 // ---------- the models behind the policies
 // Lines up two models the way policydiff/policy_info.py does. Keep the two in step.
-const FACTS={parameters:'Parameters',training_copies:'Training-only copies',precision:'Precision',inputs:'Inputs',outputs:'Outputs',activations:'Activations',quantization:'Quantization',adapter:'Adapter',file_size:'File size',training_steps:'Training steps',training_time:'Training time'};
+const FACTS={parameters:'Parameters',training_copies:'Training-only copies',precision:'Precision',inputs:'Inputs',outputs:'Outputs',activations:'Activations',quantization:'Quantization',adapter:'Adapter',file_size:'File size',policy_type:'Policy type',cameras:'Cameras',state_size:'State size',action_size:'Action size',action_chunk:'Actions predicted at once',action_steps:'Actions run per prediction',observation_steps:'Observation steps used',training_steps:'Training steps',planned_training_steps:'Training steps planned',batch_size:'Batch size',dataset:'Dataset',training_time:'Training time'};
 const ACTS=['ELU','ReLU','Tanh','SiLU','GELU','LeakyReLU','Sigmoid','Softplus','Mish','Softmax','CELU','SELU'];
 const isCount=v=>Number.isInteger(v)&&v>=0,sorted=o=>Array.isArray(o)?o.map(sorted):isObj(o)?Object.fromEntries(Object.keys(o).sort().map(k=>[k,sorted(o[k])])):o;
+// The same checks as roles_problem in policydiff/policy_roles.py.
+function rolesOk(p){if(p.roles===undefined)return true;const total=p.facts.parameters?.value;
+ if(!Array.isArray(p.roles)||Object.hasOwn(p.facts,'adapter')||!p.roles.every(r=>isObj(r)&&['vision','language','world','action','unlabelled'].includes(r.role)&&['file','you'].includes(r.from)&&isCount(r.parameters)&&r.parameters>0))return false;
+ return new Set(p.roles.map(r=>r.role+' '+r.from)).size===p.roles.length&&p.roles.reduce((s,r)=>s+r.parameters,0)===total}
 function policyOk(p){if(!isObj(p)||!isObj(p.facts)||!Array.isArray(p.parts)||typeof p.file!=='string'||typeof p.format!=='string'||!['string','undefined'].includes(typeof p.output))return false;
- const fact=([k,f])=>{if(!isObj(f)||!['file','you'].includes(f.from)||!['string','undefined'].includes(typeof f.unit))return false;const v=f.value;return k==='precision'?isObj(v)&&Object.keys(v).length>0&&Object.values(v).every(isCount):['parameters','inputs','outputs','file_size'].includes(k)?isCount(v):typeof v==='string'||isNum(v)};
+ const fact=([k,f])=>{if(!isObj(f)||!['file','config','you'].includes(f.from)||!['string','undefined'].includes(typeof f.unit))return false;const v=f.value;return k==='precision'?isObj(v)&&Object.keys(v).length>0&&Object.values(v).every(isCount):['parameters','inputs','outputs','file_size'].includes(k)?isCount(v):typeof v==='string'||isNum(v)};
  const layers=(L,d=0)=>d<=20&&Array.isArray(L)&&L.every(x=>isObj(x)&&typeof x.op==='string'&&['in','out','parameters','count','depth','directions','rank'].every(k=>!(k in x)||isCount(x[k]))&&(!('layers'in x)||layers(x.layers,d+1)));
- return Object.entries(p.facts).every(fact)&&p.parts.every(q=>isObj(q)&&typeof q.id==='string'&&layers(q.layers)&&(q.inputs===undefined||Array.isArray(q.inputs)&&q.inputs.every(s=>typeof s==='string')))&&new Set(p.parts.map(q=>q.id)).size===p.parts.length}
+ return Object.entries(p.facts).every(fact)&&rolesOk(p)&&p.parts.every(q=>isObj(q)&&typeof q.id==='string'&&layers(q.layers)&&(q.inputs===undefined||Array.isArray(q.inputs)&&q.inputs.every(s=>typeof s==='string')))&&new Set(p.parts.map(q=>q.id)).size===p.parts.length}
 const SILENT=['pytorch','safetensors','npz','msgpack','orbax'],OPPOSITES=[['in','out'],['input','output'],['down','up'],['encoder','decoder']];
 // What makes two layers alike. quiet: one file can't record activations, so leave them out.
 const alikePart=(x,quiet)=>{const{name,layers,...q}=x;if(layers)q.layers=layers.filter(k=>!(quiet&&ACTS.includes(k.op))).map(k=>alikePart(k,quiet));return q};
@@ -116,6 +120,78 @@ function layerText(x){if(!x)return'';if(x.op==='Block')return`${plural(x.count??
  return x.op+('in'in x?` ${x.in} → ${x.out??'?'}`:'out'in x?' '+x.out:Array.isArray(x.shape)?' '+(x.shape.join(' × ')||1):'')+(Array.isArray(x.kernel)?`, kernel ${x.kernel.join('×')}`:'')+('rank'in x?`, rank ${x.rank}`:'')+('depth'in x?`, ${x.depth} deep`:'')+(x.directions===2?', both directions':'')}
 // Layers with every block written out, so that a stack of 28 blocks doesn't read as one layer.
 const deep=L=>L.reduce((s,x)=>s+(x.op==='Block'?(x.count??1)*deep(x.layers||[]):1),0);
+// ---------- the summary: how big, which jobs, what the configs say
+// policydiff/policy_info.py writes the same sentences. Keep the two in step.
+const JOBS={vision:'Vision',language:'Language',world:'World prediction',action:'Action',unlabelled:'Not labelled in the file'};
+const SETUP=['policy_type','cameras','state_size','action_size','action_chunk'];
+const factOf=(p,k)=>p&&Object.hasOwn(p.facts,k)?p.facts[k]:null,sizeOf=p=>factOf(p,'parameters')?.value??null;
+// Parameters per job, in the order of JOBS. null unless the entries add up to the parameter count.
+function rolesOf(p){const total=sizeOf(p);if(!p||!Array.isArray(p.roles)||!total||factOf(p,'adapter'))return null;const all={},typed={};let sum=0;
+ for(const r of p.roles){if(!isObj(r)||!Object.hasOwn(JOBS,r.role)||!isCount(r.parameters)||!['file','config','you'].includes(r.from))return null;all[r.role]=(all[r.role]||0)+r.parameters;sum+=r.parameters;if(r.from==='you')typed[r.role]=(typed[r.role]||0)+r.parameters}
+ return sum===total?Object.keys(JOBS).filter(k=>all[k]).map(k=>({role:k,n:all[k],typed:typed[k]||0,share:all[k]/total,text:share(all[k],total)})):null}
+const listed=w=>w.length<2?w.join(''):w.slice(0,-1).join(', ')+' and '+w.at(-1),jobWords=r=>listed(r.map(k=>JOBS[k].toLowerCase()));
+const labelled=R=>R.filter(r=>r.role!=='unlabelled').map(r=>r.role),greyOf=R=>R.find(r=>r.role==='unlabelled')?.share||0;
+const firstJob=r=>Object.keys(JOBS).indexOf(r[0]);
+function sizeLine(P,N){const n=P.map(sizeOf),ad=P.map(p=>!!factOf(p,'adapter'));
+ if(P.length===1)return ad[0]?`${N[0]}’s file is an adapter, so it holds only part of a model.`:n[0]==null?`${N[0]}’s size isn’t known.`:`${N[0]} has ${brief(n[0])} parameters.`;
+ if(ad[0]&&ad[1])return'Both files are adapters, which hold only part of a model, so sizes aren’t compared.';
+ if(ad[0]||ad[1])return`${N[ad[0]?0:1]}’s file is an adapter, which holds only part of a model, so sizes aren’t compared.`;
+ if(n[0]==null&&n[1]==null)return'Neither size is known.';
+ if(n[0]==null||n[1]==null){const k=n[0]==null?1:0;return`${N[k]} has ${brief(n[k])} parameters; ${N[1-k]}’s size isn’t known.`}
+ if(n[0]===n[1])return`Both have ${brief(n[0])} parameters.`;
+ const big=n[0]>n[1]?0:1,r=n[big]/n[1-big];
+ if(!n[1-big])return`${N[big]} has ${brief(n[big])} parameters and ${N[1-big]} has 0.`;
+ if(r>=2)return`${N[big]} is ${times(r)} times as large.`;
+ return r-1<.005?'Their sizes are under 1% apart.':`${N[big]} is ${Math.floor((r-1)*100+.5)}% larger.`}
+// "Only" is said of labels, since a part that isn't labelled could do any job.
+function jobLines(P,N){const R=P.map(rolesOf),L=R.map(r=>r&&labelled(r)),have=(k,r)=>`${N[k]} has ${jobWords(r)} parts.`,none=k=>`Nothing in ${N[k]} is labelled by job.`;
+ if(P.length===1||!R[0]||!R[1]){const k=R[0]?0:1;return!R[k]?[]:[L[k].length?have(k,L[k]):none(k)]}
+ if(!L[0].length||!L[1].length){const k=L[0].length?0:1;return L[k].length?[have(k,L[k]),none(1-k)]:['Nothing in either file is labelled by job.']}
+ const both=L[0].filter(r=>L[1].includes(r)),own=[0,1].map(k=>({k,r:L[k].filter(r=>!both.includes(r))})).filter(o=>o.r.length).sort((p,q)=>firstJob(p.r)-firstJob(q.r));
+ const out=[...(both.length?[`Both have ${jobWords(both)} parts.`]:[]),...own.map(o=>both.length?`Only ${N[o.k]} has parts labelled ${jobWords(o.r)}.`:have(o.k,o.r))];
+ const grey=R.map(greyOf),much=grey.map(g=>g>.2);
+ if(much[0]&&much[1])return[...out,'Much of both isn’t labelled in the file, so shares aren’t compared.'];
+ if(much[0]||much[1]){const k=much[0]?0:1;return[...out,`${R[k].find(r=>r.role==='unlabelled').text} of ${N[k]} isn’t labelled in the file, so shares aren’t compared.`]}
+ // A share is only called larger if the other model's unlabelled weights couldn't close the gap.
+ let best=null;for(const role of both){const v=R.map(r=>r.find(q=>q.role===role)),hi=v[0].share>v[1].share?0:1,d=v[hi].share-v[1-hi].share;if(d>=.05&&d>grey[1-hi]+1e-9&&(!best||d>best.d+1e-9))best={d,role,hi,v}}
+ if(best)out.push(`${JOBS[best.role]} is a larger share of ${N[best.hi]} (${best.v[best.hi].text} vs ${best.v[1-best.hi].text}).`);return out}
+// How many cameras a list such as "top (3 x 96 x 96), wrist (3 x 96 x 96)" names, or null if it isn't one.
+const cameraCount=v=>{if(typeof v!=='string')return null;const items=v.split(/(?<=\)), /);return items.every(c=>/^[^()]+ \([^()]*\)$/.test(c))?items.length:null};
+const given=(f,text)=>(text??(typeof f.value==='number'?whole(f.value):f.value)+(f.unit?' '+f.unit:''))+(f.from==='you'?' (typed in)':'');
+function setupLines(P){return SETUP.flatMap(k=>{const label=FACTS[k],f=P.map(p=>factOf(p,k));if(f.some(x=>!x))return[];
+ if(k==='cameras'){const c=f.map(x=>cameraCount(x.value));if(f.length===1)return c[0]?[`${label}: ${given(f[0],c[0])}.`]:[];
+  if(f[0].value===f[1].value)return[];if(c[0]&&c[1])return[c[0]===c[1]?`Cameras differ, ${c[0]} each.`:`${label}: ${given(f[0],c[0])} vs ${given(f[1],c[1])}.`];return['Cameras differ.']}
+ if(f.length===2&&given({...f[0],from:''})===given({...f[1],from:''}))return[];
+ return[`${label}: ${f.map(x=>given(x)).join(' vs ')}.`]})}
+// The widths of a plain stack of linear layers, such as "270 → 128 → 19": the only part, or the one that gives the output.
+function chain(p){const part=p.parts.length===1?p.parts[0]:p.parts.find(q=>q.id===p.output);if(!part)return null;const w=[];
+ for(const x of part.layers){if(ACTS.includes(x.op))continue;if(x.op!=='Linear'||!x.in||!x.out||w.length&&w.at(-1)!==x.in||SILENT.includes(p.format)&&x.in===x.out)return null;if(!w.length)w.push(x.in);w.push(x.out)}
+ return w.length>1&&w.length<9?w.map(whole).join(' → ')+(p.parts.length>1?' in '+part.id:''):null}
+function shapeLines(P,N){const out=[];for(const[k,label,verb]of[['inputs','Inputs','take'],['outputs','Outputs','give']]){const v=P.map(p=>factOf(p,k)?.value);if(v.some(x=>x==null))continue;
+  out.push(v.length===1?`${label}: ${whole(v[0])}.`:v[0]===v[1]?`Both ${verb} ${whole(v[0])} ${k}.`:`${label}: ${whole(v[0])} vs ${whole(v[1])}.`)}
+ const c=P.map(chain);if(c.length===2&&c[0]&&c[1])out.push(c[0]===c[1]?`Layer widths in both: ${c[0]}.`:`Layer widths: ${c[0]} vs ${c[1]}.`);else c.forEach((w,k)=>{if(w)out.push(`Layer widths in ${N[k]}: ${w}.`)});return out}
+// Up to two lines: size and jobs, then what differs in the set-up. Either policy may be missing.
+function summaryText(a,b,names){const has=[a,b].map((p,k)=>p?k:null).filter(k=>k!=null),P=has.map(k=>[a,b][k]),N=has.map(k=>names[k]);if(!P.length)return[];
+ const plain=P.every(p=>!labelled(rolesOf(p)||[]).length);
+ return[[sizeLine(P,N),...jobLines(P,N)].join(' '),[...setupLines(P),...(plain?shapeLines(P,N):[])].join(' ')].filter(Boolean)}
+// How many layers, or blocks, are the same, changed or in one model only.
+function layerCounts(c,names){const n={};let blocks=false;for(const p of c.parts)for(const r of p.layers){n[r.status]=(n[r.status]||0)+1;if((r.a||r.b).op==='Block')blocks=true}
+ const items=[['same','same'],['changed','changed'],['only in A','only in '+names[0]],['only in B','only in '+names[1]],['not recorded','not recorded']].filter(([k])=>n[k]).map(([k,w])=>n[k].toLocaleString('en-US')+' '+w);
+ return{n,line:items.length?(blocks?'Layers and blocks: ':'Layers: ')+items.join(' · '):''}}
+// One bar per model, all as wide as each other, then the same numbers as a table that doesn't need colour.
+function jobGraph(P,names,cls){const R=P.map(rolesOf);if(!R.some(Boolean))return[];
+ const role=(e,r)=>{e.setAttribute('role',r);return e},n=P.map(sizeOf),short=n[0]!=null&&n[1]!=null&&briefs(...n)||n.map(v=>v==null?null:brief(v));
+ const g=el('div','jobs'),swatch=k=>{const i=el('i','sw j-'+k);i.setAttribute('aria-hidden','true');return i};
+ P.forEach((p,k)=>{const row=el('div','jr');let bar;
+  if(R[k]){bar=el('div','bar');bar.setAttribute('role','img');bar.setAttribute('aria-label',`${names[k]}: `+R[k].map(r=>`${JOBS[r.role]} ${r.text}`).join(', '));
+   for(const r of R[k]){const i=el('i','j-'+r.role);i.style.flexGrow=r.share;i.title=`${JOBS[r.role]}: ${r.text}, ${brief(r.n)}`;i.append(el('span','',r.text));bar.append(i)}}
+  else bar=el('div','nobar soft',!p?'No model info':factOf(p,'adapter')?'No split by job for an adapter':'No split by job');
+  row.append(el('b',cls[k],names[k]),bar,el('span','tot',short[k]??(p?'Size not known':'')));g.append(row)});
+ const T=role(el('div','jt'),'table'),line=(cells)=>{const r=role(el('div','jl'),'row');r.append(...cells);T.append(r)};T.setAttribute('aria-label','Share of parameters by job');
+ line([role(el('span','soft','Job'),'columnheader'),...names.map((x,k)=>role(el('span',cls[k],x),'columnheader'))]);
+ for(const job of Object.keys(JOBS)){if(!R.some(r=>r?.some(q=>q.role===job)))continue;const head=role(el('span'),'rowheader');head.append(swatch(job),JOBS[job]);
+  line([head,...R.map(r=>{const q=r?.find(q=>q.role===job),d=role(el('span',q?'':'soft',q?`${q.text} · ${brief(q.n)}`:r?'None labelled':'–'),'cell');if(q?.typed)d.append(el('small','soft',q.typed===q.n?'typed in':brief(q.typed)+' of it typed in'));return d})])}
+ g.append(T);return[g]}
 const modelsOf=c=>[0,1].map(k=>c.raw.map(e=>e.runs[k]?.policy).find(Boolean)||null),hasModels=c=>modelsOf(c).some(Boolean);
 // "2× as many" reads better than a large percentage.
 const times=r=>{const[s,w]=r>=1e9?[1e9,' billion']:r>=1e6?[1e6,' million']:[1,''];return(w?+(r/s).toPrecision(2):r>=10?Math.round(r):+r.toFixed(1)).toLocaleString('en-US')+w};
@@ -124,19 +200,32 @@ function modelLine(){const[a,b]=modelsOf(cmp),bits=[],two=(k,w)=>{const x=a?.fac
 function modelView(){const[a,b]=modelsOf(cmp),box=$('.body>.model'),[A,B]=cmp.sides,say={same:'Same',changed:'Changed','only in A':'Only in '+A,'only in B':'Only in '+B},both=a&&b;
  const tag=s=>span('st '+(s==='same'?'':s==='only in A'?'ca':s==='only in B'?'cb':'ch'),say[s]||'');
  // Long names may wrap after _ - / or a dot before a letter, never inside a number.
- const wraps=(e,s)=>{e.append(...String(s).split(/(?<=[_\/-]|\.(?=[A-Za-z]))/).flatMap((p,i)=>i?[el('wbr'),p]:[p]));return e},keep=(e,s)=>{s.split(', ').forEach((p,i)=>e.append(i?', ':'',p.length>18?p:span('nw',p)));return e},role=(e,r)=>{e.setAttribute('role',r);return e};
+ const wraps=(e,s)=>{e.append(...String(s).split(/(?<=[_\/-]|\.(?=[A-Za-z]))/).flatMap((p,i)=>i?[el('wbr'),p]:[p]));return e},keep=(e,s)=>{const list=cameraCount(s)>1;s.split(list?/(?<=\)), /:', ').forEach((p,i)=>{if(i)e.append(list?el('br'):', ');const at=p.lastIndexOf(' (');if(p.length<=18)e.append(span('nw',p));else if(at>0&&p.endsWith(')')&&p.length-at<24)e.append(p.slice(0,at+1),span('nw',p.slice(at+1)));else e.append(p)});return e},role=(e,r)=>{e.setAttribute('role',r);return e};
  const T=role(el('table'),'table'),H=role(el('tr'),'row');H.append(el('td'),...[[a,A,'ca',0],[b,B,'cb',1]].map(([m,n,c,k])=>{const h=role(el('th',c,n),'columnheader');h.scope='col';h.title=names()[k];h.append(wraps(el('small','soft'),m?m.file:'No model info'));return h}),el('td'));T.append(H);
- factRows(a,b).forEach(f=>{const r=role(el('tr'),'row'),h=role(el('th','',Object.hasOwn(FACTS,f.key)?FACTS[f.key]:cap(f.key.replace(/_/g,' '))),'rowheader');h.scope='row';const cell=x=>{const d=keep(el('td',x?'':'soft'),!x&&f.status==='not recorded'?'Not recorded':factText(f.key,x));if(x?.from==='you')d.append(el('small','soft','typed in'));return d};
+ const sum=summaryText(a,b,cmp.sides).map((t,i)=>el('p',i?'sum soft':'sum',t)),graph=jobGraph([a,b],cmp.sides,['ca','cb']);
+ factRows(a,b).forEach(f=>{const r=role(el('tr'),'row'),h=role(el('th','',Object.hasOwn(FACTS,f.key)?FACTS[f.key]:cap(f.key.replace(/_/g,' '))),'rowheader');h.scope='row';const cell=x=>{const d=keep(el('td',x?'':'soft'),!x&&f.status==='not recorded'?'Not recorded':factText(f.key,x));if(x&&x.from!=='file')d.append(el('small','soft',x.from==='you'?'typed in':'from a config file'));return d};
   const units=f.a&&f.b&&(f.a.unit||'')!==(f.b.unit||''),apart=f.key==='parameters'?ratio(f.a?.value,f.b?.value):f.key==='file_size'?ratio(f.a?.value,f.b?.value,'large','smaller'):'';r.append(h,role(cell(f.a),'cell'),role(cell(f.b),'cell'),role(keep(el('td','soft'),f.note?cap(f.note):!f.a||!f.b||f.status==='not recorded'?'':units?'Different units':f.status==='same'?'Same':apart||(f.status==='changed'?'Changed':'')),'cell'));T.append(r)});
- const out=[T,el('p','soft','Read from the model files. An exported file can leave out parts used only in training.')];
+ const setup=[a,b].some(m=>m&&Object.values(m.facts).some(f=>f.from==='config'));
+ const out=[...sum,...graph,T,el('p','soft',`Read from the model files${setup?' and the config files beside them':''}. An exported file can leave out parts used only in training.`)];
  let c=null;try{c=both?compareModels(a,b):{parts:(a||b).parts.map(p=>({a:a?p:null,b:b?p:null,status:'',layers:p.layers.map(x=>({a:a?x:null,b:b?x:null,status:''}))}))}}catch(e){out.push(el('p','',e.message+'.'))}
  if(c?.parts.length){out.push(el('h3','','Structure'));
   const fed=p=>p.inputs?.length?'Takes '+p.inputs.map(i=>i==='input'?'the input':i).join(' and '):null,num1=p=>p.layers.some(x=>!('parameters'in x)&&!ACTS.includes(x.op))?null:p.layers.reduce((s,x)=>s+(x.parameters||0),0);
   const card=(p,k,n)=>{const d=el('span','pc '+(p?'':'gone'));if(!p){d.append(span('soft',both?'None':''));return d}d.append(wraps(el('b',k?'cb':'ca'),p.id),el('small','soft',`${whole(deep(p.layers))} layer${deep(p.layers)===1?'':'s'}, ${n?n+' parameters':'size not known'}`));if(fed(p))d.append(el('small','soft',fed(p)));return d};
   const counts=p=>{const v=[p.a,p.b].map(q=>q&&num1(q));return v[0]!=null&&v[1]!=null?briefs(...v)||v.map(whole):v.map(n=>n!=null&&brief(n))};
-  c.parts.forEach(p=>{const d=el('details','part'),s=el('summary');const T=tag(p.status);if(p.fed)T.append(el('small','soft','Different inputs'));else if(p.status==='changed'&&num1(p.a)&&num1(p.a)===num1(p.b))T.append(el('small','soft','Same parameter count'));const n=counts(p);s.append(card(p.a,0,n[0]),card(p.b,1,n[1]),T);d.append(s);d.ontoggle=()=>{if(!d.open||d.children.length>1)return;const L=el('div','ly'),row=(role,...cells)=>{const d=el('div','lr');d.setAttribute('role','row');cells.forEach(c=>c.setAttribute('role',role));d.append(...cells);L.append(d)};L.setAttribute('role','table');L.setAttribute('aria-label','Layers');row('columnheader',span('sr',A),span('sr',B),span('sr','Difference'));const show=(layers,deep)=>layers.forEach(r=>{const skip=r.status==='not recorded',cell=x=>{const c=span(x?'':'soft',x?layerText(x):skip?'not recorded':p.a&&p.b?'–':'');if(deep)c.style.paddingLeft=deep*14+'px';if(x?.op==='Block'&&x.layers?.length)c.append(el('small','soft',x.layers.map(layerText).join(', ')));if(x?.name)c.append(wraps(el('small','soft'),{W:'weight',w:'weight',b:'bias'}[String(x.name)]||x.name));return c};let note=span('');if(p.a&&p.b&&r.status!=='same'&&!skip){note=tag(r.status);if(r.note)note.append(el('small','soft',cap(r.note)))}row('cell',cell(r.a),cell(r.b),note);
+  const list=el('div'),cards=[],count=both?layerCounts(c,cmp.sides):{n:{},line:''},quiet=r=>r.status==='same'||r.status==='not recorded';
+  const hideable=(count.n.same||0)+(count.n['not recorded']||0),differs=c.parts.some(p=>p.status!=='same');
+  // A long list starts with what differs; a short one shows everything.
+  let only=cmp.only??(hideable>0&&differs&&c.parts.reduce((s,p)=>s+p.layers.length,0)>40);
+  const hidden=el('p','hid');hidden.setAttribute('role','status');let box1=null;
+  const filter=()=>{const open=new Set(cards.filter(q=>q.d.open).map(q=>q.p));cards.length=0;c.parts.forEach(p=>{if(only&&p.status==='same')return;const q=part(p);if(open.has(p)){q.open=true;q.ontoggle()}cards.push({p,d:q})});list.replaceChildren(...cards.map(q=>q.d));
+   const parts=c.parts.filter(p=>p.status==='same').length,rows=hideable,bits=[parts?plural(parts,'same part'):'',rows?`${rows.toLocaleString('en-US')} ${blocky} that ${rows===1?'is':'are'} the same${count.n['not recorded']?' or not recorded':''}`:''].filter(Boolean);
+   hidden.replaceChildren();if(only&&bits.length){const b=el('button','link','Show all');b.type='button';b.onclick=()=>{box1.checked=false;box1.onchange();box1.focus()};hidden.append(`Hidden: ${bits.join(' and ')}. `,b)}else if(only)hidden.append('Nothing is hidden.')};
+  const blocky=count.line.startsWith('Layers and')?(hideable===1?'layer or block':'layers or blocks'):(hideable===1?'layer':'layers');
+  const part=p=>{const d=el('details','part'),s=el('summary');const T=tag(p.status);if(p.fed)T.append(el('small','soft','Different inputs'));else if(p.status==='changed'&&num1(p.a)&&num1(p.a)===num1(p.b))T.append(el('small','soft','Same parameter count'));const n=counts(p);s.append(card(p.a,0,n[0]),card(p.b,1,n[1]),T);d.append(s);d.ontoggle=()=>{if(!d.open||d.children.length>1)return;const L=el('div','ly'),row=(role,...cells)=>{const d=el('div','lr');d.setAttribute('role','row');cells.forEach(c=>c.setAttribute('role',role));d.append(...cells);L.append(d)};L.setAttribute('role','table');L.setAttribute('aria-label','Layers');row('columnheader',span('sr',A),span('sr',B),span('sr','Difference'));const show=(layers,deep)=>layers.filter(r=>!(only&&quiet(r))).forEach(r=>{const skip=r.status==='not recorded',cell=x=>{const c=span(x?'':'soft',x?layerText(x):skip?'not recorded':p.a&&p.b?'–':'');if(deep)c.style.paddingLeft=deep*14+'px';if(x?.op==='Block'&&x.layers?.length)c.append(el('small','soft',x.layers.map(layerText).join(', ')));if(x?.name)c.append(wraps(el('small','soft'),{W:'weight',w:'weight',b:'bias'}[String(x.name)]||x.name));return c};let note=span('');if(p.a&&p.b&&r.status!=='same'&&!skip){note=tag(r.status);if(r.note)note.append(el('small','soft',cap(r.note)))}row('cell',cell(r.a),cell(r.b),note);
    // A changed block lists its own layers under it.
-   if(r.layers)show(r.layers.filter(k=>k.status!=='same'),deep+1)});show(p.layers,0);d.append(L)};out.push(d)});
+   if(r.layers)show(r.layers.filter(k=>k.status!=='same'),deep+1)});show(p.layers,0);d.append(L);if(L.children.length===1)L.append(el('p','soft none1','All its layers are the same, so they’re hidden.'))};return d};
+  if(count.line){const bar=el('div','cnt'),label=el('label');box1=el('input');box1.type='checkbox';box1.checked=only;box1.onchange=()=>{only=cmp.only=box1.checked;filter()};label.append(box1,'Changed only');bar.append(span('',count.line));if(hideable||c.parts.some(p=>p.status==='same'))bar.append(label);else only=false;out.push(bar,hidden)}else only=false;
+  filter();out.push(list);
   out.push(...(c.notes||[]).map(n=>el('p','soft',n)));
   const dark=[a,b].map((m,k)=>m&&!m.parts.some(p=>p.inputs?.length)?cmp.sides[k]:null).filter(Boolean);if(dark.length)out.push(el('p','soft',`${dark.join(' and ')}: the file doesn’t say how its parts connect.`));
   if(both)out.push(el('p','soft','Same means the same shape, not the same weights. Two files can also name or merge the same layers differently. A difference here doesn’t show what caused a difference in behaviour.'))}
