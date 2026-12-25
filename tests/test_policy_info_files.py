@@ -5,7 +5,9 @@ import contextlib
 import io
 import json
 import struct
+import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -161,6 +163,31 @@ class Adapters(Temp):
         self.assertIsNone(policy_problem(got))
         self.assertEqual(value(got, "parameters"), 400)
 
+    def test_a_whole_model_with_lora_in_it_is_not_an_adapter(self):
+        write(self.dir / "model.safetensors", {
+            "model.q_proj.lora_A.default.weight": ("F32", [4, 32]),
+            "model.q_proj.lora_B.default.weight": ("F32", [64, 4]),
+            "model.q_proj.base_layer.weight": ("F32", [64, 32]),
+            "head.weight": ("F32", [2, 8]),
+        })
+        got = describe(self.dir / "model.safetensors")
+        self.assertNotIn("adapter", got["facts"])
+        self.assertEqual(value(got, "parameters"), 2448)
+        rows = {p["id"]: p["layers"] for p in got["parts"]}["model"]
+        self.assertIn(linear(32, 64), rows)
+        self.assertIn("LoRA", [x["op"] for x in rows])
+
+
+class Pipelines(unittest.TestCase):
+    def test_a_folder_of_several_models_is_not_counted_as_one(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "transformer").mkdir()
+            for name in ("model.safetensors", "model_index.json", "transformer/model.safetensors"):
+                (root / name).write_bytes(b"{}")
+            with self.assertRaisesRegex(ValueError, "several models.*transformer"):
+                describe(root)
+
 
 class Folders(Temp):
     def test_checkpoints_are_not_added_together(self):
@@ -234,6 +261,90 @@ class Torch(Temp):
 
         got = self.saved({"a.weight": torch.zeros(32, 5, 5, 5, 6), "b.weight": torch.zeros(8, 6, 3, 3, 3)})
         self.assertEqual([x["op"] for x in layers(got)], ["Weights", "Conv3d"])
+
+
+class Unread(Temp):
+    """Weights a PyTorch file stores in other ways, and ones that can't be read at all."""
+
+    def setUp(self):
+        super().setUp()
+        try:
+            import torch
+        except ImportError:
+            self.skipTest("needs torch")
+        self.torch = torch
+
+    def saved(self, content, name="m.pt"):
+        self.torch.save(content, self.dir / name)
+        return describe(self.dir / name)
+
+    def test_weights_quantized_by_pytorch_count_in_full(self):
+        torch = self.torch
+        engines = [e for e in torch.backends.quantized.supported_engines if e != "none"]
+        if not engines:
+            self.skipTest("this PyTorch can't quantize")
+        previous = torch.backends.quantized.engine
+        torch.backends.quantized.engine = engines[-1]
+        if previous != "none":  # which can't be set again
+            self.addCleanup(setattr, torch.backends.quantized, "engine", previous)
+        model = torch.nn.ModuleDict({
+            "linear": torch.nn.Linear(8, 6), "lstm": torch.nn.LSTM(4, 5, 2, bidirectional=True),
+            "gru": torch.nn.GRU(3, 4), "cell": torch.nn.LSTMCell(3, 4),
+        })
+        total = sum(p.numel() for p in model.parameters())
+        kinds = {torch.nn.Linear, torch.nn.LSTM, torch.nn.GRU, torch.nn.LSTMCell}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            quantized = torch.ao.quantization.quantize_dynamic(model, kinds, dtype=torch.qint8)
+            got = self.saved(quantized.state_dict())
+        self.assertEqual(value(got, "parameters"), total)
+        self.assertGreater(value(got, "precision")["qint8"], total // 2)
+        self.assertIn("PyTorch 8-bit", value(got, "quantization"))
+
+    def test_observers_scales_and_zero_points_are_not_parameters(self):
+        torch = self.torch
+        got = self.saved({
+            "conv.weight": torch.zeros(4, 3, 3, 3), "conv.scale": torch.tensor(0.1), "conv.zero_point": torch.tensor(0),
+            "conv.activation_post_process.min_val": torch.tensor(0.0),
+            "conv.activation_post_process.histogram": torch.zeros(2048),
+        })
+        self.assertEqual(value(got, "parameters"), 108)
+
+    def test_a_tensor_with_python_attributes(self):
+        leaf = self.torch.zeros(8, 8)
+        leaf.cloned = True
+        self.assertEqual(value(self.saved({"a.weight": leaf}), "parameters"), 64)
+
+    def test_no_count_when_weights_are_left_over(self):
+        w = self.torch.zeros(8, 8)
+        for content in ({"model": {"a.weight": w}, "discriminator": {"x.weight": w.clone()}},
+                        {"a.weight": w, "more": [w.clone()]}):
+            got = self.saved(content)
+            self.assertNotIn("parameters", got["facts"])
+            self.assertIn("aren't counted", value(got, "not_counted"))
+            self.assertTrue(all("parameters" not in x for x in layers(got)))
+            self.assertIsNone(policy_problem(got))
+
+    def test_what_training_keeps_beside_the_weights_is_not_missed(self):
+        torch = self.torch
+        w = torch.zeros(8, 8)
+        got = self.saved({
+            "model": {"net.a.weight": w}, "ema": {"ema_model.net.a.weight": w.clone()},
+            "optim_elsewhere": {"state": {0: {"exp_avg": w.clone()}}, "param_groups": []},
+            "best_loss": torch.tensor(1.0), "norm_stats": {"action": {"mean": torch.zeros(7)}},
+            "callbacks": {"checkpoint": {"best": torch.tensor(1.0)}},
+            "loss_weights": torch.ones(9), "state": {"cur_reward_sum": torch.zeros(5)}, "env_state_dict": {"failures": torch.zeros(6)},
+        })
+        self.assertEqual(value(got, "parameters"), 64)
+
+    def test_weights_frozen_into_torchscript(self):
+        torch = self.torch
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            frozen = torch.jit.freeze(torch.jit.script(torch.nn.Sequential(torch.nn.Linear(8, 8)).eval()))
+            torch.jit.save(frozen, str(self.dir / "f.pt"))
+        with self.assertRaisesRegex(ValueError, "isn't supported yet"):
+            describe(self.dir / "f.pt")
 
 
 class Commands(Temp):

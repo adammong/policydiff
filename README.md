@@ -40,9 +40,33 @@ policydiff check pair.json --tolerance 5
 
 `policydiff import` auto-detects native JSON/JSON.gz, LeRobot parquet/dataset directories, ROS 2 MCAP, ROS 1/2 bags, HDF5, and CSV/TSV/Parquet logs. It validates pairing with `check_pair()` and exits with code 2 if issues are found unless you pass `--yes` to apply safe automatic fixes (resampling, signal reordering and matching prefixed names). For ROS bags it finds the topics holding the policy's commands, or takes them from `--action`. The Python adapter API remains available in the [integrations guide](docs/integrations.md).
 
-To see how the models themselves differ, run `policydiff policies baseline.pt candidate.onnx`. It compares their size, inputs and layers [without running them](docs/integrations.md#compare-the-models).
-
 The check exits with code 1 if any candidate return drops by more than five reward units. Use it only when both recordings include rewards.
+
+## Compare the models
+
+See how the two models themselves differ. Give a file, or a folder that also holds the model's config. Neither model is run.
+
+```bash
+policydiff policies smolvla_base pi05_base
+```
+
+```text
+pi05_base is 8 times as large. Both have vision, language and action parts. Language is a larger
+share of pi05_base (69% vs 56%).
+
+                                smolvla_base                    pi05_base
+Parameters                      450,046,176                     3,616,757,520                   8 times as many
+File size                       906.7 MB                        14.5 GB                         16 times as large
+Actions predicted at once       50 actions (config)             50 actions (config)             same
+
+Parameters by job
+  Vision                        19%, 86.4M                      11%, 412M
+  Language                      56%, 252M                       69%, 2.51B
+  Action                        22%, 99.8M                      19%, 691M
+  Not labelled in the file      3%, 11.8M                       <1%, 4.46M
+```
+
+This output is shortened. The rest lists the settings and every layer that differs. It reads PyTorch, TorchScript, safetensors, ONNX and Orbax files. Weights count towards a job only when the file's names or layers show it, so many models stay partly unlabelled. The [integrations guide](docs/integrations.md#compare-the-models) covers formats, labelling the rest yourself and saving the comparison in a recording.
 
 ## Guides
 
