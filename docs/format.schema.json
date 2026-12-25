@@ -448,6 +448,20 @@
         "format": {
           "type": "string"
         },
+        "roles": {
+          "type": "array",
+          "description": "Parameters by job. They add up to the parameters fact.",
+          "items": {
+            "type": "object",
+            "required": ["role", "parameters", "from"],
+            "additionalProperties": false,
+            "properties": {
+              "role": {"enum": ["vision", "language", "world", "action", "unlabelled"]},
+              "parameters": {"type": "integer", "minimum": 1},
+              "from": {"enum": ["file", "you"]}
+            }
+          }
+        },
         "facts": {
           "type": "object",
           "additionalProperties": {
@@ -471,6 +485,7 @@
               "from": {
                 "enum": [
                   "file",
+                  "config",
                   "you"
                 ]
               }

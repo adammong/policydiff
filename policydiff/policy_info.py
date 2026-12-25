@@ -13,14 +13,20 @@ import json
 import math
 import pickle
 import re
+import shutil
 import struct
 import sys
+import textwrap
 import zipfile
 import zlib
 from collections import ChainMap, Counter
 from dataclasses import dataclass, field, replace
+from decimal import ROUND_HALF_UP, Decimal
+from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple
+
+from . import policy_config, policy_roles
 
 MAX_INDEX = 100_000_000  # bytes of index to read before giving up, the same limit safetensors uses
 # Training counters that common libraries save next to the weights, and what each one counts.
@@ -106,6 +112,7 @@ class _TensorRef:
     dtype: str
     shape: tuple[int, ...]
     key: tuple
+    helpers: tuple = field(default=(), compare=False)  # storages of its quantization scales and zero points
 
 
 _STORAGE = {
@@ -134,12 +141,36 @@ def _tensor_ref(storage, offset=0, size=(), *_rest):
 def _typed_tensor_ref(storage, offset, size, _stride, _grad, _hooks, dtype, *_rest):
     """Newer types, such as float8, are named beside the storage."""
     ref = _tensor_ref(storage, offset, size)
-    name = dtype.path.rsplit(".", 1)[-1] if isinstance(dtype, type) and issubclass(dtype, _Inert) else ref.dtype
-    return _TensorRef(name, ref.shape, ref.key)
+    return _TensorRef(_named_type(dtype) or ref.dtype, ref.shape, ref.key)
+
+
+def _quantized_ref(storage, offset, size, stride, quantizer, *_rest):
+    ref = _tensor_ref(storage, offset, size)
+    scales = quantizer if isinstance(quantizer, tuple) else ()
+    return replace(ref, helpers=tuple(x.key[0] for x in scales if isinstance(x, _TensorRef)))
 
 
 def _parameter(data=None, *_rest):
     return data
+
+
+def _named_type(dtype: Any) -> str | None:
+    """"float16" for the stand-in of torch.float16."""
+    return dtype.path.rsplit(".", 1)[-1] if isinstance(dtype, type) and issubclass(dtype, _Inert) else None
+
+
+def _device_ref(data, dtype=None, *_rest):
+    """A tensor saved from a device such as XLA: a CPU tensor, and the type it had."""
+    if not isinstance(data, _TensorRef):
+        raise ValueError("it stores weights in a way that isn't supported yet (from a device)")
+    return replace(data, dtype=_named_type(dtype) or data.dtype)
+
+
+def _subclass_ref(func, _type, args, _state=None):
+    """A tensor with Python attributes, such as FSDP leaves. Only the plain rebuild it names is run."""
+    if not any(func is f for f in (_tensor_ref, _typed_tensor_ref, _quantized_ref, _parameter)) or not isinstance(args, tuple):
+        raise ValueError("it stores weights in a way that isn't supported yet (a tensor subclass)")
+    return func(*args)
 
 
 def _is_key(value: Any) -> bool:
@@ -157,7 +188,10 @@ _CALLS = {
     ("torch._utils", "_rebuild_tensor"): _tensor_ref,
     ("torch._utils", "_rebuild_tensor_v2"): _tensor_ref,
     ("torch._utils", "_rebuild_tensor_v3"): _typed_tensor_ref,
-    ("torch._utils", "_rebuild_qtensor"): _tensor_ref,
+    ("torch._utils", "_rebuild_qtensor"): _quantized_ref,
+    ("torch._utils", "_rebuild_device_tensor_from_cpu_tensor"): _device_ref,
+    ("torch._tensor", "_rebuild_from_type_v2"): _subclass_ref,
+    ("collections", "defaultdict"): lambda *_: {},
     ("torch._utils", "_rebuild_parameter"): _parameter,
     ("torch._utils", "_rebuild_parameter_with_state"): _parameter,
 }
@@ -196,7 +230,7 @@ class _ShapeUnpickler(pickle._Unpickler):
     def find_class(self, module, name):
         if (module, name) in _CALLS:
             return _CALLS[module, name]
-        if module == "torch._utils" and name.startswith("_rebuild"):
+        if (module == "torch" or module.startswith("torch.")) and name.startswith("_rebuild"):
             raise ValueError(f"it stores weights in a way that isn't supported yet ({name})")
         if module.startswith("torch") and name.endswith("Storage"):
             return _Storage(_STORAGE.get(name[: -len("Storage")], name[: -len("Storage")].lower()), "")
@@ -206,8 +240,7 @@ class _ShapeUnpickler(pickle._Unpickler):
         if not isinstance(pid, tuple) or len(pid) < 3 or not isinstance(pid[2], (str, int)):
             raise ValueError("a tensor has no storage")
         dtype = pid[1].dtype if isinstance(pid[1], _Storage) else "unknown"
-        if len(pid) > 4 and _is_count(pid[4]):
-            self.storages[str(pid[2])] = (dtype, pid[4])
+        self.storages[str(pid[2])] = (dtype, pid[4] if len(pid) > 4 and _is_count(pid[4]) else 0)
         return _Storage(dtype, str(pid[2]))
 
     def get_extension(self, _code):
@@ -245,6 +278,9 @@ class _ShapeUnpickler(pickle._Unpickler):
         state, obj = self.stack.pop(), self.stack[-1]
         if isinstance(obj, _Inert) and isinstance(state, dict):
             obj.state = state
+        elif isinstance(obj, _Inert) and obj.path == "torch.ScriptObject" and isinstance(state, tuple) and len(state) == 2:
+            obj.state = {"packed": state[0], "class": state[1]}  # quantized weights, packed for the CPU
+            _mark_repeated_biases(obj)
 
     def _put(self, target, items):
         if isinstance(target, dict):
@@ -285,8 +321,11 @@ class _ShapeUnpickler(pickle._Unpickler):
     del _op, _load
 
 
-def _torch_payload(source: Any, depth: int = 0) -> tuple[Any, dict[str, str]]:
-    """Return (the saved object with shapes in place of tensors, {source file: text})."""
+def _torch_payload(source: Any, depth: int = 0) -> tuple[Any, dict[str, str], dict[str, tuple[str, int]]]:
+    """Return (the saved object with shapes in place of tensors, {source file: text}, its storages).
+
+    A TorchScript file's frozen constants are among the storages, under keys no tensor has.
+    """
     if not zipfile.is_zipfile(source):
         if isinstance(source, Path):
             with source.open("rb") as fh:
@@ -295,7 +334,8 @@ def _torch_payload(source: Any, depth: int = 0) -> tuple[Any, dict[str, str]]:
         if source.read(4) == b"PK\x03\x04":  # a zip lists its contents at the end
             raise ValueError(INCOMPLETE)
         source.seek(0)
-        return _torch_legacy(source), {}
+        saved, storages = _torch_legacy(source)
+        return saved, {}, storages
     with zipfile.ZipFile(source) as archive:
         names = archive.namelist()
         index = next((n for n in names if n.endswith("data.pkl")), None)
@@ -314,10 +354,19 @@ def _torch_payload(source: Any, depth: int = 0) -> tuple[Any, dict[str, str]]:
             left -= len(data)
             code[name] = data.decode("utf-8", "replace")
         with archive.open(index) as fh:
-            return _ShapeUnpickler(fh).load(), code
+            unpickler = _ShapeUnpickler(fh)
+            saved = unpickler.load()
+        storages = unpickler.storages
+        constants = next((n for n in names if n.endswith("constants.pkl")), None) if code else None
+        if constants:  # torch.jit.freeze moves the weights here
+            with archive.open(constants) as fh:
+                frozen = _ShapeUnpickler(fh)
+                weights = [v for v in _refs(frozen.load()) if len(v.shape) > 1]
+            storages |= {f"constant {v.key[0]}": (v.dtype, 0) for v in weights}
+        return saved, code, storages
 
 
-def _torch_legacy(fh) -> Any:
+def _torch_legacy(fh) -> tuple[Any, dict[str, tuple[str, int]]]:
     """Files saved before PyTorch 1.6: a magic number, version and system info, then the object."""
     raw, budget = fh, _Budget(fh)
     if _ShapeUnpickler(budget).load() != 0x1950A86A20F9469CFC6C:
@@ -334,7 +383,7 @@ def _torch_legacy(fh) -> Any:
     needed = raw.tell() + sum(8 + n * _WIDTH.get(dtype, 0) for dtype, n in sizes)
     if raw.seek(0, 2) < needed:
         raise ValueError(INCOMPLETE)
-    return saved
+    return saved, unpickler.storages
 
 
 def _plain_tree(raw: Any) -> Any:
@@ -351,10 +400,176 @@ def _plain_tree(raw: Any) -> Any:
         left -= len(value) + 1
         if left < 0 or depth > 50:
             raise ValueError("it is nested too deeply")
-        return {str(k): copy(v, depth + 1) for k, v in value.items()
-                if not (isinstance(v, dict) and "state" in v and "param_groups" in v)}
+        return {name: copy(v, depth + 1) for k, v in value.items() if not _is_optimizer(v)
+                for name, v in _unpacked(str(k), v)}
 
     return copy(raw, 0)
+
+
+def _is_optimizer(value: Any) -> bool:
+    return isinstance(value, dict) and "state" in value and "param_groups" in value
+
+
+def _linear_pack(value: Any) -> tuple | None:
+    """(weight, bias or None) of a packed linear layer."""
+    if isinstance(value, _Inert) and str(value.state.get("class", "")).endswith(".LinearPackedParamsBase"):
+        value = value.state.get("packed")
+    good = isinstance(value, (tuple, list)) and len(value) == 2 and isinstance(value[0], _TensorRef)
+    return tuple(value) if good and (value[1] is None or isinstance(value[1], _TensorRef)) else None
+
+
+def _cell_pack(value: Any) -> tuple | None:
+    """(input weights, recurrent weights) of one layer of a quantized LSTM or GRU, each a packed linear layer.
+
+    The bias list beside them repeats the packed biases, so it isn't counted.
+    """
+    if not isinstance(value, _Inert) or not str(value.state.get("class", "")).endswith(".CellParamsBase"):
+        return None
+    saved = value.state.get("packed")
+    if not isinstance(saved, (tuple, list)) or not saved or saved[0] != "quantized_dynamic":
+        return None
+    packs = [_linear_pack(x) for x in saved[-1]] if len(saved) > 2 and isinstance(saved[1], list) and isinstance(saved[-1], list) else []
+    return tuple(packs) if len(packs) == 2 and all(packs) else None
+
+
+def _mark_repeated_biases(cell: _Inert) -> None:
+    """A quantized LSTM or GRU layer lists its biases again beside its packed weights. Note them as repeats."""
+    if packs := _cell_pack(cell):
+        again = tuple(x.key[0] for x in cell.state["packed"][1] if isinstance(x, _TensorRef))
+        weight, bias = packs[0]
+        cell.state["packed"][-1][0].state["packed"] = (replace(weight, helpers=weight.helpers + again), bias)
+
+
+def _unpacked(key: str, value: Any) -> Iterable[tuple[str, Any]]:
+    """One saved entry, with the packed weights of quantize_dynamic under the names they had before."""
+    owner, _, leaf = key.rpartition(".")
+    packs: list[tuple[str, str, tuple]] = []  # (module, name suffix, (weight, bias))
+    if leaf == "_packed_params" and owner.rsplit(".", 1)[-1] == "_packed_params" and (pack := _linear_pack(value)):
+        packs = [(owner.rpartition(".")[0], "", pack)]
+    elif leaf == "_packed_weight" and owner.rsplit(".", 1)[-1] == "_packed_params" and isinstance(value, _TensorRef):
+        packs = [(owner.rpartition(".")[0], "", (value, None))]  # an embedding
+    elif leaf in ("_packed_weight_ih", "_packed_weight_hh") and (pack := _linear_pack(value)):
+        packs = [(owner, leaf[-3:], pack)]  # LSTMCell and its kin
+    elif leaf == "param" and (cells := _cell_pack(value)):
+        packs = [(owner, "_ih", cells[0]), (owner, "_hh", cells[1])]
+    if not packs:
+        yield key, value
+        return
+    for module, suffix, (weight, bias) in packs:
+        prefix = module + "." if module else ""
+        yield f"{prefix}weight{suffix}", weight
+        if bias is not None:
+            yield f"{prefix}bias{suffix}", bias
+
+
+def _refs(value: Any) -> Iterable[_TensorRef]:
+    for _, ref in _walk(value):
+        if ref is not None:
+            yield ref
+
+
+def _walk(value: Any) -> Iterable[tuple[tuple[str, ...], _TensorRef | None]]:
+    """Every tensor anywhere in a saved object, with the names on the way to it. Each container is visited once."""
+    todo: list[tuple[tuple[str, ...], Any]] = [((), value)]
+    seen: set[int] = set()
+    steps = 0
+    while todo:
+        path, item = todo.pop()
+        steps += 1
+        if steps > 3_000_000 or len(path) > 100:
+            raise ValueError("it is nested too deeply")
+        if isinstance(item, _TensorRef):
+            yield path, item
+            continue
+        if isinstance(item, _Inert):
+            inside: Any = item.state
+        else:
+            inside = item
+        if not isinstance(inside, (dict, list, tuple, set)) or id(inside) in seen:
+            continue
+        if _is_optimizer(inside):
+            path = (*path, "optimizer")
+        seen.add(id(inside))
+        pairs = inside.items() if isinstance(inside, dict) else (("", x) for x in inside)
+        for key, child in pairs:
+            name = str(key)[:_LONGEST_KEY] if isinstance(key, (str, int)) else ""
+            todo.append(((*path, name) if name not in ("", "_modules", "_parameters") else path, child))
+
+
+_LONGEST_KEY = 300
+# Saved beside the weights by training code. None of them is a network of the model.
+_NOT_WEIGHTS = {
+    "_buffers", "callbacks", "loops", "hyper_parameters", "datamodule_hyper_parameters", "metrics", "rng_state", "amp",
+    "stats", "statistics", "norm_stats", "dataset_stats", "normalizer", "normalizers",
+    "loss_weights", "class_weights", "cur_reward_sum", "cur_episode_length", "env_state", "env_state_dict",
+}
+_EMA = ("ema", "ema_model", "model_ema", "ema_state_dict")
+
+
+def _unread(raw: Any, storages: dict[str, tuple[str, int]], tensors: list[Tensor], buffers: set[str]) -> str | None:
+    """Where the file keeps weights that were not read, or None.
+
+    Every stored float or quantized tensor must be one we read, or be known to be something else.
+    """
+    from .artifacts import _IGNORED_STATE_KEYS
+
+    read = {t.shared[0] for t in tensors}
+    missing = {k for k, (dtype, _) in storages.items() if dtype not in ("bool", "int64", "int32", "int16", "uint8")}
+    missing -= read | buffers
+    if not missing:
+        return None
+    # Read tensors without up to three wrappers, such as model.module, to match them with an averaged copy.
+    twins = {(".".join(p[i:]), t.shape) for t in tensors if (p := t.name.split(".")) for i in range(min(len(p), 4))}
+    where = {k: "" for k in missing}
+    for path, ref in _walk(raw):
+        missing.difference_update(ref.helpers)
+        key = ref.key[0]
+        if key not in missing:
+            continue
+        dotted = ".".join(path)
+        names = dotted.split(".")
+        copied = names[0] in _EMA and any((".".join(names[i:]), ref.shape) in twins for i in range(1, min(len(names), 6)))
+        if (
+            0 in ref.shape or copied or len(path) == 1 and not ref.shape  # a lone number, such as best_loss
+            or any(p in _IGNORED_STATE_KEYS or p in _NOT_WEIGHTS for p in path)
+            or BUFFER.search(dotted) or STATISTIC.search(dotted)
+        ):
+            missing.discard(key)
+        else:
+            where[key] = path[0] if path else ""
+    if not missing:
+        return None
+    named = sorted({where.get(k, "")[:60] for k in missing} - {""})
+    return f"under {', '.join(named[:3])}" if named else "inside objects"
+
+
+_OBSERVER = re.compile(r"(^|\.)(activation_post_process(_\d+)?|(weight|activation)_(fake_quant|observer))\.")
+
+
+def _without_quant_helpers(tensors: list[Tensor]) -> list[Tensor]:
+    """Leave out what PyTorch's quantization keeps beside the weights: observers, and each scale and zero point."""
+    by = {t.name: t for t in tensors}
+    pairs = set()
+    for t in tensors:
+        owner, dot, leaf = t.name.rpartition(".")
+        scale = by.get(f"{owner}{dot}scale")
+        if leaf == "zero_point" and t.dtype.startswith("int") and t.size == 1 and scale is not None and scale.size == 1:
+            pairs |= {t.name, scale.name}
+    return [t for t in tensors if t.name not in pairs and not _OBSERVER.search(t.name)]
+
+
+def _quantized_by_pytorch(raw: Any, tensors: list[Tensor]) -> str | None:
+    """How PyTorch's own quantization stored the weights, from their types."""
+    kinds = {t.dtype for t in tensors}
+    found = [name for dtype, name in (("qint8", "8-bit"), ("quint8", "8-bit"), ("quint4x2", "4-bit"), ("quint2x4", "2-bit")) if dtype in kinds]
+    keys = [".".join(path) for path, _ in _walk(raw)]
+    packed = any("_packed_" in k or "_all_weight_values." in k for k in keys)
+    if not found and not packed:
+        return None
+    text = f"PyTorch {', '.join(dict.fromkeys(found))}" if found else "PyTorch dynamic float16"
+    # quantize_dynamic packs a bias of zeros into a layer that had none, and the file doesn't tell them apart.
+    linear = any("_packed_params._packed_params" in k for k in keys)
+    return text + ("; a linear layer made without a bias is stored, and counted, with one" if linear else "")
 
 
 def _state_tensors(raw: Any) -> list[Tensor]:
@@ -373,7 +588,8 @@ def _state_tensors(raw: Any) -> list[Tensor]:
     found = _unwrap_state_dict(raw, is_tensor=lambda v: isinstance(v, _TensorRef))
     if whole and not found:
         raise ValueError("it is a whole saved model and its weights can't be read; save model.state_dict() instead")
-    return [Tensor(k, v.dtype, v.shape, v.key) for k, v in found.items()]
+    # The simulator's own state, as GEAR-SONIC saves it, isn't the model's.
+    return [Tensor(k, v.dtype, v.shape, v.key) for k, v in found.items() if not k.startswith(("env_state.", "env_state_dict."))]
 
 
 def _parameters(module: _Inert) -> dict[str, _TensorRef]:
@@ -502,7 +718,7 @@ def _script_activations(text: str) -> dict[str | None, list[dict[str, Any]]]:
     return found
 
 
-def _script_parts(root: _Inert, code: dict[str, str]) -> tuple[list[Tensor], list[Part], str | None]:
+def _script_parts(root: _Inert, code: dict[str, str], buffers: set[str]) -> tuple[list[Tensor], list[Part], str | None]:
     """Walk an exported module tree. Its own source gives each class's parameters and data flow."""
     tensors: list[Tensor] = []
     classes: dict[str, str] = {}  # {class path: its source}
@@ -530,7 +746,10 @@ def _script_parts(root: _Inert, code: dict[str, str]) -> tuple[list[Tensor], lis
                 name = f"{prefix}{key}"
                 tensor = Tensor(name, value.dtype, value.shape, value.key)
                 if learned is not None and key not in learned:
-                    continue  # a buffer, such as a normalizer's mean
+                    fixed = re.search(r"__buffers__ = \[(.*?)\]", source(obj), re.S)
+                    if fixed and f'"{key}"' in fixed.group(1):
+                        buffers.add(value.key[0])  # a buffer, such as a normalizer's mean
+                    continue
                 tensors.append(tensor)
                 own.append(tensor)
         if own:
@@ -847,6 +1066,25 @@ def _drop_partial_sums(layers: list[dict[str, Any]]) -> bool:
     return unknown
 
 
+def _drop_sizes(layers: list[dict[str, Any]]) -> None:
+    for x in layers:
+        x.pop("parameters", None)
+        _drop_sizes(x.get("layers", []))
+
+
+def _script_classes(root: _Inert) -> set[str]:
+    """The class of every module in a TorchScript file."""
+    found, todo, seen = set(), [root], set()
+    while todo:
+        obj = todo.pop()
+        if id(obj) in seen or len(seen) > 100_000:
+            continue
+        seen.add(id(obj))
+        found.add(obj.path)
+        todo += [v for v in obj.state.values() if isinstance(v, _Inert)] if isinstance(obj.state, dict) else []
+    return found
+
+
 def _count(layers: list[dict[str, Any]]) -> int:
     return sum(x.get("parameters", 0) for x in layers)
 
@@ -1074,9 +1312,15 @@ _LORA = re.compile(r"(.+)\.(lora_(?:A|B|embedding_A|embedding_B|magnitude_vector
 
 
 def _adapter(tensors: list[Tensor], folder: Path) -> tuple[list[Tensor], str | None]:
-    """Give each LoRA pair one owner, so that it makes one layer, and describe the adapter."""
-    if not any(_LORA.fullmatch(t.name) for t in tensors):
+    """Give each LoRA pair one owner, so that it makes one layer, and describe the adapter.
+
+    A file that also holds the layers the LoRA is for is a whole model, not an adapter.
+    """
+    owners = {m.group(1) for t in tensors if (m := _LORA.fullmatch(t.name))}
+    if not owners:
         return tensors, None
+    names = {t.name for t in tensors}
+    whole = 2 * sum(f"{o}.base_layer.weight" in names or f"{o}.weight" in names for o in owners) > len(owners)
     out, ranks = [], set()
     for t in tensors:
         name = t.name.removeprefix("base_model.model.")
@@ -1087,7 +1331,13 @@ def _adapter(tensors: list[Tensor], folder: Path) -> tuple[list[Tensor], str | N
             name = f"{owner}{'' if adapter in (None, 'default') else '@' + adapter}.{leaf}"
             if leaf == "lora_A" and t.shape:
                 ranks.add(t.shape[0])
+        elif whole and ".base_layer." in t.name:
+            owner, leaf = t.name.rsplit(".base_layer.", 1)
+            if owner in owners and f"{owner}.{leaf}" not in names:
+                name = f"{owner}.{leaf}".removeprefix("base_model.model.")
         out.append(replace(t, name=name))
+    if whole:
+        return out, None
     text = "LoRA"
     if ranks:
         text += f", rank {min(ranks)}" if len(ranks) == 1 else f", ranks {min(ranks)} to {max(ranks)}"
@@ -1618,9 +1868,13 @@ def _describe(path: Path) -> dict[str, Any]:
     suffix, steps, output, dims, copies = path.suffix.lower(), None, None, {}, 0
     apart: set[Path] = set()  # weight files kept beside the model
     packed: set[str] = set()  # bit widths of packed ONNX weights
+    unread = quantized = None  # weights a PyTorch file has but we can't read, and how PyTorch quantized it
     metadata: dict[str, Any] = {}
     if path.is_file() and suffix in (".h5", ".hdf5", ".keras", ".gguf", ".tflite"):
         raise ValueError(f"the {suffix} format isn't supported. Supported: ONNX, TorchScript, PyTorch, safetensors, Orbax, msgpack and npz")
+    if path.is_dir() and (path / "model_index.json").is_file():  # Diffusers keeps each network in a folder of its own
+        kids = sorted({p.parent for p in path.glob("*/*.safetensors")} | {p.parent for p in path.glob("*/*.bin")})
+        raise ValueError(f"it is a pipeline of several models; give one of its folders or files{': ' + _listed(kids) if kids else ''}")
     files = _files(path) if path.is_dir() else [path]
     first = files[0].suffix.lower() if files else ""
     if first == ".safetensors":
@@ -1652,13 +1906,21 @@ def _describe(path: Path) -> dict[str, Any]:
     else:
         tensors = []
         for i, f in enumerate(files):
-            raw, code = _torch_payload(f)
+            raw, code, storages = _torch_payload(f)
             if code and isinstance(raw, _Inert) and len(files) == 1:
                 kind = "torchscript"
-                tensors, parts, output = _script_parts(raw, code)
+                buffers: set[str] = set()
+                tensors, parts, output = _script_parts(raw, code, buffers)
+                unread = unread or _unread(raw, storages, tensors, buffers)
+                # Quantized modules keep their weights in forms of their own, so what was found isn't all.
+                if any(".quantized." in x for x in _script_classes(raw)):
+                    quantized = "PyTorch quantized TorchScript, which isn't supported yet, so parameters aren't counted"
             else:
                 kind, parts = "pytorch", None
                 own = _state_tensors(raw)
+                unread = unread or _unread(raw, storages, own, set())
+                quantized = quantized or _quantized_by_pytorch(raw, own)
+                own = _without_quant_helpers(own)
                 copies += _dropped_copies(raw, own)
                 steps = steps or _training_steps(raw)
                 # Storage numbers start again in each file.
@@ -1677,12 +1939,17 @@ def _describe(path: Path) -> dict[str, Any]:
         copies += dropped
         parts = _named_parts(tensors)
     if not tensors:
-        raise ValueError("it holds no weights")
+        raise ValueError("its weights are saved in a way that isn't supported yet" if unread or quantized else "it holds no weights")
     unknown = any(t.packed == "unknown" for t in tensors)
     if unknown:
         quantization = quantization if kind != "onnx" else "Packed in a way that isn't supported yet, so parameters aren't counted"
         for part in parts:
             _drop_partial_sums(part.layers)
+    quantization = quantized or quantization
+    if unread or "aren't counted" in (quantized or ""):
+        unknown = True
+        for part in parts:  # a part's size would leave out what wasn't read
+            _drop_sizes(part.layers)
     types: dict[str, int] = {}
     for t in _once(tensors):  # tied weights show in each layer that uses them, but count once
         types[t.dtype] = types.get(t.dtype, 0) + t.size
@@ -1696,6 +1963,8 @@ def _describe(path: Path) -> dict[str, Any]:
     facts["file_size"] = fact(size, unit="bytes")
     if quantization:
         facts["quantization"] = fact(quantization)
+    if unread and "aren't counted" not in (quantized or ""):  # which already says why
+        facts["not_counted"] = fact(f"some stored weights can't be read ({unread}), so parameters aren't counted")
     if adapter:
         facts["adapter"] = fact(adapter)
     if copies:
@@ -1716,13 +1985,17 @@ def _describe(path: Path) -> dict[str, Any]:
             if given or len(before) != 1:
                 break
             at = before[0]
+    if unread:  # the layers found may not be the first and last
+        taken = given = None
     if taken:
         facts["inputs"] = fact(taken)
     if given:
         facts["outputs"] = fact(given)
     if steps:
         facts["training_steps"] = fact(steps[0], unit=steps[1])
-    return {
+    for key, stated in policy_config.read(path).items():
+        facts.setdefault(key, stated)  # what the weights say is never replaced by a config
+    described = {
         # Its own name, not that of a file it links to: the Hugging Face cache links to files named by hash.
         "file": path.name if path.name not in ("", "..") else path.resolve().name,
         "format": kind,
@@ -1730,6 +2003,7 @@ def _describe(path: Path) -> dict[str, Any]:
         "parts": [{"id": p.id, **({"inputs": p.inputs} if p.inputs else {}), "layers": p.layers} for p in parts],
         **({"output": output} if output else {}),
     }
+    return policy_roles.add(described, tensors)
 
 
 def _in_order(parts: list[Part]) -> list[Part]:
@@ -1753,10 +2027,21 @@ LABELS = {
     "inputs": "Inputs",
     "outputs": "Outputs",
     "activations": "Activations",
+    "not_counted": "Not counted",
     "quantization": "Quantization",
     "adapter": "Adapter",
     "file_size": "File size",
+    "policy_type": "Policy type",
+    "cameras": "Image inputs",
+    "state_size": "State size",
+    "action_size": "Action size",
+    "action_chunk": "Actions predicted at once",
+    "action_steps": "Actions run per prediction",
+    "observation_steps": "Observation steps used",
     "training_steps": "Training steps",
+    "planned_training_steps": "Training steps planned",
+    "batch_size": "Batch size",
+    "dataset": "Dataset",
     "training_time": "Training time",
 }
 
@@ -1765,8 +2050,11 @@ def with_info(policy: dict[str, Any], path: str | Path) -> dict[str, Any]:
     """Add facts from a YAML or JSON file, marked as typed in by a person."""
     from .artifacts import config
 
+    policy, info = policy_roles.apply_labels(policy, config(Path(path)), Path(path).name)
     facts = dict(policy["facts"])
-    for key, value in config(Path(path)).items():
+    for key, value in info.items():
+        if key == "label":
+            raise ValueError(f"{Path(path).name}: 'label' isn't known. Did you mean labels, such as  labels: {{model.head: action}}?")
         given = value if isinstance(value, dict) else {"value": value}
         if key in ("parameters", "training_copies", "precision", "inputs", "outputs", "file_size"):
             raise ValueError(f"{Path(path).name}: {key!r} is read from the model file, so it can't be typed in")
@@ -1800,8 +2088,10 @@ def policy_problem(policy: Any) -> str | None:
             good = _is_count(value)
         else:
             good = isinstance(value, str) or isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-        if not good or fact.get("from") not in ("file", "you") or not isinstance(fact.get("unit", ""), str):
+        if not good or fact.get("from") not in ("file", "config", "you") or not isinstance(fact.get("unit", ""), str):
             return f"the fact {key!r} is not valid"
+    if problem := policy_roles.roles_problem(policy):
+        return problem
     ids = [p.get("id") if isinstance(p, dict) else None for p in policy["parts"]]
     if not all(isinstance(i, str) for i in ids) or len(set(ids)) != len(ids):
         return "each part needs its own name"
@@ -1832,7 +2122,7 @@ OPPOSITES = [("in", "out"), ("input", "output"), ("down", "up"), ("encoder", "de
 
 def _bare(layer: dict[str, Any], quiet: bool) -> dict[str, Any]:
     """What makes two layers alike. ``quiet``: one file can't record activations, so leave them out."""
-    out = {k: v for k, v in layer.items() if k not in ("name", "layers")}
+    out = {k: v for k, v in layer.items() if k not in ("name", "layers") or k == "name" and layer["op"] == "LoRA"}
     if "layers" in layer:
         out["layers"] = [_bare(x, quiet) for x in layer["layers"] if not (quiet and x["op"] in ACTS)]
     return out
@@ -2028,6 +2318,14 @@ def _any_order(rows: list[tuple]) -> list[tuple]:
     return out
 
 
+def _alike_unsized(x: dict, y: dict) -> bool:
+    """Whether two layers are the same but for a size that one file doesn't give."""
+    if x["op"] == "Block" or ("parameters" in x) == ("parameters" in y):
+        return False
+    a, b = (_key({k: v for k, v in z.items() if k != "parameters"}) for z in (x, y))
+    return a == b and any(k in x for k in ("in", "out", "shape"))
+
+
 def _status(x: Any, y: Any, same: bool) -> str:
     return "only in A" if y is None else "only in B" if x is None else "same" if same else "changed"
 
@@ -2073,7 +2371,25 @@ def _side(units: list[_Unit]) -> dict[str, Any] | None:
     return {**layer, "count": count, **({"parameters": size} if "parameters" in layer else {})}
 
 
-def _rows(a: list[dict], b: list[dict], quiet: bool, ordered: bool, silent: tuple[bool, bool]) -> list[dict[str, Any]]:
+def _added(x: dict, y: dict, adapter: int | None) -> bool:
+    """Whether the adapter's side holds a LoRA for a layer the whole model holds."""
+    if adapter is None:
+        return False
+    whole, lora = (x, y) if adapter else (y, x)
+    return lora["op"] == "LoRA" != whole["op"] and (whole.get("in"), whole.get("out")) == (lora.get("in"), lora.get("out"))
+
+
+def _only_adds(rows: list[dict], adapter: int | None) -> bool:
+    """Whether all that differs is what an adapter adds, or leaves to the whole model."""
+    if adapter is None:
+        return False
+    left_out = "only in A" if adapter else "only in B"
+    found = {r["status"] for r in rows}
+    return "added" in found and found <= {"same", "not recorded", "added", left_out}
+
+
+def _rows(a: list[dict], b: list[dict], quiet: bool, ordered: bool, silent: tuple[bool, bool],
+          adapter: int | None = None) -> list[dict[str, Any]]:
     lined = _lined(a, b, quiet)[0]
     if not ordered:
         lined = _any_order(lined)
@@ -2085,7 +2401,7 @@ def _rows(a: list[dict], b: list[dict], quiet: bool, ordered: bool, silent: tupl
             missing = silent[1] if y is None else silent[0]
             status = "not recorded" if missing and (x or y)["op"] in ACTS else _status(x, y, False)
         elif x["op"] == y["op"] == "Block":
-            inner = _rows(x.get("layers", []), y.get("layers", []), quiet, ordered, silent) if ua[0].key != ub[0].key else []
+            inner = _rows(x.get("layers", []), y.get("layers", []), quiet, ordered, silent, adapter) if ua[0].key != ub[0].key else []
             differ = any(r["status"] not in ("same", "not recorded") for r in inner)
             counts = x.get("count", 1), y.get("count", 1)
             if differ:
@@ -2093,8 +2409,10 @@ def _rows(a: list[dict], b: list[dict], quiet: bool, ordered: bool, silent: tupl
             if counts[0] != counts[1]:
                 extra["note"] = f"{counts[0]} vs {counts[1]} blocks"
             status = "changed" if differ or counts[0] != counts[1] else "same"
+            if differ and counts[0] == counts[1] and _only_adds(inner, adapter):
+                status = "added"
         else:
-            status = _status(x, y, ua[0].key == ub[0].key)
+            status = "added" if _added(x, y, adapter) else _status(x, y, ua[0].key == ub[0].key or _alike_unsized(x, y))
         out.append({"a": x, "b": y, "status": status, **extra})
     return out
 
@@ -2130,6 +2448,23 @@ def _widened(x: dict, y: dict) -> bool:
     return xi[:1] == yi[:1] != [] or xo[-1:] == yo[-1:] != []
 
 
+def _shapes(layers: list[dict], lora: bool, times: int, out: Counter) -> Counter:
+    """How often each (in, out) appears, blocks written out: of the LoRA layers, or of the others."""
+    for x in layers:
+        if x["op"] == "Block":
+            _shapes(x.get("layers", []), lora, times * x.get("count", 1), out)
+        elif "in" in x and "out" in x and (x["op"] == "LoRA") == lora:
+            out[x["in"], x["out"]] += times
+    return out
+
+
+def _unread_weights(policy: dict[str, Any]) -> bool:
+    """Whether the file holds weights that couldn't be read, so that its layers aren't all listed."""
+    quantization = policy["facts"].get("quantization", {}).get("value")
+    return "parameters" not in policy["facts"] and (
+        "not_counted" in policy["facts"] or isinstance(quantization, str) and "aren't counted" in quantization)
+
+
 def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     """Line up the facts and parts of two described models."""
     pa, pb = list(a["parts"]), list(b["parts"])
@@ -2163,6 +2498,16 @@ def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
             if any(p is x for p in pa) and any(p is y for p in pb):
                 take(x, y)
 
+    lora = "adapter" in a["facts"], "adapter" in b["facts"]
+    adapter = None if lora[0] == lora[1] else int(lora[1])  # the side whose file is an adapter, if just one is
+    if adapter is not None:  # its names are often cut short, so go by the one part its layers fit
+        for x in list(pb if adapter else pa):
+            need = _shapes(x["layers"], True, 1, Counter())
+            fits = [y for y in (pa if adapter else pb) if need and _shapes(y["layers"], False, 1, Counter()) >= need]
+            if len(fits) > 1:
+                fits = [y for y in fits if y["id"].startswith(x["id"] + ".") or _name_alike(x["id"], y["id"]) > 0]
+            if len(fits) == 1:
+                take(*((fits[0], x) if adapter else (x, fits[0])))
     big = sum(len(p["layers"]) for p in pa) * sum(len(p["layers"]) for p in pb) > 4_000_000
     if not big:
         best(0.6, 0.25)  # names that nearly match
@@ -2189,11 +2534,14 @@ def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         order.insert(at, (None, y))
     for x, y in order:
         ordered = not (x and y) or bool(x.get("inputs") and y.get("inputs"))
-        layers = _rows(x["layers"] if x else [], y["layers"] if y else [], quiet, ordered, silent)
+        layers = _rows(x["layers"] if x else [], y["layers"] if y else [], quiet, ordered, silent, adapter)
         fed = bool(x and y and x.get("inputs") and y.get("inputs")) and {names.get(i, i) for i in x["inputs"]} != set(y["inputs"])
+        status = _status(x, y, not fed and all(r["status"] in ("same", "not recorded") for r in layers))
+        if status == "changed" and not fed and _only_adds(layers, adapter):
+            status = "added"
         rows.append({
             "a": x and x["id"], "b": y and y["id"],
-            "status": _status(x, y, not fed and all(r["status"] in ("same", "not recorded") for r in layers)),
+            "status": status,
             "inputs_differ": fed,
             "layers": layers,
         })
@@ -2221,11 +2569,50 @@ def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         status = _status(x, y, same) if x or y else "not provided"
         if k == "activations" and (x is None and silent[0] or y is None and silent[1]):
             status = "not recorded"
-        adapter = k == "parameters" and x and y and ("adapter" in fa) != ("adapter" in fb)
-        facts.append({"key": k, "a": x, "b": y, "status": status, **({"note": "one is an adapter"} if adapter else {})})
+        note = None
+        if k in ("parameters", "file_size") and status == "changed" and any(lora):
+            note = "both are adapters" if all(lora) else "one is an adapter"
+        facts.append({"key": k, "a": x, "b": y, "status": status, **({"note": note} if note else {})})
     if all(silent) and "activations" not in fa and "activations" not in fb:
         notes.append("Neither file records activations or the order layers run in, so differences in those can't be seen.")
-    return {"facts": facts, "parts": rows, "notes": list(dict.fromkeys(notes))}
+    partial = _unread_weights(a) or _unread_weights(b)
+    if partial:
+        notes.append("Some weights can’t be read, so a layer shown in only one file may be in both.")
+    regrouped = _regrouped(a, b, rows, quiet)
+    if regrouped:
+        notes.append("Both files hold the same layers, grouped or ordered differently, so the parts don’t line up one to one.")
+    return {"facts": facts, "parts": rows, "notes": list(dict.fromkeys(notes)), "regrouped": regrouped, "partial": partial}
+
+
+def _bag(layers: list[dict], quiet: bool, times: int, out: Counter) -> None:
+    """Count each kind of layer, blocks written out."""
+    for x in layers:
+        if x["op"] == "Block":
+            _bag(x.get("layers", []), quiet, times * x.get("count", 1), out)
+        elif not (quiet and x["op"] in ACTS):
+            out[_key(x, quiet)] += times
+
+
+def _regrouped(a: dict, b: dict, rows: list[dict], quiet: bool) -> int:
+    """How many layers both hold, if they are the very same but don't line up. 0 otherwise."""
+    if not any(r["status"] not in ("same", "not recorded") for part in rows for r in part["layers"]):
+        return 0
+    bags: tuple[Counter, Counter] = (Counter(), Counter())
+    for policy, bag in zip((a, b), bags):
+        for part in policy["parts"]:
+            _bag(part["layers"], quiet, 1, bag)
+    sizes = [_value(p, "parameters") for p in (a, b)]
+    if bags[0] != bags[1] or (None not in sizes and sizes[0] != sizes[1]):
+        return 0
+    # Parts of one name that each hold something the other doesn't have really differ: an actor and critic that swapped sizes.
+    ids = [{p["id"]: p["layers"] for p in policy["parts"]} for policy in (a, b)]
+    for name in ids[0].keys() & ids[1].keys():
+        x, y = Counter(), Counter()
+        _bag(ids[0][name], quiet, 1, x)
+        _bag(ids[1][name], quiet, 1, y)
+        if x != y and (ids[0].keys() == ids[1].keys() or x - y and y - x):
+            return 0
+    return sum(bags[0].values())
 
 
 def _facts(policy: dict[str, Any]) -> dict[str, Any]:
@@ -2268,11 +2655,7 @@ def _apart(x: float, y: float, many: str = "many", fewer: str = "fewer") -> str:
     if abs(r - 1) < 0.005:
         return "under 1% apart"
     if r >= 2:
-        for size, word in ((1e9, " billion"), (1e6, " million")):
-            if r >= size:
-                return f"{float(f'{r / size:.2g}'):,.0f}{word} times as {many}"
-        times = f"{math.floor(r + 0.5):,}" if r >= 10 else f"{round(r, 1):g}"
-        return f"{times} times as {many}"
+        return f"{_times(r)} times as {many}"
     return f"over 99% {fewer}" if r < 1 and percent == 100 and y else f"{'+' if r > 1 else '-'}{percent}%"
 
 
@@ -2284,11 +2667,371 @@ def show_fact(key: str, fact: dict[str, Any] | None) -> str:
         total = sum(value.values()) or 1
         text = ", ".join(t if len(value) == 1 else f"{t} {_share(n, total)}" for t, n in sorted(value.items(), key=lambda v: (-v[1], v[0])))
     elif key == "file_size":
-        text = next((f"{value / s:.1f} {u}" for s, u in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")) if value >= s), f"{value} bytes")
+        text = next((f"{_fixed(value / s, '.1'):.1f} {u}" for s, u in ((1e9, "GB"), (1e6, "MB"), (1e3, "KB")) if value >= s), f"{value} bytes")
     else:
         text = _number(value) if isinstance(value, (int, float)) else value
         text += f" {unit}" if unit else ""
-    return text + (" (typed in)" if fact.get("from") == "you" else "")
+    return text + {"you": " (typed in)", "config": " (config)"}.get(fact.get("from"), "")
+
+
+# --- summary ------------------------------------------------------------------------------------------------
+# mockup/app/model.js writes the same sentences. Keep the two in step.
+
+JOBS = policy_roles.NAMES
+_SETUP = ("policy_type", "cameras", "state_size", "action_size", "action_chunk")
+
+
+def _fixed(value: float, spec: str) -> float:
+    """Round half up, as JavaScript's toFixed and toPrecision do. ``spec`` is ".1" (decimals) or "3g" (digits)."""
+    exact = Decimal(value)
+    places = 1 if spec == ".1" else int(spec[0]) - 1 - exact.adjusted()
+    return float(exact.quantize(Decimal(1).scaleb(-places), ROUND_HALF_UP)) if value else 0.0
+
+
+def _times(r: float) -> str:
+    for size, word in ((1e9, " billion"), (1e6, " million")):
+        if r >= size or size == 1e9 and r >= 999.5e6:
+            r = max(r, size)
+            return f"{_number(_fixed(r / size, '2g'))}{word}"
+    return f"{math.floor(r + 0.5):,}" if r >= 10 else f"{_fixed(r, '.1'):g}"
+
+
+def _brief(v: int) -> str:
+    for size, letter in ((1e9, "B"), (1e6, "M")):
+        if v >= size * 0.9995:  # 999,999,999 is 1B, not 1000M
+            return f"{_fixed(max(v, size) / size, '3g'):.15g}{letter}"
+    return f"{math.floor(v / 1e3 + 0.5)}K" if v >= 1e4 else _number(v)
+
+
+def _briefs(x: int, y: int) -> tuple[str, str] | None:
+    """Short texts for two counts, with a digit more if needed to tell them apart. None if they still look alike."""
+    short = _brief(x), _brief(y)
+    if x == y or short[0] != short[1]:
+        return short
+    letter = short[0][-1] if short[0][-1] in "BM" else "K"
+    size = {"B": 1e9, "M": 1e6, "K": 1e3}[letter]
+
+    def longer(v):
+        d = Decimal(v / size)
+        return f"{d.quantize(Decimal(1).scaleb(d.adjusted() - 3), ROUND_HALF_UP):f}{letter}"
+
+    q = longer(x), longer(y)
+    return q if q[0] != q[1] else None
+
+
+def _value(policy: dict | None, key: str) -> Any:
+    fact = policy["facts"].get(key) if policy else None
+    return fact.get("value") if fact else None
+
+
+def _roles(policy: dict | None) -> list[dict[str, Any]] | None:
+    """Parameters per job, in the order of JOBS. None unless the entries add up to the parameter count."""
+    total = _value(policy, "parameters")
+    if not policy or not isinstance(policy.get("roles"), list) or not total or "adapter" in policy["facts"]:
+        return None
+    every, typed = Counter(), Counter()
+    for r in policy["roles"]:
+        if not (isinstance(r, dict) and r.get("role") in tuple(JOBS) and _is_count(r.get("parameters"))
+                and r.get("from") in ("file", "config", "you")):
+            return None
+        every[r["role"]] += r["parameters"]
+        typed[r["role"]] += r["parameters"] if r["from"] == "you" else 0
+    if sum(every.values()) != total:
+        return None
+    return [{"role": k, "n": every[k], "typed": typed[k], "share": every[k] / total, "text": _share(every[k], total)}
+            for k in JOBS if every[k]]
+
+
+def _plural(n: int, word: str) -> str:
+    return word if n == 1 else word + "s"
+
+
+def _listed_words(words: list[str]) -> str:
+    return "".join(words) if len(words) < 2 else ", ".join(words[:-1]) + " and " + words[-1]
+
+
+def _job_words(roles: list[str], typed: dict[str, bool]) -> str:
+    """``typed``: jobs with labels a person typed in, and whether all of it was."""
+    return _listed_words([JOBS[r].lower() + ("" if r not in typed else " (typed in)" if typed[r] else " (partly typed in)") for r in roles])
+
+
+def _labelled(roles: list[dict]) -> list[str]:
+    return [r["role"] for r in roles if r["role"] != "unlabelled"]
+
+
+def _size_line(policies: list[dict], names: list[str]) -> str:
+    n = [_value(p, "parameters") for p in policies]
+    adapter = ["adapter" in p["facts"] for p in policies]
+    if len(policies) == 1:
+        if adapter[0]:
+            return f"{names[0]}’s file is an adapter, so it holds only part of a model."
+        return f"{names[0]}’s size isn’t known." if n[0] is None else f"{names[0]} has {_brief(n[0])} {_plural(n[0], 'parameter')}."
+    if all(adapter):
+        return "Both files are adapters, which hold only part of a model, so sizes aren’t compared."
+    if any(adapter):
+        return f"{names[0 if adapter[0] else 1]}’s file is an adapter, which holds only part of a model, so sizes aren’t compared."
+    if n == [None, None]:
+        return "Neither size is known."
+    if None in n:
+        k = 1 if n[0] is None else 0
+        return f"{names[k]} has {_brief(n[k])} {_plural(n[k], 'parameter')}; {names[1 - k]}’s size isn’t known."
+    if n[0] == n[1]:
+        return f"Both have {_brief(n[0])} {_plural(n[0], 'parameter')}."
+    big = 0 if n[0] > n[1] else 1
+    if not n[1 - big]:
+        return f"{names[big]} has {_brief(n[big])} {_plural(n[big], 'parameter')} and {names[1 - big]} has 0."
+    r = n[big] / n[1 - big]
+    if r >= 2:
+        return f"{names[big]} is {_times(r)} times as large."
+    return "Their sizes are under 1% apart." if r - 1 < 0.005 else f"{names[big]} is {math.floor((r - 1) * 100 + 0.5)}% larger."
+
+
+def _held_by_one(policies: list[dict], names: list[str]) -> list[str]:
+    """Name the parts only the larger file holds, when everything else is the same size and they are most of the gap."""
+    n = [_value(p, "parameters") for p in policies]
+    if len(policies) != 2 or None in n or n[0] == n[1] or any("adapter" in p["facts"] for p in policies):
+        return []
+    try:
+        rows = compare(*policies)["parts"]
+    except ValueError:
+        return []
+    big = 0 if n[0] > n[1] else 1
+    parts = [{p["id"]: p["layers"] for p in policy["parts"]} for policy in policies]
+
+    def size(layers):
+        known = all("parameters" in x or x["op"] in ACTS for x in layers)
+        return sum(x.get("parameters", 0) for x in layers) if known else None
+
+    extra: list[tuple[int, int, str]] = []
+    shared = 0
+    for i, row in enumerate(rows):
+        ids = row["a"], row["b"]
+        found = [None if name is None else size(parts[k][name]) for k, name in enumerate(ids)]
+        if any(name is not None and v is None for name, v in zip(ids, found)):
+            return []
+        if None not in ids:
+            if found[0] != found[1]:
+                return []
+            shared += found[0]
+        elif ids[big] is None:
+            if found[1 - big]:
+                return []
+        elif found[big]:
+            # "other" is the weights outside any part, so name them instead.
+            layers = parts[big][ids[big]]
+            own = [str(x["name"]) for x in layers if "name" in x] if ids[big] == "other" else []
+            extra.append((-found[big], i, _listed_words(own[:3]) if own else ids[big]))
+    held, gap = -sum(e[0] for e in extra), n[big] - n[1 - big]
+    if not shared or not gap / 2 <= held <= gap * 1.5:
+        return []
+    listed = [e[2] for e in sorted(extra)]
+    if len(listed) > 3:
+        listed = [*listed[:3], f"{len(listed) - 3} more"]
+    return [f"Most of the difference is in parts only {names[big]} holds: {_listed_words(listed)}."]
+
+
+def _job_lines(policies: list[dict], names: list[str]) -> list[str]:
+    """ "Only" is said of labels, since a part that isn't labelled could do any job.
+
+    A job under 1% of a model is left to the table: it is too small to call a part of it.
+    """
+    roles = [_roles(p) for p in policies]
+    every = [None if r is None else _labelled(r) for r in roles]
+    found = [None if r is None else [x["role"] for x in r if x["role"] != "unlabelled" and x["share"] >= 0.01] for r in roles]
+    typed = [{x["role"]: x["typed"] == x["n"] for x in r or [] if x["typed"]} for r in roles]
+
+    def have(k, jobs):
+        return f"{names[k]} has {_job_words(jobs, typed[k])} parts."
+
+    def none(k):
+        return f"Nothing in {names[k]} is labelled by job."
+
+    def marked(out):
+        """Say so where a person's labels count but no job named above carries the mark."""
+        said = any("typed" in line for line in out)
+        who = [names[k] for k, t in enumerate(typed) if t]
+        return out if said or not who or not out else [*out, f"Some labels in {_listed_words(who)} were typed in."]
+
+    if len(policies) == 1 or roles[0] is None or roles[1] is None:
+        k = 0 if roles[0] is not None else 1
+        if k >= len(roles) or roles[k] is None:
+            return []
+        return marked([have(k, found[k])] if found[k] else [] if every[k] else [none(k)])
+    if not every[0] or not every[1]:
+        k = 0 if every[0] else 1
+        if not every[k]:
+            return marked(["Nothing in either file is labelled by job."])
+        return marked([*([have(k, found[k])] if found[k] else []), none(1 - k)])
+    grey = [next((r["share"] for r in side if r["role"] == "unlabelled"), 0) for side in roles]
+    much = [g > 0.2 for g in grey]
+    greyed = [next((r["text"] for r in side if r["role"] == "unlabelled"), "0%") for side in roles]
+    both = [r for r in found[0] if r in found[1]]
+    own = [(k, [r for r in found[k] if r not in every[1 - k]]) for k in (0, 1)]
+    own = sorted((o for o in own if o[1]), key=lambda o: list(JOBS).index(o[1][0]))
+    either = {r: typed[0].get(r, False) and typed[1].get(r, False) for r in [*typed[0], *typed[1]]}
+    out = [f"Both have {_job_words(both, either)} parts."] if both else []
+    told = set()  # models whose unlabelled share is already given
+    for k, jobs in own:
+        if much[1 - k]:
+            told.add(1 - k)
+            out.append(f"{names[k]} has parts labelled {_job_words(jobs, typed[k])}; {names[1 - k]} may have them too, "
+                       f"as {greyed[1 - k]} of it isn’t labelled.")
+        else:
+            out.append(f"Only {names[k]} has parts labelled {_job_words(jobs, typed[k])}." if both else have(k, jobs))
+    if all(much):
+        return marked([*out, "Much of both isn’t labelled in the file, so shares aren’t compared."])
+    if any(much):
+        k = 0 if much[0] else 1
+        return marked([*out, "So shares aren’t compared." if k in told else
+                       f"{greyed[k]} of {names[k]} isn’t labelled in the file, so shares aren’t compared."])
+    # A share is only called larger if the other model's unlabelled weights couldn't close the gap.
+    best = None
+    for role in both:
+        v = [next(r for r in side if r["role"] == role) for side in roles]
+        high = 0 if v[0]["share"] > v[1]["share"] else 1
+        d = v[high]["share"] - v[1 - high]["share"]
+        if d >= 0.05 and d > grey[1 - high] + 1e-9 and (best is None or d > best[0] + 1e-9):
+            best = d, role, high, v
+    if best:
+        _, role, high, v = best
+        note = ", counting typed-in labels" if typed[0] or typed[1] else ""
+        out.append(f"{JOBS[role]} is a larger share of {names[high]} ({v[high]['text']} vs {v[1 - high]['text']}{note}).")
+    return marked(out)
+
+
+def _camera_count(value: Any) -> int | None:
+    """How many cameras a list such as "top (3 x 96 x 96), wrist (3 x 96 x 96)" names, or None if it isn't one."""
+    if not isinstance(value, str):
+        return None
+    items = re.split(r"(?<=\)), ", value)
+    return len(items) if all(re.fullmatch(r"[^()]+ \([^()]*\)", c) for c in items) else None
+
+
+def _given(fact: dict, text: Any = None) -> str:
+    if text is None:
+        value, unit = fact["value"], fact.get("unit")
+        text = (_number(value) if isinstance(value, (int, float)) else value) + (f" {unit}" if unit else "")
+    return f"{text}" + (" (typed in)" if fact.get("from") == "you" else "")
+
+
+def _setup_lines(policies: list[dict]) -> list[str]:
+    out = []
+    for key in _SETUP:
+        facts = [p["facts"].get(key) for p in policies]
+        if not all(facts):
+            continue
+        label = LABELS[key]
+        if key == "cameras":
+            count = [_camera_count(f["value"]) for f in facts]
+            if len(facts) == 1:
+                out += [f"{label}: {_given(facts[0], count[0])}."] if count[0] else []
+            elif facts[0]["value"] != facts[1]["value"]:
+                if not all(count):
+                    out.append("Image inputs differ.")
+                elif count[0] == count[1]:
+                    out.append(f"Image inputs differ, {count[0]} each.")
+                else:
+                    out.append(f"{label}: {_given(facts[0], count[0])} vs {_given(facts[1], count[1])}.")
+            continue
+        if len(facts) == 2 and _given({**facts[0], "from": ""}) == _given({**facts[1], "from": ""}):
+            continue
+        out.append(f"{label}: {' vs '.join(map(_given, facts))}.")
+    steps = [p["facts"].get("training_steps") for p in policies]
+    if len(steps) == 2 and all(steps) and steps[0].get("unit") and steps[0].get("unit") == steps[1].get("unit") \
+            and steps[0]["value"] != steps[1]["value"]:
+        out.append(f"{LABELS['training_steps']}: {' vs '.join(map(_given, steps))}.")
+    return out
+
+
+def _run_order(policy: dict) -> list[dict] | None:
+    """All the parts in the order data goes through them, if the file records one single line from input to output."""
+    parts = policy["parts"]
+    if len(parts) == 1:
+        return parts if parts[0].get("inputs") in (None, ["input"]) else None
+    if policy.get("format") in SILENT:
+        return None
+    order, left, fed = [], list(parts), ["input"]
+    while left:
+        found = [p for p in left if p.get("inputs") == fed]
+        if len(found) != 1:
+            return None
+        left.remove(found[0])
+        order.append(found[0])
+        fed = [found[0]["id"]]
+    return order if policy.get("output") in (None, fed[0]) else None
+
+
+def _chain(policy: dict) -> str | None:
+    """The widths of a model that is one plain stack of linear layers, from its input to its output."""
+    order = _run_order(policy)
+    if not order:
+        return None
+    widths: list[int] = []
+    for x in (x for part in order for x in part["layers"]):
+        if x["op"] in ACTS:
+            continue
+        if (x["op"] != "Linear" or not x.get("in") or not x.get("out") or widths and widths[-1] != x["in"]
+                or policy.get("format") in SILENT and x["in"] == x["out"]):
+            return None
+        widths = widths or [x["in"]]
+        widths.append(x["out"])
+    if not 1 < len(widths) < 9:
+        return None
+    ends = _value(policy, "inputs"), _value(policy, "outputs")
+    if ends[0] not in (None, widths[0]) or ends[1] not in (None, widths[-1]):
+        return None
+    return " → ".join(map(_number, widths))
+
+
+def _shape_lines(policies: list[dict], names: list[str]) -> list[str]:
+    out = []
+    for key, label, verb in (("inputs", "Inputs", "take"), ("outputs", "Outputs", "give")):
+        v = [_value(p, key) for p in policies]
+        if None in v:
+            continue
+        if len(v) == 1:
+            out.append(f"{label}: {_number(v[0])}.")
+        elif v[0] == v[1]:
+            out.append(f"Both {verb} {_number(v[0])} {_plural(v[0], key[:-1])}.")
+        else:
+            out.append(f"{label}: {_number(v[0])} vs {_number(v[1])}.")
+    chains = [_chain(p) for p in policies]
+    if len(chains) == 2 and all(chains):
+        same = chains[0] == chains[1]
+        out.append(f"Layer widths in both: {chains[0]}." if same else f"Layer widths: {chains[0]} vs {chains[1]}.")
+    else:
+        out += [f"Layer widths in {names[k]}: {w}." for k, w in enumerate(chains) if w]
+    return out
+
+
+def summary(a: dict | None, b: dict | None, names: list[str]) -> list[str]:
+    """Up to two lines: size and jobs, then what differs in the set-up. Either policy may be None."""
+    has = [k for k, p in enumerate((a, b)) if p]
+    policies, names = [(a, b)[k] for k in has], [names[k] for k in has]
+    if not policies:
+        return []
+    plain = not any(_labelled(_roles(p) or []) for p in policies)
+    lines = [" ".join([_size_line(policies, names), *_held_by_one(policies, names), *_job_lines(policies, names)]),
+             " ".join(_setup_lines(policies) + (_shape_lines(policies, names) if plain else []))]
+    return [line for line in lines if line]
+
+
+def layer_counts(result: dict[str, Any], names: list[str]) -> str:
+    """How many layers, or blocks, are the same, changed or in one model only."""
+    rows = [r for part in result["parts"] for r in part["layers"]]
+    if result.get("partial"):
+        return "Layers can’t be counted side by side, because some weights can’t be read"
+    n = Counter(r["status"] for r in rows)
+    words = (("same", "same"), ("changed", "changed"), ("added", "with adapter layers added"),
+             ("only in A", f"only in {names[0]}"), ("only in B", f"only in {names[1]}"))
+    items = [f"{n[k]:,} {w}" for k, w in words if n[k]]
+    if result.get("regrouped"):
+        items = [f"the same {result['regrouped']:,} in both, grouped or ordered differently"]
+    if n["not recorded"]:  # only activations are ever unrecorded
+        items.append(f"{n['not recorded']:,} {_plural(n['not recorded'], 'activation')} not recorded")
+    blocks = not result.get("regrouped") and any((r["a"] or r["b"])["op"] == "Block" for r in rows)
+    head = "Layers and blocks: " if blocks else "Layers: "
+    return head + " · ".join(items) if items else ""
 
 
 def show_layer(layer: dict[str, Any] | None) -> str:
@@ -2320,9 +3063,34 @@ def _same_size(part: dict[str, Any]) -> bool:
     return a == b > 0
 
 
-def as_text(a: dict[str, Any], b: dict[str, Any]) -> str:
+def _titles(a: dict[str, Any], b: dict[str, Any], paths: list[Any]) -> list[str]:
+    """What to call the two models: their files, or their folders where both files have the same name."""
+    names = [a["file"], b["file"]]
+    if names[0] == names[1] and len(paths) == 2:
+        names = [Path(p).absolute().parent.name for p in paths]
+    return names if names[0] != names[1] and all(names) else ["A", "B"]
+
+
+def _printable(text: str) -> str:
+    """Names come from untrusted files. Control characters in them could take over a terminal."""
+    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]", "\ufffd", text)
+
+
+def _folded(row: tuple[str, ...], wide: int) -> list[tuple[str, ...]]:
+    """A row whose names and layers are too long for their columns, over several lines."""
+    cells = []
+    for cell, width in zip(row[:3], (max(wide, 28), wide, wide)):
+        lead = cell[: len(cell) - len(cell.lstrip(" "))]
+        cells.append([cell] if len(cell) <= width else textwrap.wrap(
+            cell.strip(), max(width, len(lead) + 12), initial_indent=lead, subsequent_indent=lead + "  ", break_on_hyphens=False))
+    return [(*line, "" if i else row[3]) for i, line in enumerate(zip_longest(*cells, fillvalue=""))]
+
+
+def as_text(a: dict[str, Any], b: dict[str, Any], paths: list[Any] = [], columns: int = 120) -> str:
     result = compare(a, b)
-    rows: list[tuple[str, ...] | None] = [("", a["file"], b["file"], "")]
+    names = _titles(a, b, paths)
+    wide = max(20, min(44, (columns - 50) // 2))  # of a column, beside the labels and the differences
+    rows: list[tuple[str, ...] | None] = [("", *(names if names != ["A", "B"] else (f"{a['file']} (A)", f"{b['file']} (B)")), "")]
     for f in result["facts"]:
         note = {"same": "same", "changed": "changed"}.get(f["status"], "")
         x, y = f["a"], f["b"]
@@ -2333,25 +3101,52 @@ def as_text(a: dict[str, Any], b: dict[str, Any]) -> str:
         values = [show_fact(f["key"], v) for v in (x, y)]
         if f["status"] == "not recorded":
             note, values = "", ["Not recorded" if v is None else text for v, text in zip((x, y), values)]
-        rows.append((LABELS.get(f["key"], f["key"].replace("_", " ").capitalize()), *values, f.get("note", note)))
+        # A long list, such as cameras, takes a line for each item.
+        cells = [textwrap.wrap(v, wide, break_long_words=False, break_on_hyphens=False) if len(v) > wide else [v] for v in values]
+        for i, (left, right) in enumerate(zip_longest(*cells, fillvalue="")):
+            label = "" if i else LABELS.get(f["key"], f["key"].replace("_", " ").capitalize())
+            rows.append((label, left, right, "" if i else f.get("note", note)))
+    roles = [_roles(a), _roles(b)]
+    if any(roles):
+        rows += [None, ("Parameters by job", "", "", "")]
+        for key, label in JOBS.items():
+            found = [next((r for r in side or [] if r["role"] == key), None) for side in roles]
+            if not any(found):
+                continue
+            cells = []
+            for side, r in zip(roles, found):
+                typed = "" if not r or not r["typed"] else " (typed in)" if r["typed"] == r["n"] else f" ({_brief(r['typed'])} typed in)"
+                none = "all labelled" if key == "unlabelled" else "none labelled"
+                cells.append(f"{r['text']}, {_brief(r['n'])}{typed}" if r else none if side else "-")
+            rows.append(("  " + label, *cells, ""))
+    counts = layer_counts(result, names)
     for part in result["parts"]:
         rows.append(None)
         name = part["a"] or part["b"]
-        rows.append((name, part["a"] or "none", part["b"] or "none", part["status"] + (", different inputs" if part["inputs_differ"] else ", same parameter count" if part["status"] == "changed" and _same_size(part) else "")))
+        said = "added by the adapter" if part["status"] == "added" else part["status"]
+        rows.append((name, part["a"] or "none", part["b"] or "none", said + (", different inputs" if part["inputs_differ"] else ", same parameter count" if part["status"] == "changed" and _same_size(part) else "")))
         def show(layers, indent):  # a changed block lists its own layers under it
             for row in layers:
                 x, y, status = row["a"], row["b"], row["status"]
                 cells = [indent + show_layer(v) for v in (x, y)]
                 if status == "not recorded":
                     cells = [c if v else indent + "not recorded" for v, c in zip((x, y), cells)]
-                note = "" if status in ("same", "not recorded") else status + (f": {row['note']}" if "note" in row else "")
+                said = "added by the adapter" if status == "added" else status
+                note = "" if status in ("same", "not recorded") else said + (f": {row['note']}" if "note" in row else "")
                 rows.append(("", *cells, note))
                 show([r for r in row.get("layers", []) if r["status"] != "same"], indent + "  ")
 
         show(part["layers"], "  ")
-    widths = [min(44, max(len(r[i]) for r in rows if r)) for i in range(3)]
+    rows = [line for r in rows for line in ([None] if r is None else _folded(r, wide))]
+    widths = [max(len(r[i]) for r in rows if r) for i in range(3)]
     table = "\n".join("" if r is None else "  ".join([*(c.ljust(w) for c, w in zip(r, widths)), r[3]]).rstrip() for r in rows)
-    return "\n\n".join([table, *result["notes"]])
+    if counts:  # just above the first part
+        head = table.split("\n\n")
+        first = 1 + any(roles)
+        table = "\n\n".join([*head[:first], counts, *head[first:]])
+    said = [textwrap.fill(line, min(100, max(40, columns)), break_long_words=False, break_on_hyphens=False) for line in [*summary(a, b, names), *result["notes"]]]
+    notes = len(result["notes"])
+    return _printable("\n\n".join([*said[: len(said) - notes], table, *said[len(said) - notes :]]))
 
 
 # --- commands ---------------------------------------------------------------------------------------------------------
@@ -2371,13 +3166,45 @@ def load_policies(models: list[Any], info: list[Any] | None) -> list[dict[str, A
             if Path(extra).suffix.lower() in (".yaml", ".yml") and importlib.util.find_spec("yaml") is None:
                 raise ValueError("YAML files need the yaml package. Install it with: pip install pyyaml")
             own = policy["facts"].get("training_steps")
-            policy = with_info(policy, extra)
+            tensors = getattr(policy, "tensors", None)
+            read = policy_roles._count(tensors, {}) if tensors is not None else []
+            try:
+                policy = with_info(policy, extra)
+            except ValueError as exc:
+                if "no part or module named" not in str(exc):
+                    raise
+                raise ValueError(f"{exc} in {model}{_some_names(policy)}") from exc
+            if replaced := _replaced(read, policy.get("roles", [])):
+                print(f"Note: labels typed in {Path(extra).name} replace ones read from {model}, for: {_listed_words(replaced)}.",
+                      file=sys.stderr)
             typed = policy["facts"].get("training_steps")
             if own and typed != own:
                 print(f"Note: training steps for {model} come from {Path(extra).name}: {show_fact('training_steps', typed)}. "
-                      f"The model file says {show_fact('training_steps', own)}.", file=sys.stderr)
+                      f"The {'config' if own['from'] == 'config' else 'model file'} says {show_fact('training_steps', {**own, 'from': 'file'})}.", file=sys.stderr)
         out.append(policy)
     return out
+
+
+def _some_names(policy: dict) -> str:
+    """A few names that a label can use."""
+    good = []
+    for part in policy["parts"][:50]:
+        try:
+            policy_roles._count(policy.tensors, {part["id"]: "unlabelled"})
+        except ValueError:
+            continue
+        good.append(part["id"])
+        if len(good) == 6:
+            break
+    return f". Names it has include: {', '.join(good)}" if good else ""
+
+
+def _replaced(read: list[dict], now: list[dict]) -> list[str]:
+    """Jobs read from the file that now have less, because a person's label says otherwise."""
+    def total(roles, job):
+        return sum(r["parameters"] for r in roles if r["role"] == job)
+
+    return [JOBS[j].lower() for j in JOBS if j != "unlabelled" and total(read, j) > total(now, j)]
 
 
 def attach(episodes: list[dict[str, Any]], policies: list[dict[str, Any] | None]) -> None:
@@ -2405,7 +3232,7 @@ def run(args) -> int:
     try:
         return _run(args)
     except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError) as exc:
-        print(f"policydiff policies: {exc}", file=sys.stderr)  # without the usage text, which hides the reason
+        print(_printable(f"policydiff policies: {exc}"), file=sys.stderr)  # without the usage text, which hides the reason
         return 2
 
 
@@ -2438,5 +3265,5 @@ def _run(args) -> int:
     elif args.json:
         print(json.dumps({"a": a, "b": b, **compare(a, b)}, indent=2))
     else:
-        print(as_text(a, b))
+        print(as_text(a, b, args.models, shutil.get_terminal_size((120, 24)).columns))
     return 0
