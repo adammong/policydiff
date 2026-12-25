@@ -316,7 +316,8 @@ def _encode(path: Path, pictures: Iterable[Any], size: tuple[int, int], fps: int
     av, _, _ = _imports()
     with av.open(str(path), "w") as out:
         stream = out.add_stream("libx264", rate=fps, options={"crf": "19", "preset": "medium", "movflags": "+faststart"})
-        stream.width, stream.height, stream.pix_fmt = *size, "yuv420p"
+        context = stream.codec_context
+        context.width, context.height, context.pix_fmt = *size, "yuv420p"
         for picture in pictures:
             out.mux(stream.encode(av.VideoFrame.from_ndarray(picture, format="rgb24")))
         out.mux(stream.encode())

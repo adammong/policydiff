@@ -119,7 +119,7 @@ class Scene(unittest.TestCase):
             with mock.patch("sys.argv", argv), contextlib.redirect_stdout(said):
                 self.assertEqual(cli.main() or 0, 0)
             with av.open(str(out)) as f:
-                self.assertEqual((f.streams.video[0].width, f.streams.video[0].height), SIZE)
+                self.assertEqual((f.streams.video[0].codec_context.width, f.streams.video[0].codec_context.height), SIZE)
                 self.assertEqual(len(list(f.decode(video=0))), 5)
         self.assertIn("Alpha is solid and π0.5 is see-through", said.getvalue())
 
