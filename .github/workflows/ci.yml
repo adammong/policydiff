@@ -40,7 +40,10 @@ jobs:
         run: |
           python -m pip install '.[sim,onnx,yaml,analysis,logs,urdf,jax,mjx,schema,ros,hdf5]' mujoco-mjx==3.3.7
           if [ "${{ matrix.torch }}" = "true" ]; then
-            python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu '.[weights,sb3,torchscript]'
+            python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu '.[weights,sb3,torchscript,overlay]'
+            # Lets MuJoCo draw without a screen, for the video tests.
+            sudo apt-get update -q && sudo apt-get install -yq libegl1 libgl1-mesa-dri
+            echo MUJOCO_GL=egl >> "$GITHUB_ENV"
           fi
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
