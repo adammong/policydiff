@@ -63,7 +63,9 @@ __version__ = get_version()
 
 
 def read(path):
-    data = read_json(path or ROOT / "episodes.json")
+    if path is not None and not str(path).strip():
+        raise ValueError("Recording path is empty")
+    data = read_json(ROOT / "episodes.json" if path is None else path)
     if isinstance(data, dict):
         data = [data]
     if not isinstance(data, list) or not data:
@@ -457,7 +459,8 @@ def main():
             help="Argument for a .xacro model",
         )
     check = cmd.add_parser("check", help="Exit 1 for paired reward regressions, 2 for unscored episodes")
-    check.add_argument("file", nargs="?")
+    check.add_argument("file", nargs="?", help="Paired recording to check")
+    check.add_argument("--demo", action="store_true", help="Check the bundled Hopper demo")
     check.add_argument("--tolerance", type=float, default=0)
     sim = cmd.add_parser("evaluate", help="Run the two pinned Hopper actors")
     sim.add_argument("output")
@@ -787,6 +790,11 @@ def main():
         elif getattr(args, "package", None) or getattr(args, "xacro_arg", None):
             parser.error("--package and --xacro-arg require --model")
         if args.command == "check":
+            if args.demo and args.file is not None:
+                parser.error("Choose a recording or --demo")
+            if not args.demo and not (args.file or "").strip():
+                # Never gate the bundled demo when an unset variable leaves the path empty.
+                parser.error("check needs a recording; pass a file, or --demo for the bundled demo")
             rows = report(args.file, args.tolerance)
             print(json.dumps(rows, indent=2, allow_nan=False))
             unscored = [r for r in rows if not r["scored"]]

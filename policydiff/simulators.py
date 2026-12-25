@@ -398,7 +398,7 @@ def pybullet_sample(
     client: Any,
     body_id: int,
     action: Any,
-    reward: float = 0.0,
+    reward: float | None = None,
     *,
     joint_indices: Any = None,
     include_velocities: bool = True,
@@ -416,7 +416,7 @@ def pybullet_sample(
         include_base=include_base,
     )
     act = _action_dict(action)
-    rew = _to_finite_float(reward, "reward")
+    rew = None if reward is None else _to_finite_float(reward, "reward")
     jpeg = _encode_jpeg(image, image_size)
     run.log(state, act, reward=rew, jpeg=jpeg)
     return run
@@ -679,7 +679,7 @@ def genesis_sample(
     run: Run,
     entity: Any,
     action: Any,
-    reward: float = 0.0,
+    reward: float | None = None,
     *,
     env_index: int | None = None,
     include_velocities: bool = True,
@@ -691,7 +691,7 @@ def genesis_sample(
         entity, env_index=env_index, include_velocities=include_velocities
     )
     act = _action_dict(action, env_index=env_index)
-    rew = _to_finite_float(reward, "reward")
+    rew = None if reward is None else _to_finite_float(reward, "reward")
     jpeg = _encode_jpeg(image, image_size)
     run.log(state, act, reward=rew, jpeg=jpeg)
     return run
@@ -753,7 +753,7 @@ def record_genesis(
         action = predict(obs)
         act = _action_dict(action, env_index=env_index)
         _apply_genesis_control(scene, entity, action, control_mode, step_fn)
-        rew = _to_finite_float(reward_fn(entity, action), "reward") if reward_fn is not None else 0.0
+        rew = _to_finite_float(reward_fn(entity, action), "reward") if reward_fn is not None else None
         done = bool(done_fn(entity)) if done_fn is not None else False
         run.log(state, act, reward=rew)
         qpos_rows.append(qpos)
@@ -879,7 +879,7 @@ def record_genesis_batch(
         rewards = (
             _coerce_batch_rewards(reward_fn(entity, actions), num_envs)
             if reward_fn is not None
-            else [0.0] * num_envs
+            else None
         )
         dones = None
         truncated = None

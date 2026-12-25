@@ -390,8 +390,9 @@ def resample_samples(
 ):
     """Resample irregular samples onto a uniform grid with spacing ``dt``.
 
-    Continuous state and reward signals use ``method`` (default ``"linear"``),
-    while action commands use ``action_method`` (default ``"zoh"``).
+    Continuous state signals use ``method`` (default ``"linear"``), while action
+    commands use ``action_method`` (default ``"zoh"``). Rewards are earned once, not
+    sampled, so each one moves to its nearest grid frame and their sum is unchanged.
 
     Returns ``(grid_times, resampled_states, resampled_actions, resampled_rewards)``.
     ``resampled_rewards`` is ``None`` when ``rewards`` is ``None``.
@@ -449,6 +450,16 @@ def resample_samples(
     )
 
 
+def _bin_rewards(rel_times, rewards, *, start_rel, end_rel, dt, steps, eps):
+    """Add each reward inside the window to its nearest grid frame, preserving the sum."""
+    out = [0.0] * (steps + 1)
+    for t_rel, reward in zip(rel_times, rewards):
+        if start_rel - eps <= t_rel <= end_rel + eps:
+            index = math.floor((t_rel - start_rel) / dt + 0.5)
+            out[min(max(index, 0), steps)] += reward
+    return out
+
+
 def _resample_grid(
     time_list,
     state_rows,
@@ -487,7 +498,6 @@ def _resample_grid(
 
     out_states = []
     out_actions = []
-    out_rewards = [] if reward_list is not None else None
 
     idx = 0
     state_dim = len(state_rows[0])
@@ -507,7 +517,6 @@ def _resample_grid(
         if idx >= n - 1:
             s_vec = list(state_rows[-1])
             a_vec = list(action_rows[-1])
-            r_val = reward_list[-1] if reward_list is not None else None
         else:
             t_lo = rel_times[idx]
             t_hi = rel_times[idx + 1]
@@ -522,14 +531,8 @@ def _resample_grid(
             if method == "linear":
                 lo_s, hi_s = state_rows[idx], state_rows[idx + 1]
                 s_vec = [lo_s[j] + alpha * (hi_s[j] - lo_s[j]) for j in range(state_dim)]
-                r_val = (
-                    reward_list[idx] + alpha * (reward_list[idx + 1] - reward_list[idx])
-                    if reward_list is not None
-                    else None
-                )
             else:
                 s_vec = list(state_rows[idx])
-                r_val = reward_list[idx] if reward_list is not None else None
 
             if action_method == "linear":
                 lo_a, hi_a = action_rows[idx], action_rows[idx + 1]
@@ -539,9 +542,20 @@ def _resample_grid(
 
         out_states.append(dict(zip(state_keys, s_vec)) if state_keys is not None else s_vec)
         out_actions.append(dict(zip(action_keys, a_vec)) if action_keys is not None else a_vec)
-        if out_rewards is not None:
-            out_rewards.append(r_val)
 
+    out_rewards = (
+        None
+        if reward_list is None
+        else _bin_rewards(
+            rel_times,
+            reward_list,
+            start_rel=start_rel,
+            end_rel=end_rel,
+            dt=dt,
+            steps=steps,
+            eps=eps,
+        )
+    )
     return grid_times, out_states, out_actions, out_rewards
 
 

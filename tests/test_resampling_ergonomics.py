@@ -88,10 +88,10 @@ class TestResamplingAndMetadata(unittest.TestCase):
 
         self.assertTrue(out.resampled)
         self.assertEqual(len(out.frames), 5)
-        # Continuous state & reward linearly interpolated; action uses ZOH.
+        # State is linearly interpolated, action uses ZOH, and each reward is kept once.
         self.assertAlmostEqual(out.frames[2][1], 2.0)  # state at t=0.2
         self.assertAlmostEqual(out.frames[3][1], 3.0)  # state at t=0.3
-        self.assertAlmostEqual(out.frames[2][0], 2.0)  # reward at t=0.2
+        self.assertEqual([f[0] for f in out.frames], [0.0, 1.0, 0.0, 0.0, 4.0])
         self.assertEqual([f[2] for f in out.frames], [10.0, 20.0, 20.0, 20.0, 30.0])
         self.assertEqual(
             out.resampling,

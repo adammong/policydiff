@@ -1072,6 +1072,45 @@ class StreamingJsonlTests(unittest.TestCase):
             self.assertEqual(status, 2)
             self.assertIn("missing rewards", err.lower())
 
+    def test_omitted_rewards_are_unscored(self):
+        def build(rewards, **kwargs):
+            run = policydiff.Run("R", **kwargs)
+            for i, reward in enumerate(rewards):
+                run.log({"q": float(i)}, {"u": 0.0}, *([] if reward is None else [reward]))
+            return run
+
+        self.assertIs(build([None, None]).data("x")["has_rewards"], False)
+        # Sparse and measured-zero rewards are still rewards, and an explicit flag wins.
+        for run in (
+            build([None, 1.0]), build([0, 0]), build([None, None], has_rewards=True)
+        ):
+            self.assertNotIn("has_rewards", run.data("x"))
+        # Copies made by resampling keep the flag.
+        copied = policydiff.resample(build([None, None, None]), [0.0, 0.1, 0.2], dt=0.05)
+        self.assertIs(copied.has_rewards, False)
+
+        batched = policydiff.BatchedRecorder("B", [0, 1])
+        for _ in range(2):
+            batched.log([[0.0], [0.0]], [[0.0], [0.0]])
+        self.assertIs(batched.runs[1].has_rewards, False)
+
+    def test_streaming_infers_missing_rewards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for label, rewards, summary, scored in (
+                ("none", [None, None], True, False),
+                ("crash", [None, None], False, False),
+                ("late", [None, 2.0], True, True),
+                ("all", [0.0, 0.0], True, True),
+            ):
+                path = Path(tmp) / f"{label}.pdrec.jsonl"
+                stream = policydiff.StreamingRun(path, "S", dt=0.1)
+                for reward in rewards:
+                    stream.log({"q": 0.0}, {"u": 0.0}, reward)
+                stream.close(write_summary=summary)
+                with self.subTest(label):
+                    run = policydiff.read_jsonl(path)[0]["runs"][0]
+                    self.assertIs(run.get("has_rewards", True), scored)
+
     def test_streaming_write_incremental_read_and_summary(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

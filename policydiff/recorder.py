@@ -63,7 +63,8 @@ def _validate_frame_input(state, action, reward, jpeg, expected_schema):
         raise ValueError(
             f"Expected JPEG bytes or None, got {type(jpeg).__name__}"
         )
-    rew = _validate_finite_number(reward, "Reward")
+    # Frames always carry a number; the run's has_rewards flag marks it as a placeholder.
+    rew = 0.0 if reward is None else _validate_finite_number(reward, "Reward")
     state_vals = [_validate_finite_number(v, f"State[{k}]") for k, v in state.items()]
     action_vals = [_validate_finite_number(v, f"Action[{k}]") for k, v in action.items()]
     image = base64.b64encode(bytes(jpeg)).decode("ascii") if jpeg else None
@@ -254,17 +255,37 @@ def _batch_dict_rows(mapping, num_envs, label):
 
 
 class Run:
-    def __init__(self, name, source="Simulation", has_rewards: bool = True, time_origin=None):
-        if not isinstance(has_rewards, bool):
-            raise ValueError(f"has_rewards must be a boolean, got {has_rewards!r}")
+    def __init__(self, name, source="Simulation", has_rewards=None, time_origin=None):
+        if has_rewards is not None and not isinstance(has_rewards, bool):
+            raise ValueError(f"has_rewards must be a boolean or None, got {has_rewards!r}")
         self.name, self.source = name, source
-        self.has_rewards = has_rewards
+        self._has_rewards = has_rewards
+        self._reward_logged = self._reward_omitted = False
         self.time_origin = _validate_time_origin(time_origin)
         self.frames = []
         self.schema = None
 
-    def log(self, state, action, reward=0, jpeg=None):
-        """Use {signal_name: scalar} mappings, including units in each label."""
+    @property
+    def has_rewards(self):
+        """Whether rewards were measured. Set explicitly, or inferred from log() calls.
+
+        A run whose frames were all logged without a reward is unscored. Once any frame
+        has a reward, frames without one count as zero (sparse rewards).
+        """
+        if self._has_rewards is not None:
+            return self._has_rewards
+        return self._reward_logged or not self._reward_omitted
+
+    @has_rewards.setter
+    def has_rewards(self, value):
+        self._has_rewards = value
+
+    def log(self, state, action, reward=None, jpeg=None):
+        """Use {signal_name: scalar} mappings, including units in each label.
+
+        Leave ``reward`` as None when it was not measured, so reward checks report the
+        run as unscored instead of comparing zeros.
+        """
         if not state or not action:
             raise ValueError("Include state and action signals")
         schema = [list(state), list(action)]
@@ -274,12 +295,16 @@ class Run:
         image = base64.b64encode(jpeg).decode() if jpeg else None
         self.frames.append(
             [
-                float(reward),
+                0.0 if reward is None else float(reward),
                 *map(float, state.values()),
                 *map(float, action.values()),
                 image,
             ]
         )
+        if reward is None:
+            self._reward_omitted = True
+        else:
+            self._reward_logged = True
 
     def data(self, outcome):
         origin = _validate_time_origin(getattr(self, "time_origin", None))
@@ -314,8 +339,8 @@ class Run:
         metadata=None,
     ):
         """Open an incremental .pdrec.jsonl[.gz] writer using this run's metadata."""
-        if has_rewards is None and self.has_rewards is False:
-            has_rewards = False
+        if has_rewards is None:
+            has_rewards = self._has_rewards
         stream = StreamingRun(
             path,
             self.name,
@@ -329,6 +354,8 @@ class Run:
             metadata=metadata,
         )
         if self.schema is not None and self.frames:
+            stream._reward_logged = self._reward_logged
+            stream._reward_omitted = self._reward_omitted
             stream._write_existing(self.schema, self.frames)
         return stream
 
@@ -344,6 +371,9 @@ class StreamingRun:
     Locks the signal schema on the first logged frame, writes the header line
     immediately, flushes each frame as it arrives, and emits a trailing summary
     line on close() or normal context-manager exit.
+
+    With ``has_rewards=None``, a first frame without a reward marks the header
+    ``has_rewards: false``; if a later frame has one, the summary corrects it to true.
     """
 
     def __init__(
@@ -380,6 +410,7 @@ class StreamingRun:
         if has_rewards is not None and not isinstance(has_rewards, bool):
             raise ValueError(f"has_rewards must be a bool or None, got {has_rewards!r}")
         self.has_rewards = has_rewards
+        self._reward_logged = self._reward_omitted = False
         self._metadata = {}
         if metadata is not None:
             if not isinstance(metadata, Mapping):
@@ -397,6 +428,7 @@ class StreamingRun:
         self.score = 0.0
         self.closed = False
         self._header_written = False
+        self._header_unscored = False
         self._gzip = _is_gzip_path(self.path)
         self._raw_fh = self.path.open("wb")
         if self._gzip:
@@ -441,6 +473,9 @@ class StreamingRun:
         }
         if self.has_rewards is not None:
             header["has_rewards"] = self.has_rewards
+        elif self._reward_omitted and not self._reward_logged:
+            header["has_rewards"] = False
+            self._header_unscored = True
         if self._metadata:
             header.update(self._metadata)
         self._write_record(header)
@@ -455,8 +490,8 @@ class StreamingRun:
             self.frame_count += 1
             self.score += float(row[0])
 
-    def log(self, state, action, reward=0, jpeg=None, *, timestamp=None):
-        """Validate and append one frame line to the streaming recording."""
+    def log(self, state, action, reward=None, jpeg=None, *, timestamp=None):
+        """Validate and append one frame line. Leave ``reward`` as None if unmeasured."""
         if self.closed:
             raise ValueError("StreamingRun is already closed")
         schema, frame = _validate_frame_input(state, action, reward, jpeg, self.schema)
@@ -465,6 +500,10 @@ class StreamingRun:
             if timestamp is not None
             else None
         )
+        if reward is None:
+            self._reward_omitted = True
+        else:
+            self._reward_logged = True
         if not self._header_written:
             self._write_header(schema)
         record = {"type": "frame", "frame": frame}
@@ -482,14 +521,15 @@ class StreamingRun:
             self.outcome = _validate_outcome(outcome)
         try:
             if write_summary and self._header_written:
-                self._write_record(
-                    {
-                        "type": "summary",
-                        "outcome": self.outcome,
-                        "score": self.score,
-                        "frames": self.frame_count,
-                    }
-                )
+                summary = {
+                    "type": "summary",
+                    "outcome": self.outcome,
+                    "score": self.score,
+                    "frames": self.frame_count,
+                }
+                if self._header_unscored and self._reward_logged:
+                    summary["has_rewards"] = True
+                self._write_record(summary)
         finally:
             self.closed = True
             try:
@@ -630,7 +670,7 @@ class BatchedRecorder:
             action_rows = _as_batch(actions, self.num_envs, "action")
 
         reward_rows = (
-            [0.0] * self.num_envs
+            [None] * self.num_envs
             if rewards is None
             else _as_scalars(rewards, self.num_envs, "reward")
         )
@@ -950,6 +990,8 @@ def _validate_summary_record(obj, frame_count, label):
         score = obj["score"]
         if type(score) not in (int, float) or not math.isfinite(score):
             raise ValueError(f"{label}: summary 'score' must be a finite number")
+    if "has_rewards" in obj and not isinstance(obj["has_rewards"], bool):
+        raise ValueError(f"{label}: summary 'has_rewards' must be a boolean")
     if "frames" in obj:
         count = obj["frames"]
         if type(count) is not int:
@@ -1051,7 +1093,7 @@ def read_jsonl(path):
     }
     if timestamps is not None:
         run["timestamps"] = timestamps
-    if header.get("has_rewards") is False:
+    if {**header, **(summary or {})}.get("has_rewards") is False:
         run["has_rewards"] = False
     episode_dict = {
         "format": FORMAT_VERSION,
