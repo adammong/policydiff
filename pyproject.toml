@@ -47,6 +47,7 @@ sim = ["packaging", "mujoco==3.3.7", "gymnasium==1.2.2", "numpy", "imageio", "pi
 logs = ["mcap-ros2-support>=0.5", "pyarrow>=14"]
 hub = ["huggingface-hub>=0.23"]
 video = ["av>=12", "pillow"]
+overlay = ["mujoco>=3.3", "av>=12", "numpy", "pillow>=10.1"]
 lerobot = ["pyarrow>=14", "huggingface-hub>=0.23", "av>=12", "pillow"]
 ros = ["rosbags>=0.9"]
 sb3 = ["stable-baselines3>=2.5,<3"]

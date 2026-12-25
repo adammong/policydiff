@@ -9,6 +9,8 @@ mockup/start.command          # serves it at http://localhost:8791
 
 The built page also opens straight from disk: double-click `mockup/site/index.html`. Drop a recording on either box. One that holds model info (from `policydiff policies --add-to`, see [Compare the models](../docs/integrations.md#compare-the-models)) shows a Model tab.
 
+The Model tab starts with one or two sentences and, when a file names its parts, a bar per model showing its parameters by job. `policydiff policies` prints the same sentences, so `model.js` and `policydiff/policy_info.py` change together. They only state what the data shows: a share is called larger only if the unlabelled weights couldn't explain the gap, and more than 20% unlabelled stops the comparison of shares. The job colours avoid the two policy colours and are checked for colour blindness, and a table under the bars gives every number without colour. Lists of more than 40 layers start with "Changed only" on.
+
 `app/` holds the page: `body.html`, `style.css`, and the scripts joined in the order `shell`, `data`, `draw`, `world`, `app`. Recordings go in `app/data/`. The build skips any that are missing. Add `--public` to leave out `getup` and `groot`, whose recordings can't be republished.
 
 The Examples menu uses pictures from `app/data/thumbs.json`. To redraw them, build with `--no-thumbs`, run `tests/thumbs.mjs` with `drive.mjs`, then build again. Without the file, the menu draws them live.
@@ -16,7 +18,7 @@ The Examples menu uses pictures from `app/data/thumbs.json`. To redraw them, bui
 Browser tests need Google Chrome and Node. After building, run them from `app/`:
 
 ```bash
-node tests/drive.mjs ../site/index.html tests/run1 tests/t13.mjs
+node tests/drive.mjs ../site/index.html tests/run1 tests/t13.mjs   # t19 and t20 check the Model tab
 python3 tests/model_cases.py cases.json   # run from the repository root, with policydiff installed
 CASES=cases.json node tests/drive.mjs ../site/index.html tests/run1 tests/t18.mjs   # page and command must agree
 ```

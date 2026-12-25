@@ -1,6 +1,6 @@
 # Plan: compare the models behind two policies
 
-Status: steps 1 to 4 are built. Step 5, grouping large vision-language models, is next. This is the plan as it was written, so small details differ from the result. [Compare the models](../integrations.md#compare-the-models) describes what was built.
+Status: steps 1 to 4 are built. For step 5, parameters are now summed by job (vision, language, world prediction, action), but the layer list isn't grouped that way yet. This is the plan as it was written, so small details differ from the result. [Compare the models](../integrations.md#compare-the-models) describes what was built.
 
 PolicyDiff shows how two policies behave. This adds what they are: size, inputs, training and structure. It has two parts:
 

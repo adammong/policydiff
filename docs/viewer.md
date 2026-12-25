@@ -86,6 +86,20 @@ Run `policydiff serve` to follow these steps.
 3. Compare **Actions** with **Same input**. Actions shows executed controls on each independent rollout. Same input shows deterministic predictions of both actors on A’s observation at each step. The scenes always show the original rollouts. Select Hip action and press **Peak Δ** again. Large differences identify moments to investigate and do not establish causality.
 4. Click a graph to seek, or use Space and the arrow keys. The gold marker denotes maximum absolute difference for the current signal on matching samples. The timeline includes the longer run. Ended runs hold their final pose and have no further signal values. Choose **Evaluations** to compare seed 7 where both survive 1,000 steps.
 
+## Video with both robots in one scene
+
+```bash
+python -m pip install '.[overlay]'
+policydiff video pair.json.gz -o both.mp4
+policydiff video pair.json.gz -o both.mp4 --seed 2 --speed 0.5 --azimuth 120 --elevation -20 --zoom 1.5
+```
+
+MuJoCo draws both robots in one scene and saves an MP4. The first is blue and solid, the second orange and see-through. Where they are in the same place, only the first shows. The camera follows both.
+
+It needs a paired recording with a 3D model, such as the bundled `policydiff/arm.json.gz`, but not the robot's own model file. It replays the recorded motion. No physics or policy is run, so the robots pass through each other. Between two samples, positions are interpolated. A run that ends first stays where it stopped, and its label says when. Scenery that is in the same place in both runs is drawn once. If it differs, such as a cube only one robot moved, the second one is see-through too.
+
+In Python, use `policydiff.video.save_video(episode, 'both.mp4', size=(1920, 1080))`. On a machine without a screen, set `MUJOCO_GL=egl` or `MUJOCO_GL=osmesa`.
+
 ## 3D playback and joint heatmaps
 
 [![UR5e arm replay with per-joint differences and aligned heatmap strips](https://raw.githubusercontent.com/adammong/policydiff/main/demos/arm-preview.jpg)](https://raw.githubusercontent.com/adammong/policydiff/main/demos/arm-demo.mp4)
