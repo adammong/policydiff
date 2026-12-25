@@ -75,4 +75,5 @@ This output is shortened. The rest lists the settings and every layer that diffe
 - [Metrics, checkpoint comparisons and regression tests](docs/comparison.md)
 - [Python recording API, CSV, Parquet and gripper milestones](docs/recording.md)
 - [VLAs, LeRobot, ROS, HDF5 and MuJoCo](docs/integrations.md)
+- [Benchmark sweeps and success flips](benchmarks/README.md)
 - [Development and testing](docs/development.md) · [Model sources](docs/SOURCES.md)

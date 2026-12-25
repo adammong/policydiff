@@ -115,6 +115,18 @@ policydiff diff run_a/checkpoints/000000500000 run_b/checkpoints/000000500000
 - Tensor names join PyTree keys with `/`. Python scalars such as step counters are skipped.
 - **Pickles are refused**. Brax `save_params` and many training scripts write raw pickles, which can run code when loaded. Files ending in `.pkl` or `.pickle`, and extensionless files that start with a pickle header, fail with a message. Re-save them as msgpack or Orbax first.
 
+## Find success flips across a benchmark
+
+`policydiff scan` reads many paired files or directories and classifies each episode by which policy succeeded. It prints success rates per suite, task or directory, then lists every **flip**: an episode only one policy solved. For each flip it reports when the winner succeeded, the first state signal where the runs diverge, and the first gripper switch in each run.
+
+```bash
+policydiff scan runs/ --group task
+policydiff scan runs/ --extract flips.json --csv episodes.csv
+policydiff compare flips.json
+```
+
+Success comes from the run outcome (`Success at step N` and `No success in N steps`, as written by `policydiff vla`). `Time limit` and `Terminated` only say how an episode ended, so those runs are unknown and left out of the rates. Pass `--success-score` to count them as successful when their total reward reaches that value. A divergence is a gap of more than `--fraction` (default 0.1) of the signal's range that lasts `--hold` seconds (default 0.2). `--extract` writes only the flip episodes, as one paired file for the viewer. See [benchmarks/](../benchmarks/README.md) for a LIBERO sweep that produces these files.
+
 ## Behavioral tests
 
 ```bash

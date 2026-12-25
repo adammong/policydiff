@@ -1,0 +1,19 @@
+{
+  "description": "SmolVLA vs pi0.5 on all four LIBERO suites. libero_10 (long-horizon) runs first because that is where the two policies are most likely to disagree.",
+  "policy_a": "lerobot/smolvla_libero",
+  "policy_b": "lerobot/pi05_libero_finetuned_v044",
+  "names": ["SmolVLA", "pi0.5"],
+  "out_dir": "benchmarks/runs",
+  "env": "libero",
+  "episodes": 10,
+  "seed": 0,
+  "device": "auto",
+  "image_size": 224,
+  "tasks_per_job": 1,
+  "suites": [
+    {"task": "libero_10", "num_tasks": 10},
+    {"task": "libero_spatial", "num_tasks": 10},
+    {"task": "libero_object", "num_tasks": 10},
+    {"task": "libero_goal", "num_tasks": 10}
+  ]
+}
