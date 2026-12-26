@@ -36,6 +36,8 @@
     node.append(...kids);
     return node;
   };
+  // Long checkpoint names wrap at their separators, not inside a number.
+  const wrap = (name) => name.split(/(?<=[_\-./])/).flatMap((part) => [part, el('wbr')]);
   const tint = (node, color) => {
     node.style.setProperty('--c', color);
     return node;
@@ -126,7 +128,7 @@
       const box = el('input', { type: 'checkbox', checked: slot >= 0, disabled: slot < 0 && full });
       box.onchange = () => pick(p.policy);
       if (slot >= 0) tint(box, COLORS[slot]);
-      tr.append(el('td', {}, el('label', {}, box, p.policy)));
+      tr.append(el('td', {}, el('label', {}, box, el('span', {}, ...wrap(p.policy)))));
       columns.forEach((c, i) => {
         const td = el('td', { title: c.note });
         const best = c.best === p.policy;
@@ -828,7 +830,7 @@
       const wide = loaded.length > 1 ? 2 : 1;
       $('cameras').style.gridTemplate = `repeat(${Math.ceil(loaded.length / wide)}, minmax(0, 1fr)) / repeat(${wide}, minmax(0, 1fr))`;
       $('cameras').replaceChildren(
-        ...loaded.map((r) => tint(el('figure', {}, el('img', { alt: `${r.name} camera` }), el('figcaption', { textContent: r.name })), r.color)),
+        ...loaded.map((r) => tint(el('figure', {}, el('img', { alt: `${r.name} camera` }), el('figcaption', {}, ...wrap(r.name))), r.color)),
       );
     }
     $('view').style.visibility = $('labels').style.visibility = mode === '3d' ? '' : 'hidden';

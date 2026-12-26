@@ -13,6 +13,7 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import sys
 from collections import Counter, OrderedDict
@@ -25,6 +26,7 @@ RECORDINGS = SUFFIXES + (".pdrec.jsonl", ".pdrec.jsonl.gz")
 CONFIDENCE = 0.95
 FLIPS = 10_000
 _EPS = 1e-9
+_ENDED = re.compile(r"\s*(time limit|terminated|truncated)[\s.!]*$", re.I)
 
 
 # --- Reading -------------------------------------------------------------------------
@@ -446,6 +448,17 @@ def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_b
                 row["success"] = row["has_rewards"] and row["score"] >= success_score
         else:
             row["success"] = succeeded(row, success_score)
+    if any(r["success"] for r in rows) and metric != "reward":
+        # Runs marked as successes make plain endings failures. Dropping them would keep only scenes everyone solved.
+        ended = [r for r in rows if r["success"] is None and _ENDED.match(r["outcome"] or "")]
+        for row in ended:
+            row["success"] = False
+        if ended:
+            seen = ", ".join(f"'{text}'" for text in OrderedDict.fromkeys(r["outcome"] for r in ended))
+            notes.append(
+                f"{len(ended)} runs ended with {seen} and count as failures, because other runs are marked as "
+                "successes. If those endings are successes too, use --success-outcome."
+            )
     if metric is None:
         known = success_score is not None or any(r["success"] is not None for r in rows)
         metric = "success" if known else "reward"

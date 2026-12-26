@@ -191,11 +191,11 @@ class Ranking(Case):
 
     def test_unknown_outcomes_are_reported(self):
         self.policy("a", [True] * 4)
-        self.write("b.json", [episode(i, solved(True)) for i in range(3)] + [episode(3, run("Policy", "Terminated"))])
+        self.write("b.json", [episode(i, solved(True)) for i in range(3)] + [episode(3, run("Policy", "Stopped"))])
         summary = rank([self.root])
         self.assertEqual(len(summary["scenes"]), 3)
         self.assertIn("1 of 8 runs don't say whether they succeeded and are left out", summary["notes"][0])
-        self.assertIn("'Terminated'", summary["notes"][0])
+        self.assertIn("'Stopped'", summary["notes"][0])
 
     def test_repeats_are_averaged(self):
         self.write("a/try-1.json", [episode(0, solved(True)), episode(1, solved(True))])
@@ -285,6 +285,20 @@ class Trust(Case):
             episode(i, solved(True) if i < 6 else run("Policy", "Crashed: out of memory")) for i in range(10)
         ])
         self.policy("c", [True] * 5 + [False] * 5)
+
+    def test_time_limits_are_failures_when_other_runs_are_marked_successes(self):
+        # Leaving them out would keep only the scenes both solved, and tie the two at 100%.
+        for name, wins in (("a", 9), ("b", 3)):
+            outcome = lambda i: "Success at step 2" if i < wins else "Time limit"
+            self.write(f"{name}.json", [episode(i, run(name, outcome(i))) for i in range(10)])
+        summary = rank([self.root])
+        self.assertEqual([p["value"] for p in summary["policies"]], [0.9, 0.3])
+        self.assertIn("8 runs ended with 'Time limit' and count as failures", summary["notes"][0])
+
+    def test_an_outcome_that_says_nothing_stays_unknown(self):
+        for name in ("a", "b"):
+            self.write(f"{name}.json", [episode(0, solved(True)), episode(1, solved(False)), episode(2, run("Policy"))])
+        self.assertEqual([p["value"] for p in rank([self.root])["policies"]], [0.5, 0.5])
 
     def test_hidden_failures_are_called_out(self):
         self.crashes()
