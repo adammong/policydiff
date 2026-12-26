@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<link rel="icon" href="data:,">
+<title>PolicyDiff · Rank</title>
+<style>%%STYLE%%</style>
+<header>
+  <strong>PolicyDiff</strong>
+  <span id="summary"></span>
+</header>
+<main>
+  <section id="ranking" aria-label="Ranking">
+    <p id="verdict"></p>
+    <ul id="notes"></ul>
+    <p id="limit" class="muted"></p>
+    <div class="scroll"><table id="table"></table></div>
+    <details><summary>What the columns mean</summary><dl id="meanings"></dl></details>
+  </section>
+  <section id="watch" aria-label="Replay">
+    <div class="bar">
+      <h2 id="scene"></h2>
+      <a id="pair" target="_blank" hidden>Compare these two in detail</a>
+      <div class="group" id="layout" role="group" aria-label="Layout"></div>
+    </div>
+    <div id="stage">
+      <canvas id="view" aria-label="3D replay. Drag to turn, scroll to zoom."></canvas>
+      <div id="labels"></div>
+      <div id="cameras" hidden></div>
+      <p id="message" hidden></p>
+    </div>
+    <div class="bar" id="controls">
+      <button id="play" aria-label="Play"></button>
+      <output id="clock"></output>
+      <div class="group" id="speed" role="group" aria-label="Speed"></div>
+      <div id="moments"></div>
+      <select id="signal" aria-label="Signal to plot"></select>
+    </div>
+    <canvas id="plot" tabindex="0" role="slider" aria-label="Time"></canvas>
+  </section>
+  <section id="browse" aria-label="Scenes">
+    <div class="scroll" id="tasks" hidden><table></table></div>
+    <div class="bar"><select id="showing" aria-label="Which scenes to list"></select><span id="count" class="muted"></span></div>
+    <div class="scroll"><div id="strips"></div></div>
+    <ol id="scenes"></ol>
+    <button id="more" hidden></button>
+  </section>
+</main>
+<script type="application/json" id="data">%%DATA%%</script>
+<script>/*%%LICENSE%%*/
+%%THREE%%</script>
+<script>%%SCRIPT%%</script>
+</html>

@@ -147,6 +147,19 @@ One recording file per policy works too, and so does listing paths: `policydiff 
 - **Tasks.** `--task pick` ranks on matching tasks only. Up to six suites get a column each, or use `--group task` for a column per task.
 - **Output.** `--csv` writes one row per policy and scene. `--json` adds every result and range. The last line of the normal output is a command that opens the top two policies where they differ most.
 
+### Watch the front-runners
+
+```bash
+policydiff rank runs/ --open
+policydiff rank runs/ --html ranking.html
+```
+
+`--open` shows the ranking in a browser. Tick up to four policies to replay them on the same scene, overlaid or side by side. Next to the replay is a list of the scenes where the ticked policies differ most: one fails where others succeed, one falls, or one is slower. Click a scene to play it, or list only the scenes where one policy fails. With several tasks, a table shows how each ticked policy does on each task, and clicking a task narrows the list to it.
+
+- **What you see** depends on the recordings. A 3D robot needs a recorded model and poses (`attach_model=True` above, or the same option in the [simulator recorders](integrations.md)). Otherwise the page shows camera frames side by side, or only the signals.
+- **`--html`** saves the page as one offline file to share. It holds the whole ranking, and the runs of up to six front-runners on the eight scenes where they differ most.
+- With two policies ticked, **Compare these two in detail** opens the full two-policy viewer (`--open` only).
+
 ### Tie-breakers
 
 Success rate alone can hide a lot, so the ranking adds columns that the recordings support, when policies differ on them:
@@ -160,7 +173,7 @@ Success rate alone can hide a lot, so the ranking adds columns that the recordin
 | Action change | How fast the commands change. Lower is smoother |
 | Action size | How large the commands are. With torque control this is effort |
 
-The two action columns are relative to the leader, so 2× is twice the leader's. Every action channel counts equally, whatever its unit. Add your own from any recorded signal with `--column`, for example `--column "Lowest torso=min:Observation 0"`. It takes `min`, `max`, `mean`, `final` or `travel` (total movement). These columns don't change the order or the line.
+The two action columns are relative to the leader, so 2× is twice the leader's. Every action channel counts equally, whatever its unit. Add your own from any recorded signal with `--column`, for example `--column "Lowest torso=min:Observation 0"`. It takes `min`, `max`, `mean`, `final` or `travel` (total movement). These columns don't change the order or the line. On the page, a bold value beats every other policy above the line by more than luck.
 
 When several policies are still in the running, the leader's score is partly luck. Check it on new seeds before you rely on the number.
 

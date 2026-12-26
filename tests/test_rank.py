@@ -1,18 +1,23 @@
 import contextlib
 import csv
 import gzip
+import http.client
 import io
 import json
 import math
 import random
+import re
 import tempfile
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 from policydiff.artifacts import paired
 from policydiff.cli import main as cli_main
 from policydiff.rank import mean_range, p_ahead, parse_column, rank, scenes_needed, terminal, wilson
+from policydiff.rank_view import Board, _handler
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -411,6 +416,78 @@ class TieBreakers(Case):
         self.assertIsNone(scenes_needed([0.0] * 9, 0.05))
         # A gap of half a standard deviation at 5% and 80% power needs about 25 scenes.
         self.assertAlmostEqual(scenes_needed([1.5, -0.5] * 3, 0.05), 30, delta=3)
+
+
+class Page(Case):
+    def board(self, **kwargs):
+        summary = rank([self.root], detail=True, **kwargs)
+        return Board(summary, summary.pop("runs")), summary
+
+    def data(self, page):
+        return json.loads(re.search(r'<script type="application/json" id="data">(.*?)</script>', page, re.S)[1])
+
+    def test_serves_the_page_runs_and_pairs(self):
+        self.policy("a", [True, True], task="</script><b>")
+        self.policy("b", [True, False], task="</script><b>")
+        board, _ = self.board()
+        kind, page = board.respond("/")
+        self.assertEqual(kind, "text/html")
+        self.assertNotIn("</script><b>", page)
+        data = self.data(page)
+        self.assertEqual(data["scenes"][0]["task"], "</script><b>")
+        lost = data["grid"]["b"][1]
+        self.assertIs(data["runs"][lost]["success"], False)
+        self.assertEqual(json.loads(board.respond(f"/run/{lost}")[1])["frames"][1][1], 1.0)
+        self.assertIn('id="recordings"', board.respond(f"/pair/{data['grid']['a'][1]}/{lost}")[1])
+        for path in ("/run/99", "/run/-1", "/pair/0/99", "/model/none", "/../etc/passwd"):
+            self.assertIsNone(board.respond(path), path)
+
+    def test_a_scene_never_run_has_no_run(self):
+        self.policy("a", [True, True, False])
+        self.policy("b", [True])
+        board, _ = self.board(missing="fail")
+        self.assertEqual(self.data(board.page())["grid"]["b"][1:], [None, None])
+        self.assertGreater(board.save(self.root.parent / "page.html"), 0)
+
+    def test_models_are_sent_once(self):
+        with gzip.open(ROOT / "policydiff" / "arm.json.gz") as handle:
+            demo = json.load(handle)
+        demo = demo if isinstance(demo, dict) else demo[0]
+        for name, side in zip("ab", demo["runs"]):
+            self.write(f"{name}.json", [{**demo, "runs": [side]}])
+        board, _ = self.board()
+        first, second = (json.loads(board.respond(f"/run/{i}")[1]) for i in (0, 1))
+        self.assertEqual(first["model"], second["model"])
+        self.assertEqual(json.loads(board.respond(f"/model/{first['model']}")[1]), demo["model"])
+        self.assertEqual(len(first["poses"]), len(first["frames"]))
+        board.save(self.root.parent / "page.html")
+        saved = self.data((self.root.parent / "page.html").read_text(encoding="utf8"))["saved"]
+        self.assertEqual((len(saved["runs"]), len(saved["models"])), (2, 1))
+
+    def test_only_local_pages_can_read_recordings(self):
+        self.policy("a", [True])
+        self.policy("b", [False])
+        board, _ = self.board()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(board))
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        for host, expected in (("localhost:9999", 200), ("127.0.0.1", 200), ("evil.example", 403)):
+            link = http.client.HTTPConnection("127.0.0.1", server.server_port)
+            link.request("GET", "/run/0", headers={"Host": host})
+            self.assertEqual(link.getresponse().status, expected, host)
+            link.close()
+
+    def test_html_works_with_json(self):
+        self.policy("a", [True])
+        self.policy("b", [False])
+        page = self.root.parent / "ranking.html"
+        code, out, err = self.cli(self.root, "--json", "--html", page)
+        self.assertEqual(code, 0)
+        self.assertNotIn("runs", json.loads(out))
+        self.assertIn("ranking.html", err)
+        self.assertTrue(page.exists())
+        self.assertEqual(self.cli(self.root, "--json", "--open")[0], 2)
 
 
 class NextStep(Case):

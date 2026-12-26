@@ -48,7 +48,7 @@ The check exits with code 1 if any candidate return drops by more than five rewa
 Run each policy on the same seeds, with one folder of recordings per policy.
 
 ```bash
-policydiff rank runs/
+policydiff rank runs/ --open
 ```
 
 ```text
@@ -63,6 +63,8 @@ entropy-200k         70%   56% to 81%    3208          30%          2.16×
 entropy-300k         34%   22% to 48%    2483          66%          3.16×
 ...
 ```
+
+`--open` shows this in a browser. Tick up to four policies to replay them together, on the scenes where they differ most.
 
 This is a real run of 20 Hopper checkpoints, shortened. Success here means a total reward of 2,000 without falling (`--success-score 2000 --success-outcome "Time limit"`). It ranks by total reward when recordings don't say whether they succeeded. See [the guide](docs/comparison.md#pick-the-best-of-many-policies) for how the line is drawn.
 

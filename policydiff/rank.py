@@ -405,8 +405,11 @@ def _side_by_side(first, second, scenes):
 
 
 def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_by="suite", min_scenes=1,
-         columns=(), success_outcomes=(), missing="skip"):
-    """Rank policies on the scenes they all ran. Returns a JSON-ready summary."""
+         columns=(), success_outcomes=(), missing="skip", detail=False):
+    """Rank policies on the scenes they all ran. Returns a JSON-ready summary.
+
+    `detail` adds every run behind the ranking under "runs", for the viewer.
+    """
     columns = [parse_column(c) for c in columns]
     if metric == "reward" and success_score is not None:
         raise ValueError("--success-score needs --metric success")
@@ -580,6 +583,10 @@ def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_b
         "compare": _side_by_side(policies[table[0]["policy"]], policies[table[1]["policy"]], shared),
         "notes": notes,
     }
+    if detail:
+        summary["runs"] = {
+            p["policy"]: [policies[p["policy"]].get(scene, []) for scene in shared] for p in table
+        }
     return summary
 
 
@@ -662,7 +669,7 @@ def terminal(summary):
     if timed:
         lines.append(f"Time to success: {timed['note'][0].lower()}{timed['note'][1:]}.")
     if split > MAX_GROUPS:
-        lines.append(f"{split} groups are too many for columns. Use --csv to see each one, or --task to pick some.")
+        lines.append(f"{split} groups are too many for columns. Use --open or --csv to see each one, or --task to pick some.")
     if summary["compare"]:
         lines.append(f"\nWatch {table[0]['policy']} and {table[1]['policy']} where they differ:")
         lines.append("  policydiff compare " + " ".join(shlex.quote(p) for p in summary["compare"]))
@@ -726,11 +733,17 @@ def register(cmd):
         "--column", action="append", default=[], metavar="[LABEL=]STAT:SIGNAL",
         help=f"Add a tie-breaker from a recorded signal, such as 'Lowest torso=min:Observation 0'. STAT is {', '.join(STATS)}",
     )
+    p.add_argument("--open", action="store_true", help="Open the ranking in a browser and replay up to four policies together")
+    p.add_argument("--html", type=Path, help="Save that page as one offline file, with the runs most worth watching")
+    p.add_argument("--port", type=int, help="Port for --open (default: 8765, or a free one if that is taken)")
+    p.add_argument("--no-browser", action="store_true", help="With --open, only start the server")
     p.add_argument("--json", action="store_true", help="Machine-readable output, with every result")
     p.add_argument("--csv", type=Path, help="Write one row per policy and scene")
 
 
 def run(args):
+    if args.json and args.open:
+        raise ValueError("--json and --open can't be used together")
     summary = rank(
         args.inputs,
         by=args.by,
@@ -742,7 +755,9 @@ def run(args):
         columns=args.column,
         success_outcomes=args.success_outcome,
         missing=args.missing,
+        detail=args.open or bool(args.html),
     )
+    runs = summary.pop("runs", None)
     if args.csv:
         write_csv(args.csv, summary)
     failed = int(args.strict and bool(summary["notes"]))
@@ -752,7 +767,16 @@ def run(args):
         print(terminal(summary))
         if args.csv:
             print(f"\nWrote {args.csv}")
+    if runs:
+        from .rank_view import Board
+
+        board = Board(summary, runs)
+        if args.html:
+            size = board.save(args.html)
+            print(f"\nWrote {args.html} ({size / 1e6:.1f} MB)", file=sys.stderr if args.json else sys.stdout)
     sys.stdout.flush()
     for note in summary["notes"]:
         print(f"note: {note}", file=sys.stderr)
+    if args.open:
+        board.serve(args.port, not args.no_browser)
     return failed
