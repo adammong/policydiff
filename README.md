@@ -43,6 +43,32 @@ policydiff video pair.json.gz -o both.mp4   # both robots in one MuJoCo scene
 
 The check exits with code 1 if any candidate return drops by more than five reward units. Use it only when both recordings include rewards.
 
+## Pick the best of many
+
+Run each policy on the same seeds, with one folder of recordings per policy.
+
+```bash
+policydiff rank runs/
+```
+
+```text
+20 policies on the same 50 scenes, ranked by success rate
+
+policy           success    95% range
+base-200k           100%  93% to 100%
+base-400k           100%  93% to 100%
+base-500k           100%  93% to 100%
+entropy-200k         98%  90% to 100%
+--- clearly worse than base-200k ---
+entropy-400k         62%   48% to 74%
+...
+
+Any of the top 4 could still be the best. Run those on more scenes to separate them.
+3 policies tie for the top score.
+```
+
+This is a real run of 20 Hopper checkpoints, shortened, where success means a total reward of 2,000 (`--success-score 2000`). It ranks by total reward when recordings don't say whether they succeeded. See [the guide](docs/comparison.md#pick-the-best-of-many-policies) for how the line is drawn.
+
 ## Compare the models
 
 See how the two models themselves differ. Give a file, or a folder that also holds the model's config. Neither model is run.

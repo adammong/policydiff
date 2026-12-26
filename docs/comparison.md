@@ -115,6 +115,37 @@ policydiff diff run_a/checkpoints/000000500000 run_b/checkpoints/000000500000
 - Tensor names join PyTree keys with `/`. Python scalars such as step counters are skipped.
 - **Pickles are refused**. Brax `save_params` and many training scripts write raw pickles, which can run code when loaded. Files ending in `.pkl` or `.pickle`, and extensionless files that start with a pickle header, fail with a message. Re-save them as msgpack or Orbax first.
 
+## Pick the best of many policies
+
+`policydiff rank` ranks any number of policies and shows which ones could still be the best. Run each policy once on the same scenes (the same tasks and seeds), and save each policy's recordings in its own folder:
+
+```python
+from pathlib import Path
+
+from policydiff import record_gym, save_run
+
+for name, policy in policies.items():
+    Path("runs", name).mkdir(parents=True, exist_ok=True)
+    for seed in range(50):
+        run = record_gym(env, policy, name, seed=seed)
+        save_run(f"runs/{name}/seed-{seed}.json", run, dt=0.02, seed=seed, task="Walk")
+```
+
+```bash
+policydiff rank runs/
+```
+
+One recording file per policy works too, and so does listing paths: `policydiff rank a.json b.json c/`. Files that hold two policies, such as those from `benchmarks/sweep.py`, are split by the run name inside them. A baseline that appears in several of those files counts as one policy.
+
+- **Score.** Policies are ranked by success rate when the recordings say whether they succeeded, using the same outcome rules as [`scan`](#find-success-flips-across-a-benchmark), and by average total reward otherwise. Choose with `--metric`, or pass `--success-score` to count a run as successful at a given total reward.
+- **The line.** Policies below `clearly worse than` lost to the leader by more than luck explains, judged scene by scene. If scenes are a fair sample, the truly best policy stays above the line at least 95% of the time, however many policies you compare. Everything above the line is still in the running, so spend further episodes there.
+- **95% range** covers one policy's score on its own. Two ranges can overlap even when one policy clearly beats the other on the same scenes, so go by the line.
+- **Fairness.** Only scenes that every policy ran are used. A note says when that leaves some out. Pass `--min-scenes` to drop unfinished policies instead.
+- **Tasks.** `--task pick` ranks on matching tasks only. Up to six suites get a column each, or use `--group task` for a column per task.
+- **Output.** `--csv` writes one row per policy and scene. `--json` adds every result and range. The last line of the normal output is a command that opens the top two policies where they differ most.
+
+When several policies are still in the running, the leader's score is partly luck. Check it on new seeds before you rely on the number.
+
 ## Find success flips across a benchmark
 
 `policydiff scan` reads many paired files or directories and classifies each episode by which policy succeeded. It prints success rates per suite, task or directory, then lists every **flip**: an episode only one policy solved. For each flip it reports when the winner succeeded, the first state signal where the runs diverge, and the first gripper switch in each run.
