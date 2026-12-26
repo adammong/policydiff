@@ -1258,6 +1258,11 @@ def save_run(path, run, *, dt, seed=0, task="Robot", outcome=None):
     _validate_task(task)
     if len(run.frames) < 2:
         raise ValueError("Expected at least two frames and a valid timestep")
+    names = ["reward", *(f"state {n!r}" for n in run.schema[0]), *(f"action {n!r}" for n in run.schema[1])]
+    for index, frame in enumerate(run.frames):
+        for name, value in zip(names, frame):
+            if not math.isfinite(value):
+                raise ValueError(f"{run.name}: {name} is {value} at frame {index}. Check the policy's weights and inputs")
     episode = dict(
         format=FORMAT_VERSION,
         task=task,
