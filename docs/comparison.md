@@ -127,7 +127,7 @@ from policydiff import record_gym, save_run
 for name, policy in policies.items():
     Path("runs", name).mkdir(parents=True, exist_ok=True)
     for seed in range(50):
-        run = record_gym(env, policy, name, seed=seed)
+        run = record_gym(env, policy, name, seed=seed, attach_model=True)  # 3D replay, MuJoCo only
         save_run(f"runs/{name}/seed-{seed}.json", run, dt=0.02, seed=seed, task="Walk")
 ```
 
@@ -137,12 +137,30 @@ policydiff rank runs/
 
 One recording file per policy works too, and so does listing paths: `policydiff rank a.json b.json c/`. Files that hold two policies, such as those from `benchmarks/sweep.py`, are split by the run name inside them. A baseline that appears in several of those files counts as one policy.
 
-- **Score.** Policies are ranked by success rate when the recordings say whether they succeeded, using the same outcome rules as [`scan`](#find-success-flips-across-a-benchmark), and by average total reward otherwise. Choose with `--metric`, or pass `--success-score` to count a run as successful at a given total reward.
+- **Score.** Policies are ranked by success rate when the recordings say whether they succeeded, using the same outcome rules as [`scan`](#find-success-flips-across-a-benchmark), and by average total reward otherwise. `save_run(..., outcome="Success at step 84")` records a success.
+- **Defining success.** `--success-score 2000` counts a run as successful at that total reward. `--success-outcome "Time limit"` counts only runs with that outcome, which is what a walking robot needs: finishing means it never fell. Pass both for a walker, because a robot that stands still also finishes. With `--success-score` alone, a robot that scores enough and then falls still counts as a success, and a note says how many did.
 - **The line.** Policies below `clearly worse than` lost to the leader by more than luck explains, judged scene by scene. If scenes are a fair sample, the truly best policy stays above the line at least 95% of the time, however many policies you compare. Everything above the line is still in the running, so spend further episodes there.
 - **95% range** covers one policy's score on its own. Two ranges can overlap even when one policy clearly beats the other on the same scenes, so go by the line.
-- **Fairness.** Only scenes that every policy ran are used. A note says when that leaves some out. Pass `--min-scenes` to drop unfinished policies instead.
+- **Crashes and gaps.** Only scenes with a result from every policy count. If a policy crashed on the hard scenes, that hides its failures, so a note says which policies lack results. Pass `--missing fail` to count those scenes as failures, or `--min-scenes` to drop unfinished policies.
+- **In scripts.** `--strict` exits with code 1 when any note appears. `--json` lists the notes, and each policy's `missing` and `unclear` counts.
+- **How many more scenes?** The output gives a rough lower guess of how many scenes would separate the top two, assuming the gap seen so far is real.
 - **Tasks.** `--task pick` ranks on matching tasks only. Up to six suites get a column each, or use `--group task` for a column per task.
 - **Output.** `--csv` writes one row per policy and scene. `--json` adds every result and range. The last line of the normal output is a command that opens the top two policies where they differ most.
+
+### Tie-breakers
+
+Success rate alone can hide a lot, so the ranking adds columns that the recordings support, when policies differ on them:
+
+| Column | Meaning |
+| --- | --- |
+| Time to success | Average over scenes that every policy above the line solved, so a policy that only solves the quick scenes doesn't look fast. Needs outcomes such as `Success at step 84` |
+| Reward | Average total reward |
+| Ended early | Runs with the outcome `Terminated`, such as falls |
+| Length, Distance | Average run length, and how far the robot's base moved |
+| Action change | How fast the commands change. Lower is smoother |
+| Action size | How large the commands are. With torque control this is effort |
+
+The two action columns are relative to the leader, so 2× is twice the leader's. Every action channel counts equally, whatever its unit. Add your own from any recorded signal with `--column`, for example `--column "Lowest torso=min:Observation 0"`. It takes `min`, `max`, `mean`, `final` or `travel` (total movement). These columns don't change the order or the line.
 
 When several policies are still in the running, the leader's score is partly luck. Check it on new seeds before you rely on the number.
 

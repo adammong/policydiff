@@ -18,7 +18,7 @@ from collections import Counter, OrderedDict
 from pathlib import Path
 from statistics import NormalDist, fmean, stdev
 
-from .scan import SUFFIXES, group_key, succeeded
+from .scan import SUFFIXES, group_key, succeeded, success_step
 
 RECORDINGS = SUFFIXES + (".pdrec.jsonl", ".pdrec.jsonl.gz")
 CONFIDENCE = 0.95
@@ -27,6 +27,62 @@ _EPS = 1e-9
 
 
 # --- Reading -------------------------------------------------------------------------
+
+STATS = {
+    "min": min,
+    "max": max,
+    "mean": fmean,
+    "final": lambda values: values[-1],
+    "travel": lambda values: sum(abs(b - a) for a, b in zip(values, values[1:])),
+}
+
+
+def parse_column(text):
+    """`Lowest torso=min:Observation 0` becomes (label, stat, signal)."""
+    label, equals, rest = text.partition("=")
+    if not equals or rest.partition(":")[0] not in STATS:
+        label, rest = text, text
+    stat, colon, signal = rest.partition(":")
+    if stat not in STATS or not colon or not signal or not label:
+        raise ValueError(f"--column expects [LABEL=]STAT:SIGNAL with STAT one of {', '.join(STATS)}, got {text!r}")
+    return label, stat, signal
+
+
+def _measure(ep, run, columns):
+    """What sets two equally successful policies apart, from one run."""
+    frames, dt, n = run["frames"], ep["dt"], len(run["frames"])
+    step = success_step(run) if succeeded(run) else None
+    result = {
+        "dt": dt,
+        "seconds": n * dt,
+        "success_seconds": None if step is None else step * dt,
+        "ended_early": str(run.get("outcome") or "").lower().startswith("terminated"),
+        "size": {},
+        "change": {},
+        "custom": {},
+        "distance": None,
+        "view": "signals",
+    }
+    states, actions = ep.get("signals") or ([], [])
+    if actions or columns:
+        series = list(zip(*(row[: 1 + len(states) + len(actions)] for row in frames)))
+        for name, values in zip(actions, series[1 + len(states):]):
+            result["size"][name] = sum(v * v for v in values) / n
+            steps = sum((b - a) ** 2 for a, b in zip(values, values[1:]))
+            result["change"][name] = steps / max(1, n - 1) / dt**2
+        names = [*states, *actions]
+        for label, stat, signal in columns:
+            if signal in names:
+                result["custom"][label] = STATS[stat](series[1 + names.index(signal)])
+    poses = (run.get("motion") or {}).get("poses")
+    if ep.get("model") and poses:
+        result["view"] = "3d"
+        if len(poses[0]) > 1:
+            (x, y), (u, v) = poses[0][1][:2], poses[-1][1][:2]
+            result["distance"] = math.hypot(u - x, v - y)
+    elif any(isinstance(row[-1], str) for row in frames):
+        result["view"] = "camera"
+    return result
 
 
 def _is_recording(path):
@@ -87,7 +143,7 @@ def _load(path):
     return episodes
 
 
-def collect(inputs, by=None):
+def collect(inputs, by=None, columns=()):
     """Read every run once and keep only what ranking needs, so video never piles up."""
     rows, notes = [], []
     for label, files in locate(inputs):
@@ -100,9 +156,12 @@ def collect(inputs, by=None):
             shape = frozenset(
                 (ep.get("task"), ep["seed"], ep["dt"], json.dumps(ep.get("signals"))) for ep in episodes
             )
-            for ep in episodes:
-                for run in ep["runs"]:
+            for index, ep in enumerate(episodes):
+                for side, run in enumerate(ep["runs"]):
                     rows.append({
+                        **_measure(ep, run, columns),
+                        "episode": index,
+                        "run": side,
                         "location": label,
                         "run_name": run.get("name") or "",
                         "paired": len(ep["runs"]) > 1,
@@ -166,6 +225,18 @@ def mean_range(values):
     return fmean(values) - half, fmean(values) + half
 
 
+def scenes_needed(diffs, cutoff):
+    """Fewest scenes likely to tell two policies apart, if the gap seen so far is real.
+
+    This leans low, because the leader was picked for its score and part of its gap is luck.
+    """
+    if len(diffs) < 3 or fmean(diffs) <= _EPS:
+        return None
+    z = NormalDist().inv_cdf(1 - cutoff) + NormalDist().inv_cdf(0.8)
+    needed = math.ceil((z * stdev(diffs) / fmean(diffs)) ** 2)
+    return needed if needed > len(diffs) else None
+
+
 def p_ahead(diffs, rng=None):
     """Chance of a lead at least this large if the two policies were equally good.
 
@@ -198,6 +269,116 @@ def p_ahead(diffs, rng=None):
     return (hits + 1) / (FLIPS + 1)
 
 
+# --- Tie-breakers --------------------------------------------------------------------
+
+
+def tie_breakers(table, runs_by_policy, metric, custom):
+    """Fill `columns` in each table entry. Returns what each column means.
+
+    A column appears only when the recordings have it and it differs between policies. Its
+    `best` policy is set only when that one beats every other policy above the line, scene by
+    scene, by more than luck.
+    """
+    everyone = [r for scenes in runs_by_policy.values() for runs in scenes for r in runs]
+    contenders = [p["policy"] for p in table if p["could_be_best"]]
+    leader = table[0]["policy"]
+    columns = []
+    for p in table:
+        p["columns"] = {}
+
+    def add(key, label, unit, better, note, measure, *, scenes=None, only=None, relative=False, always=False):
+        """`measure` maps a run to a number, or None when the run doesn't have it."""
+        per_scene, values = {}, {}
+        for p in table:
+            name = p["policy"]
+            runs = runs_by_policy[name]
+            found = [
+                [v for v in map(measure, runs[i]) if v is not None]
+                for i in (range(len(runs)) if scenes is None else scenes)
+            ]
+            per_scene[name] = [fmean(v) if v else None for v in found]
+            known = [v for v in per_scene[name] if v is not None]
+            values[name] = fmean(known) if known and (only is None or name in only) else None
+        shown = [v for v in values.values() if v is not None]
+        if not shown or (not always and max(shown) - min(shown) <= _EPS):
+            return
+        base = 1
+        if relative:
+            base = values[leader] or fmean(shown)
+            note = note.format(leader if values[leader] else "the average policy")
+        best = None
+        rivals = [name for name in contenders if values[name] is not None]
+        if better and len(rivals) > 1:
+            sign = 1 if better == "high" else -1
+            top = max(rivals, key=lambda name: sign * values[name])
+            leads = [
+                [sign * (x - y) for x, y in zip(per_scene[top], per_scene[name]) if None not in (x, y)]
+                for name in rivals if name != top
+            ]
+            if all(p_ahead(lead) <= (1 - CONFIDENCE) / len(leads) for lead in leads):
+                best = top
+        columns.append({"key": key, "label": label, "unit": unit, "better": better, "note": note, "best": best})
+        for p in table:
+            value = values[p["policy"]]
+            p["columns"][key] = None if value is None else value / base
+
+    # Averaging each policy over its own successes would flatter one that only solves the
+    # quick scenes, so time the contenders on scenes that all of them solved.
+    solved = [
+        i for i in range(len(table[0]["results"]))
+        if all(
+            runs_by_policy[name][i] and all(r["success_seconds"] is not None for r in runs_by_policy[name][i])
+            for name in contenders
+        )
+    ]
+    if solved:
+        count = f"{len(solved)} scene{'s' * (len(solved) != 1)}"
+        add(
+            "time", "Time to success", "s", "low",
+            f"Average over the {count} that every policy above the line solved. Not measured below the line",
+            lambda r: r["success_seconds"], scenes=solved, only=contenders,
+        )
+    if metric == "success" and all(r["has_rewards"] for r in everyone):
+        add("reward", "Reward", "", "high", "Average total reward", lambda r: r["score"])
+    add(
+        "early", "Ended early", "%", "low",
+        "Runs the simulator stopped before the time limit, such as falls (outcome Terminated)",
+        lambda r: 100.0 * r["ended_early"],
+    )
+    if not solved:
+        add("length", "Length", "s", None, "Average run length", lambda r: r["seconds"])
+    if all(r["distance"] is not None for r in everyone) and max(r["distance"] for r in everyone) > 1.5:
+        add(
+            "distance", "Distance", "m", None, "Straight-line distance the robot's base moved",
+            lambda r: r["distance"],
+        )
+    for key, name, label, better, note in (
+        ("change", "jerk", "Action change", "low", "How fast the commands change, compared with {}. Lower is smoother"),
+        ("size", "size", "Action size", None, "How large the commands are, compared with {}. With torque control this is effort"),
+    ):
+        # Channels mix radians, metres and gripper commands. Dividing each by its own average
+        # over every run lets them count equally.
+        pool = {}
+        for r in everyone:
+            for channel, value in r[key].items():
+                pool.setdefault(channel, []).append(value)
+        scale = {channel: fmean(v) for channel, v in pool.items() if fmean(v) > _EPS**2}
+
+        def measure(r, key=key, scale=scale):
+            channels = [v / scale[c] for c, v in r[key].items() if c in scale]
+            return math.sqrt(fmean(channels)) if channels else None
+
+        add(name, label, "×", better, note, measure, relative=True)
+    for label, stat, signal in custom:
+        if not any(label in r["custom"] for r in everyone):
+            raise ValueError(f"No recording has a signal named {signal!r} for --column")
+        add(
+            f"custom:{label}", label, "", None, f"Average over runs of the {stat} of {signal}",
+            lambda r, label=label: r["custom"].get(label), always=True,
+        )
+    return columns
+
+
 # --- Ranking -------------------------------------------------------------------------
 
 
@@ -205,6 +386,8 @@ def _side_by_side(first, second, scenes):
     """Files that show the top two's biggest disagreement, or None if they can't pair up."""
     best, best_gap = None, 0
     for scene in scenes:
+        if scene not in first or scene not in second:
+            continue
         gap = abs(fmean(r["value"] for r in first[scene]) - fmean(r["value"] for r in second[scene]))
         if gap <= best_gap:
             continue
@@ -221,23 +404,43 @@ def _side_by_side(first, second, scenes):
     return None if best is None else [str(p) for p in best]
 
 
-def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_by="suite", min_scenes=1):
+def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_by="suite", min_scenes=1,
+         columns=(), success_outcomes=(), missing="skip"):
     """Rank policies on the scenes they all ran. Returns a JSON-ready summary."""
+    columns = [parse_column(c) for c in columns]
     if metric == "reward" and success_score is not None:
         raise ValueError("--success-score needs --metric success")
-    rows, notes, by = collect(inputs, by)
+    if metric == "reward" and success_outcomes:
+        raise ValueError("--success-outcome needs --metric success")
+    wanted = {str(o).strip().lower() for o in success_outcomes}
+    rows, notes, by = collect(inputs, by, columns)
     if task:
         rows = [r for r in rows if task.lower() in str(r["scene"][0] or "").lower()]
         if not rows:
             raise ValueError(f"No recordings have {task!r} in their task name")
     for row in rows:
-        row["success"] = succeeded(row, success_score)
+        if wanted:
+            row["success"] = str(row["outcome"] or "").strip().lower() in wanted
+            if row["success"] and success_score is not None:
+                row["success"] = row["has_rewards"] and row["score"] >= success_score
+        else:
+            row["success"] = succeeded(row, success_score)
     if metric is None:
         known = success_score is not None or any(r["success"] is not None for r in rows)
         metric = "success" if known else "reward"
+    if missing == "fail" and metric != "success":
+        raise ValueError("--missing fail needs --metric success")
+
+    ignored = Counter(r["outcome"] for r in rows if wanted and not r["success"] and succeeded(r))
+    if ignored:
+        seen = ", ".join(f"'{text}'" for text, _ in ignored.most_common(3)) + ", …" * (len(ignored) > 3)
+        notes.append(
+            f"{sum(ignored.values())} runs count as failures although their outcome reads like a success ({seen}). "
+            "Add those to --success-outcome if they should count."
+        )
 
     policies = OrderedDict()
-    skipped = Counter()
+    skipped, unclear = Counter(), Counter()
     for row in rows:
         scenes = policies.setdefault(row["policy"], OrderedDict())
         if metric == "success":
@@ -246,17 +449,27 @@ def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_b
             value = float(row["score"]) if row["has_rewards"] else None
         if value is None:
             skipped[row["policy"]] += 1
-        else:
+            unclear[row["outcome"] or "no outcome"] += 1
+            if missing == "fail":
+                value, row["success"] = 0.0, False
+        if value is not None:
             scenes.setdefault(row["scene"], []).append(dict(row, value=value))
     if skipped:
-        what = "no clear success or failure" if metric == "success" else "no rewards"
-        notes.append(
-            f"{sum(skipped.values())} of {len(rows)} runs have {what} and are left out "
-            f"(most: {skipped.most_common(1)[0][0]}, {skipped.most_common(1)[0][1]})."
-        )
-        if len(skipped) == len(policies) and not any(policies.values()):
+        worst, count = skipped.most_common(1)[0]
+        action = "count as failures" if missing == "fail" else "are left out"
+        if metric == "success":
+            seen = ", ".join(f"'{text}'" for text, _ in unclear.most_common(4)) + ", …" * (len(unclear) > 4)
+            notes.append(
+                f"{sum(skipped.values())} of {len(rows)} runs don't say whether they succeeded and {action}. "
+                f"{worst} has the most, {count}. Their outcomes: {seen}. Name the ones that mean success "
+                "with --success-outcome."
+            )
+        else:
+            notes.append(f"{sum(skipped.values())} of {len(rows)} runs have no rewards and are left out. {worst} has the most, {count}.")
+        if sum(skipped.values()) == len(rows):
             raise ValueError(
-                "No run says whether it succeeded. Use --metric reward, or --success-score to judge by reward"
+                f"No run says whether it succeeded. Their outcomes: {seen}. Name the one that means success with "
+                "--success-outcome, judge by reward with --success-score, or use --metric reward"
                 if metric == "success"
                 else "The recordings have no success outcomes and no rewards, so there is nothing to rank by"
             )
@@ -273,7 +486,17 @@ def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_b
         )
 
     every = OrderedDict.fromkeys(scene for scenes in policies.values() for scene in scenes)
-    shared = [scene for scene in every if all(scene in scenes for scenes in policies.values())]
+    # Tasks keep the order they were found in. Seeds within a task go up.
+    tasks = {name: i for i, name in enumerate(OrderedDict.fromkeys(t for t, _ in every))}
+    ordered = sorted(every, key=lambda scene: (tasks[scene[0]], scene[1]))
+    absent = {name: sum(scene not in scenes for scene in ordered) for name, scenes in policies.items()}
+    if missing == "fail":
+        shared = ordered
+        for name, count in absent.items():
+            if count:
+                notes.append(f"{name} did not run {count} of {len(shared)} scenes. They count as failures.")
+    else:
+        shared = [scene for scene in ordered if all(scene in scenes for scenes in policies.values())]
     fewest = min(policies, key=lambda name: len(policies[name]))
     if not shared:
         raise ValueError(
@@ -281,12 +504,15 @@ def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_b
             f"{fewest} has the fewest, {len(policies[fewest])}. Use --min-scenes to leave out incomplete policies"
         )
     if len(shared) < len(every):
+        gaps = [f"{name} lacks {count}" for name, count in sorted(absent.items(), key=lambda x: -x[1]) if count]
         notes.append(
-            f"Only {len(shared)} of {len(every)} scenes were run by every policy, so the ranking uses those "
-            f"{len(shared)}. {fewest} has the fewest, {len(policies[fewest])}. Use --min-scenes to leave out "
-            "incomplete policies."
+            f"Only {len(shared)} of {len(every)} scenes have a result from every policy, and only those count "
+            f"({', '.join(gaps[:4])}{', …' if len(gaps) > 4 else ''}). If a policy crashed on the rest, this hides its "
+            "failures. "
+            + ("Use --missing fail to count them against it, or " if metric == "success" else "Use ")
+            + "--min-scenes to leave out incomplete policies."
         )
-    repeats = sum(len(policies[name][scene]) > 1 for name in policies for scene in shared)
+    repeats = sum(len(policies[name].get(scene, ())) > 1 for name in policies for scene in shared)
     if repeats:
         notes.append(f"{repeats} results are averages, because the policy ran that scene more than once.")
 
@@ -296,7 +522,7 @@ def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_b
 
     table = []
     for name, scenes in policies.items():
-        results = [fmean(r["value"] for r in scenes[scene]) for scene in shared]
+        results = [fmean([r["value"] for r in scenes.get(scene, ())] or [0.0]) for scene in shared]
         value = fmean(results)
         limits = wilson(value, len(results)) if metric == "success" else mean_range(results)
         table.append({
@@ -306,6 +532,8 @@ def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_b
             "high": limits[1] if limits else None,
             "groups": {g: fmean(results[i] for i in index) for g, index in groups.items()},
             "results": results,
+            "missing": absent[name],
+            "unclear": skipped[name],
         })
     table.sort(key=lambda p: (-p["value"], p["policy"]))
 
@@ -313,23 +541,46 @@ def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_b
     # Splitting the 5% between them keeps it above the line at least 95% of the time.
     leader = table[0]
     cutoff = (1 - CONFIDENCE) / (len(table) - 1)
-    rng = random.Random(0)
     for entry in table:
         entry["p_value"] = None if entry is leader else p_ahead(
-            [a - b for a, b in zip(leader["results"], entry["results"])], rng
+            [a - b for a, b in zip(leader["results"], entry["results"])]
         )
         entry["could_be_best"] = entry is leader or entry["p_value"] > cutoff
     # A survivor can score below a dropped policy when it wins scenes the leader loses.
     table.sort(key=lambda p: not p["could_be_best"])
+    low = min((p for p in table if p["could_be_best"]), key=lambda p: p["value"])
+    above = next((p for p in table if not p["could_be_best"] and p["value"] > low["value"] + _EPS), None)
+    if above:
+        notes.append(
+            f"{low['policy']} scores lower than {above['policy']} but stays above the line, because it wins scenes "
+            f"that {leader['policy']} loses."
+        )
+    kept = [r for name in policies for scene in shared for r in policies[name].get(scene, ())]
+    if len({r["dt"] for r in kept}) > 1:
+        notes.append("The recordings have different timesteps. Check that every policy ran at its intended control rate.")
+    early = sum(r["success"] is True and r["ended_early"] for r in kept)
+    if metric == "success" and early and not wanted:
+        notes.append(
+            f"{early} runs count as successful although the simulator ended them early. If that means a fall, "
+            "add --success-outcome 'Time limit'."
+        )
 
-    return {
+    shown = tie_breakers(
+        table, {name: [scenes.get(s, []) for s in shared] for name, scenes in policies.items()}, metric, columns
+    )
+    summary = {
         "metric": metric,
         "by": by,
+        "columns": shown,
+        "scenes_needed": scenes_needed(
+            [a - b for a, b in zip(table[0]["results"], table[1]["results"])], cutoff
+        ) if table[1]["could_be_best"] else None,
         "scenes": [{"task": t, "seed": s} for t, s in shared],
         "policies": table,
         "compare": _side_by_side(policies[table[0]["policy"]], policies[table[1]["policy"]], shared),
         "notes": notes,
     }
+    return summary
 
 
 # --- Output --------------------------------------------------------------------------
@@ -341,8 +592,20 @@ def _show(value, metric):
     if value is None:
         return "–"
     if metric == "success":
-        return f"{100 * value:.0f}%"
+        # Round halves up, as the page does. Python would show 42.5% as 42%.
+        return f"{math.floor(100 * value + 0.5 + _EPS)}%"
     return f"{value:.0f}" if abs(value) >= 100 else f"{value:.3g}"
+
+
+def _cell(value, unit):
+    if value is None:
+        return "–"
+    if unit == "×":
+        return f"{value:.2f}×"
+    if unit == "%":
+        return f"{value:.0f}%"
+    text = f"{value:.0f}" if abs(value) >= 100 else f"{value:.3g}"
+    return f"{text} {unit}".strip()
 
 
 def terminal(summary):
@@ -350,17 +613,20 @@ def terminal(summary):
     leader = table[0]["policy"]
     n = len(summary["scenes"])
     groups = list(table[0]["groups"])
-    groups = groups if 2 <= len(groups) <= MAX_GROUPS else []
+    split = len(groups)
+    groups = groups if 2 <= split <= MAX_GROUPS else []
     title = "success rate" if metric == "success" else "average total reward"
     lines = [f"{len(table)} policies on the same {n} scene{'s' * (n != 1)}, ranked by {title}", ""]
 
-    header = ["policy", "success" if metric == "success" else "reward", "95% range", *(g[:20] for g in groups)]
+    header = ["policy", "success" if metric == "success" else "reward", "95% range", *(g[:20] for g in groups),
+              *(c["label"].lower() for c in summary["columns"])]
     body = [
         [
             p["policy"],
             _show(p["value"], metric),
             "–" if p["low"] is None else f"{_show(p['low'], metric)} to {_show(p['high'], metric)}",
             *(_show(p["groups"][g], metric) for g in groups),
+            *(_cell(p["columns"][c["key"]], c["unit"]) for c in summary["columns"]),
         ]
         for p in table
     ]
@@ -387,6 +653,16 @@ def terminal(summary):
         lines.append(f"{tied} policies tie for the top score.")
     elif left > 1:
         lines.append(f"{leader} leads partly by luck, so expect it to score a little lower on new seeds.")
+    if summary["scenes_needed"]:
+        lines.append(
+            f"Separating {leader} from {table[1]['policy']} would take at least {summary['scenes_needed']:,} "
+            "scenes in total, as a rough guess."
+        )
+    timed = next((c for c in summary["columns"] if c["key"] == "time"), None)
+    if timed:
+        lines.append(f"Time to success: {timed['note'][0].lower()}{timed['note'][1:]}.")
+    if split > MAX_GROUPS:
+        lines.append(f"{split} groups are too many for columns. Use --csv to see each one, or --task to pick some.")
     if summary["compare"]:
         lines.append(f"\nWatch {table[0]['policy']} and {table[1]['policy']} where they differ:")
         lines.append("  policydiff compare " + " ".join(shlex.quote(p) for p in summary["compare"]))
@@ -426,12 +702,30 @@ def register(cmd):
         help="Count a run as successful when its total reward reaches this value "
         "(used when outcomes don't say Success/No success)",
     )
+    p.add_argument(
+        "--success-outcome", action="append", default=[], metavar="TEXT",
+        help="Count only runs with this exact outcome as successful, such as 'Time limit' when finishing means the "
+        "robot never fell (repeat for more). With --success-score, a run needs both",
+    )
+    p.add_argument(
+        "--missing", choices=("skip", "fail"), default="skip",
+        help="What to do with scenes a policy has no clear result for: skip them for every policy (default), or "
+        "count them as that policy's failures",
+    )
+    p.add_argument(
+        "--strict", action="store_true",
+        help="Exit with code 1 when runs are missing or unclear, or anything else needs a note",
+    )
     p.add_argument("--task", help="Rank only on tasks whose name contains this text")
     p.add_argument(
         "--group", choices=("suite", "task"), default="suite",
         help=f"Show a column per benchmark suite (default) or per task, up to {MAX_GROUPS}",
     )
     p.add_argument("--min-scenes", type=int, default=1, help="Leave out policies with fewer usable scenes")
+    p.add_argument(
+        "--column", action="append", default=[], metavar="[LABEL=]STAT:SIGNAL",
+        help=f"Add a tie-breaker from a recorded signal, such as 'Lowest torso=min:Observation 0'. STAT is {', '.join(STATS)}",
+    )
     p.add_argument("--json", action="store_true", help="Machine-readable output, with every result")
     p.add_argument("--csv", type=Path, help="Write one row per policy and scene")
 
@@ -445,15 +739,20 @@ def run(args):
         task=args.task,
         group_by=args.group,
         min_scenes=args.min_scenes,
+        columns=args.column,
+        success_outcomes=args.success_outcome,
+        missing=args.missing,
     )
     if args.csv:
         write_csv(args.csv, summary)
+    failed = int(args.strict and bool(summary["notes"]))
     if args.json:
         print(json.dumps(summary, indent=2, allow_nan=False))
-        return 0
+    else:
+        print(terminal(summary))
+        if args.csv:
+            print(f"\nWrote {args.csv}")
+    sys.stdout.flush()
     for note in summary["notes"]:
         print(f"note: {note}", file=sys.stderr)
-    print(terminal(summary))
-    if args.csv:
-        print(f"\nWrote {args.csv}")
-    return 0
+    return failed

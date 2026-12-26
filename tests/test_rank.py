@@ -3,6 +3,7 @@ import csv
 import gzip
 import io
 import json
+import math
 import random
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 from policydiff.artifacts import paired
 from policydiff.cli import main as cli_main
-from policydiff.rank import mean_range, p_ahead, rank, terminal, wilson
+from policydiff.rank import mean_range, p_ahead, parse_column, rank, scenes_needed, terminal, wilson
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -181,7 +182,8 @@ class Ranking(Case):
         self.write("b.json", [episode(i, solved(True)) for i in range(3)] + [episode(3, run("Policy", "Terminated"))])
         summary = rank([self.root])
         self.assertEqual(len(summary["scenes"]), 3)
-        self.assertIn("1 of 8 runs have no clear success or failure", summary["notes"][0])
+        self.assertIn("1 of 8 runs don't say whether they succeeded and are left out", summary["notes"][0])
+        self.assertIn("'Terminated'", summary["notes"][0])
 
     def test_repeats_are_averaged(self):
         self.write("a/try-1.json", [episode(0, solved(True)), episode(1, solved(True))])
@@ -259,6 +261,156 @@ class Policies(Case):
     def test_bundled_demo(self):
         summary = rank([ROOT / "policydiff" / "episodes.json"])
         self.assertEqual(self.names(summary), ["TD3", "SAC"])
+
+
+class Trust(Case):
+    """Cases where a clean-looking ranking would hide something."""
+
+    def crashes(self):
+        # Every policy fails scenes 6 to 9, but b crashes there and says nothing useful.
+        self.policy("a", [True] * 6 + [False] * 4)
+        self.write("b.json", [
+            episode(i, solved(True) if i < 6 else run("Policy", "Crashed: out of memory")) for i in range(10)
+        ])
+        self.policy("c", [True] * 5 + [False] * 5)
+
+    def test_hidden_failures_are_called_out(self):
+        self.crashes()
+        summary = rank([self.root])
+        self.assertEqual(summary["policies"][0]["value"], 1.0)
+        self.assertIn("'Crashed: out of memory'", summary["notes"][0])
+        self.assertIn("this hides its failures", summary["notes"][1])
+        self.assertIn("b lacks 4", summary["notes"][1])
+        by_name = {p["policy"]: p for p in summary["policies"]}
+        self.assertEqual((by_name["b"]["missing"], by_name["b"]["unclear"]), (4, 4))
+
+    def test_missing_results_can_count_as_failures(self):
+        self.crashes()
+        summary = rank([self.root], missing="fail")
+        self.assertEqual(len(summary["scenes"]), 10)
+        self.assertEqual({p["policy"]: p["value"] for p in summary["policies"]}, {"a": 0.6, "b": 0.6, "c": 0.5})
+        self.write("d.json", [episode(0, solved(True))])
+        summary = rank([self.root], missing="fail")
+        self.assertEqual(summary["policies"][-1]["value"], 0.1)
+        self.assertTrue(any("d did not run 9 of 10 scenes" in note for note in summary["notes"]))
+        with self.assertRaisesRegex(ValueError, "--missing fail"):
+            rank([self.root], missing="fail", metric="reward")
+
+    def test_strict_fails_when_something_needs_a_note(self):
+        self.crashes()
+        self.assertEqual(self.cli(self.root)[0], 0)
+        code, out, err = self.cli(self.root, "--strict", "--json")
+        self.assertEqual(code, 1)
+        self.assertEqual(len(json.loads(out)["notes"]), 2)
+        self.assertIn("note: ", err)
+
+    def test_success_outcome_replaces_the_usual_wording(self):
+        for name, falls in (("steady", 0), ("fast", 3)):
+            self.write(f"{name}.json", [
+                episode(i, run("Policy", "Terminated" if i < falls else "Time limit", 100.0)) for i in range(8)
+            ])
+        loose = rank([self.root], success_score=50)
+        self.assertEqual([p["value"] for p in loose["policies"]], [1.0, 1.0])
+        self.assertIn("3 runs count as successful although the simulator ended them early", loose["notes"][0])
+        strict = rank([self.root], success_score=50, success_outcomes=["time limit"])
+        self.assertEqual([(p["policy"], p["value"]) for p in strict["policies"]], [("steady", 1.0), ("fast", 0.625)])
+        self.assertEqual(strict["notes"], [])
+        self.write("steady.json", [episode(i, run("Policy", "Success at step 9", 100.0)) for i in range(8)])
+        noted = rank([self.root], success_outcomes=["Time limit"])
+        self.assertIn("8 runs count as failures although their outcome reads like a success", noted["notes"][0])
+        self.assertEqual(rank([self.root], success_score=500, success_outcomes=["Time limit"])["policies"][0]["value"], 0)
+
+    def test_a_low_scorer_above_the_line_is_explained(self):
+        # d never beats the leader. s scores less, but wins scenes that the leader loses.
+        self.policy("l", [True] * 22 + [False] * 8)
+        self.policy("d", [True] * 13 + [False] * 17)
+        self.policy("s", [True] * 4 + [False] * 18 + [True] * 8)
+        summary = rank([self.root])
+        self.assertEqual([(p["policy"], p["could_be_best"]) for p in summary["policies"]], [("l", True), ("s", True), ("d", False)])
+        self.assertTrue(any("s scores lower than d but stays above the line" in n for n in summary["notes"]))
+
+    def test_an_extra_policy_does_not_move_a_p_value(self):
+        rng = random.Random(3)
+        for name in "ab":
+            self.write(f"{name}.json", [episode(i, run("P", score=rng.gauss(name == "a", 1))) for i in range(20)])
+        before = rank([self.root])["policies"][1]["p_value"]
+        self.write("c.json", [episode(i, run("P", score=-5.0 - i)) for i in range(20)])
+        self.assertEqual(rank([self.root])["policies"][1]["p_value"], before)
+
+    def test_halves_round_up(self):
+        self.policy("a", [True] * 17 + [False] * 23)
+        self.policy("b", [False] * 40)
+        self.assertIn(" 43% ", terminal(rank([self.root])))
+
+
+class TieBreakers(Case):
+    def motion(self, name, seed, x=lambda k: (0.0, 0.0), n=40, **kwargs):
+        frames = [[0.0, float(k), *x(k), None] for k in range(n)]
+        data = {"name": name, "source": "Simulation", "outcome": "Success at step 30", "score": 0.0,
+                "has_rewards": False, "frames": frames, **kwargs}
+        self.write(f"{name}/{seed}.json", [
+            {"format": 1, "task": "Pick", "seed": seed, "dt": 0.1, "signals": [["x"], ["arm", "wrist"]], "runs": [data]}
+        ])
+
+    def columns(self, **kwargs):
+        summary = rank([self.root], **kwargs)
+        return summary, {c["key"]: c for c in summary["columns"]}, {p["policy"]: p["columns"] for p in summary["policies"]}
+
+    def test_every_action_channel_counts(self):
+        # The arm swings far and slowly, the wrist trembles a little. Neither may drown the other.
+        for seed in range(8):
+            for name, swing, shake in (("base", 1, 1), ("swings", 4, 1), ("trembles", 1, 4)):
+                self.motion(name, seed, lambda k: (10 * math.sin(swing * k / 10), 0.01 * shake * (-1) ** k))
+        _, columns, values = self.columns()
+        self.assertEqual(values["base"]["jerk"], 1.0)
+        self.assertGreater(values["swings"]["jerk"], 2)
+        self.assertGreater(values["trembles"]["jerk"], 2)
+        self.assertEqual(columns["jerk"]["best"], "base")
+
+    def test_a_motionless_leader_keeps_the_action_columns(self):
+        for seed in range(8):
+            self.motion("still", seed, lambda k: (1.0, 1.0))
+            self.motion("shaky", seed, lambda k: ((-1.0) ** k, 0.0), outcome="No success")
+        _, columns, values = self.columns()
+        self.assertIn("the average policy", columns["jerk"]["note"])
+        self.assertEqual((values["still"]["jerk"], values["shaky"]["jerk"]), (0, 2))
+
+    def test_time_uses_scenes_that_every_contender_solved(self):
+        for seed in range(4):
+            self.motion("steady", seed, outcome="Success at step 30")
+            self.motion("easy-only", seed, outcome="Success at step 10" if seed < 2 else "No success")
+        _, columns, values = self.columns()
+        self.assertEqual({k: round(v["time"], 6) for k, v in values.items()}, {"steady": 3.0, "easy-only": 1.0})
+        self.assertIn("the 2 scenes", columns["time"]["note"])
+
+    def test_best_needs_more_than_luck(self):
+        rng = random.Random(1)
+        for i in range(12):
+            for name, reward in (("a", 10 + rng.gauss(0, 1)), ("b", 10 + rng.gauss(0, 1))):
+                self.write(f"{name}/{i}.json", [episode(i, run(name, "Success", reward))])
+        _, columns, _ = self.columns()
+        self.assertIsNone(columns["reward"]["best"])
+        for i in range(12):
+            self.write(f"a/{i}.json", [episode(i, run("a", "Success", 20.0 + i))])
+        self.assertEqual(self.columns()[1]["reward"]["best"], "a")
+
+    def test_custom_columns(self):
+        self.motion("a", 0, lambda k: (float(k), 0.0))
+        self.motion("b", 0, lambda k: (1.0, 0.0))
+        summary, _, values = self.columns(columns=["Swing=travel:arm", "max:arm"])
+        self.assertEqual(values["a"]["custom:Swing"], 39)
+        self.assertEqual(values["b"]["custom:max:arm"], 1)
+        self.assertIn("swing", terminal(summary))
+        self.assertEqual(parse_column("min:q=1"), ("min:q=1", "min", "q=1"))
+        with self.assertRaisesRegex(ValueError, "No recording has a signal named 'leg'"):
+            rank([self.root], columns=["min:leg"])
+        with self.assertRaisesRegex(ValueError, "--column expects"):
+            rank([self.root], columns=["median:arm"])
+
+    def test_scenes_needed(self):
+        self.assertIsNone(scenes_needed([0.0] * 9, 0.05))
+        # A gap of half a standard deviation at 5% and 80% power needs about 25 scenes.
+        self.assertAlmostEqual(scenes_needed([1.5, -0.5] * 3, 0.05), 30, delta=3)
 
 
 class NextStep(Case):

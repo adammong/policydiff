@@ -54,20 +54,17 @@ policydiff rank runs/
 ```text
 20 policies on the same 50 scenes, ranked by success rate
 
-policy           success    95% range
-base-200k           100%  93% to 100%
-base-400k           100%  93% to 100%
-base-500k           100%  93% to 100%
-entropy-200k         98%  90% to 100%
+policy           success    95% range  reward  ended early  action change
+base-200k           100%  93% to 100%    3009           0%          1.00×
+base-400k           100%  93% to 100%    3288           0%          1.03×
+base-500k           100%  93% to 100%    3329           0%          2.59×
 --- clearly worse than base-200k ---
-entropy-400k         62%   48% to 74%
+entropy-200k         70%   56% to 81%    3208          30%          2.16×
+entropy-300k         34%   22% to 48%    2483          66%          3.16×
 ...
-
-Any of the top 4 could still be the best. Run those on more scenes to separate them.
-3 policies tie for the top score.
 ```
 
-This is a real run of 20 Hopper checkpoints, shortened, where success means a total reward of 2,000 (`--success-score 2000`). It ranks by total reward when recordings don't say whether they succeeded. See [the guide](docs/comparison.md#pick-the-best-of-many-policies) for how the line is drawn.
+This is a real run of 20 Hopper checkpoints, shortened. Success here means a total reward of 2,000 without falling (`--success-score 2000 --success-outcome "Time limit"`). It ranks by total reward when recordings don't say whether they succeeded. See [the guide](docs/comparison.md#pick-the-best-of-many-policies) for how the line is drawn.
 
 ## Compare the models
 
