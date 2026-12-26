@@ -31,11 +31,11 @@ PolicyDiff publishes releases to TestPyPI, PyPI, and GitHub Releases via `.githu
 
 ### One-time maintainer setup
 
-1. Resolve issue `#26` (choose and add a license) before cutting the first PyPI release.
+1. Resolve issue [#26](https://github.com/adammong/policydiff/issues/26) (choose and add a license) before cutting the first PyPI release.
 2. Add pending Trusted Publishers for `adammong/policydiff` and workflow `release.yml`:
    - On `pypi.org`: environment name `pypi`.
    - On `test.pypi.org`: environment name `testpypi`.
-3. Create matching `testpypi` and `pypi` environments in the repository's GitHub Actions settings (optionally adding required reviewers to `pypi` for manual approval before production publishing).
+3. Create matching `testpypi` and `pypi` environments in the repository's GitHub Actions settings, and restrict both environments' deployment branches and tags to the `v*` tag pattern (optionally adding required reviewers to `pypi` for manual approval before production publishing).
 
 ### Cutting a release
 
@@ -44,6 +44,7 @@ PolicyDiff publishes releases to TestPyPI, PyPI, and GitHub Releases via `.githu
 3. Create and push a matching `v`-prefixed tag:
 
    ```bash
+   git checkout main && git pull
    git tag vX.Y.Z
    git push origin vX.Y.Z
    ```
@@ -54,5 +55,7 @@ PolicyDiff publishes releases to TestPyPI, PyPI, and GitHub Releases via `.githu
    - Publishes `dist/*` to TestPyPI (`testpypi` environment).
    - Publishes `dist/*` to PyPI (`pypi` environment).
    - Creates (or updates with `--clobber`) a GitHub Release with `dist/*` attached, marking PEP 440 prerelease and dev versions (e.g. `a`, `b`, `rc`, `.dev`) as prereleases.
+
+If a job after TestPyPI fails, use **Re-run failed jobs** (not **Re-run all jobs**) so TestPyPI does not reject an already-uploaded filename.
 
 Because the GitHub Release is created with `GITHUB_TOKEN`, it will not automatically trigger `.github/workflows/pages.yml`. Dispatch the **Pages** workflow manually if you want to redeploy the hosted site after a release.

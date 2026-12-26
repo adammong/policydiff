@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import textwrap
 import unittest
 import warnings
 from pathlib import Path
@@ -5955,8 +5956,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
         marker = "python - <<'EOF'"
         start = text.index(marker) + len(marker)
         end = text.index('\n          EOF', start)
-        import textwrap
-
         return textwrap.dedent(text[start:end].lstrip('\n'))
 
     def test_release_workflow_unconditional_contract(self):
@@ -6009,7 +6008,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
         run_blocks = self._extract_run_blocks(text)
         self.assertGreaterEqual(len(run_blocks), 5)
         for block in run_blocks:
-            self.assertNotIn('${{ github.ref_name }}', block)
             self.assertNotIn('${{', block)
 
         smoke_start = ci_text.index('      - name: Smoke-test the CLI\n')
@@ -6051,6 +6049,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertEqual(build['runs-on'], 'ubuntu-latest')
         self.assertEqual(build['timeout-minutes'], 15)
         self.assertEqual(build['permissions'], {'contents': 'read'})
+
+        checkout_steps = [
+            s for s in build['steps'] if s.get('uses') == 'actions/checkout@v4'
+        ]
+        self.assertEqual(len(checkout_steps), 1)
+        self.assertEqual(checkout_steps[0].get('with'), {'persist-credentials': False})
 
         upload_steps = [
             s for s in build['steps'] if s.get('uses') == 'actions/upload-artifact@v4'
@@ -6206,6 +6210,20 @@ class ReleaseWorkflowTests(unittest.TestCase):
             )
             self.assertEqual(prerelease_ok.returncode, 0, prerelease_ok.stderr)
 
+            (Path(tmp) / 'pyproject.toml').write_text(
+                '[project]\nname = "policydiff"\nversion = "1.2.3+local"\n',
+                encoding='utf-8',
+            )
+            local_rejected = subprocess.run(
+                [sys.executable, '-c', script],
+                cwd=tmp,
+                env={**env_base, 'TAG_NAME': 'v1.2.3+local'},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(local_rejected.returncode, 0)
+            self.assertIn('local version', local_rejected.stderr)
+
     def test_release_documentation_in_development_guide(self):
         doc = self.DEVELOPMENT_DOC.read_text(encoding='utf-8')
         self.assertIn('## Releasing', doc)
@@ -6216,9 +6234,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
             'test.pypi.org',
             'testpypi',
             'pypi',
-            '#26',
+            'https://github.com/adammong/policydiff/issues/26',
             'pyproject.toml',
+            'git checkout main && git pull',
             'git tag vX.Y.Z',
+            'Re-run failed jobs',
             'GITHUB_TOKEN',
             'pages.yml',
         ):

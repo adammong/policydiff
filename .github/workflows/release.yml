@@ -24,6 +24,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -46,6 +48,13 @@ jobs:
               version = tomllib.load(f)["project"]["version"]
 
           tag_version = tag[1:]
+          if "+" in tag_version:
+              print(
+                  f"Error: release tag '{tag}' contains a local version identifier ('+'), "
+                  "which cannot be uploaded to PyPI",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
           if tag_version != version:
               print(
                   f"Error: release tag '{tag}' (version '{tag_version}') does not match "
@@ -82,7 +91,7 @@ jobs:
           test -s /tmp/compare.html
           /tmp/wheel-env/bin/policydiff export /tmp/demo.html
           /tmp/wheel-env/bin/policydiff export /tmp/arm.html --arm
-          /tmp/wheel-env/bin/policydiff test "$GITHUB_WORKSPACE/examples/suite.json" || [ $? -eq 1 ]
+          /tmp/wheel-env/bin/policydiff test "$GITHUB_WORKSPACE/examples/suite.json" --demo || [ $? -eq 1 ]
           test -s /tmp/demo.html && test -s /tmp/arm.html
       - uses: actions/upload-artifact@v4
         with:
@@ -160,6 +169,9 @@ jobs:
           fi
           if gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            if [ "${#release_flags[@]}" -gt 0 ]; then
+              gh release edit "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --prerelease
+            fi
           else
             gh release create "$TAG_NAME" "${files[@]}" \
               --repo "$GITHUB_REPOSITORY" \
