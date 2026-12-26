@@ -11,6 +11,7 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
 import random
 import shlex
 import sys
@@ -143,36 +144,52 @@ def _load(path):
     return episodes
 
 
-def collect(inputs, by=None, columns=()):
-    """Read every run once and keep only what ranking needs, so video never piles up."""
+def _read_file(path, columns):
+    """Every run in one file, reduced to what ranking needs, so video never piles up."""
+    episodes = _load(path)
+    if episodes is None:
+        return []
+    # Two files can open side by side only when all of this matches.
+    shape = frozenset((ep.get("task"), ep["seed"], ep["dt"], json.dumps(ep.get("signals"))) for ep in episodes)
+    return [
+        {
+            **_measure(ep, run, columns),
+            "episode": index,
+            "run": side,
+            "run_name": run.get("name") or "",
+            "paired": len(ep["runs"]) > 1,
+            "scene": (ep.get("task"), ep["seed"]),
+            "outcome": run.get("outcome"),
+            "score": run["score"],
+            "has_rewards": ep.get("has_rewards") is not False and run.get("has_rewards") is not False,
+            "file": path,
+            "shape": shape,
+        }
+        for index, ep in enumerate(episodes)
+        for side, run in enumerate(ep["runs"])
+    ]
+
+
+def _read_files(paths, columns, jobs):
+    """Read files in order. Large sets use several processes, since reading is mostly parsing."""
+    jobs = min(jobs, len(paths) // 16)
+    if jobs < 2:
+        return [_read_file(path, columns) for path in paths]
+    from concurrent.futures import ProcessPoolExecutor
+
+    with ProcessPoolExecutor(jobs) as pool:
+        return list(pool.map(_read_file, paths, [columns] * len(paths), chunksize=4))
+
+
+def collect(inputs, by=None, columns=(), jobs=1):
+    """Read every run once and work out which policy each one belongs to."""
+    located = locate(inputs)
+    found = iter(_read_files([path for _, files in located for path in files], columns, jobs))
     rows, notes = [], []
-    for label, files in locate(inputs):
-        before = len(rows)
-        for path in files:
-            episodes = _load(path)
-            if episodes is None:
-                continue
-            # Two files can open side by side only when all of this matches.
-            shape = frozenset(
-                (ep.get("task"), ep["seed"], ep["dt"], json.dumps(ep.get("signals"))) for ep in episodes
-            )
-            for index, ep in enumerate(episodes):
-                for side, run in enumerate(ep["runs"]):
-                    rows.append({
-                        **_measure(ep, run, columns),
-                        "episode": index,
-                        "run": side,
-                        "location": label,
-                        "run_name": run.get("name") or "",
-                        "paired": len(ep["runs"]) > 1,
-                        "scene": (ep.get("task"), ep["seed"]),
-                        "outcome": run.get("outcome"),
-                        "score": run["score"],
-                        "has_rewards": ep.get("has_rewards") is not False and run.get("has_rewards") is not False,
-                        "file": path,
-                        "shape": shape,
-                    })
-        if len(rows) == before:
+    for label, files in located:
+        mine = [{**row, "location": label} for _ in files for row in next(found)]
+        rows += mine
+        if not mine:
             notes.append(f"{label} has no recordings, so it is not ranked.")
     if not rows:
         raise ValueError("No recordings found")
@@ -405,10 +422,11 @@ def _side_by_side(first, second, scenes):
 
 
 def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_by="suite", min_scenes=1,
-         columns=(), success_outcomes=(), missing="skip", detail=False):
+         columns=(), success_outcomes=(), missing="skip", detail=False, jobs=1):
     """Rank policies on the scenes they all ran. Returns a JSON-ready summary.
 
-    `detail` adds every run behind the ranking under "runs", for the viewer.
+    `detail` adds every run behind the ranking under "runs", for the viewer. `jobs` is how
+    many processes may read files; a script that sets it needs an `if __name__` guard.
     """
     columns = [parse_column(c) for c in columns]
     if metric == "reward" and success_score is not None:
@@ -416,7 +434,7 @@ def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_b
     if metric == "reward" and success_outcomes:
         raise ValueError("--success-outcome needs --metric success")
     wanted = {str(o).strip().lower() for o in success_outcomes}
-    rows, notes, by = collect(inputs, by, columns)
+    rows, notes, by = collect(inputs, by, columns, jobs)
     if task:
         rows = [r for r in rows if task.lower() in str(r["scene"][0] or "").lower()]
         if not rows:
@@ -756,6 +774,7 @@ def run(args):
         success_outcomes=args.success_outcome,
         missing=args.missing,
         detail=args.open or bool(args.html),
+        jobs=os.cpu_count() or 1,
     )
     runs = summary.pop("runs", None)
     if args.csv:

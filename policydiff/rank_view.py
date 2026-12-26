@@ -13,6 +13,7 @@ import hashlib
 import json
 import re
 import webbrowser
+from collections import Counter
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -127,8 +128,12 @@ class Board:
                 pstdev([r["score"] for r in ran] or [0.0]),
             )
 
-        order = sorted(range(len(self.summary["scenes"])), key=spread, reverse=True)
-        for i in order[:SAVED_SCENES]:
+        # Take one scene from each task before a second from any, so one task can't fill the page.
+        scenes, nth, turns = self.summary["scenes"], Counter(), []
+        for i in sorted(range(len(scenes)), key=spread, reverse=True):
+            turns.append((not spread(i)[0], nth[scenes[i]["task"]], i))
+            nth[scenes[i]["task"]] += 1
+        for *_, i in sorted(turns, key=lambda turn: turn[:2])[:SAVED_SCENES]:
             yield [self.grid[name][i] for name in names if self.grid[name][i] is not None]
 
     def save(self, path):

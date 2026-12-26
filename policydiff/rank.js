@@ -434,6 +434,7 @@
     for (const r of loaded) {
       if (r.run.success_seconds !== null) moments.push({ at: r.run.success_seconds, text: 'Success', run: r });
       else if (r.run.ended_early) moments.push({ at: lengthOf(r), text: 'Ends early', run: r });
+      else if (r.run.success) moments.push({ at: lengthOf(r), text: 'Ends in success', run: r });
       else if (r.run.success === false) moments.push({ at: lengthOf(r), text: 'Fails', run: r });
     }
     moments.sort((a, b) => a.at - b.at);

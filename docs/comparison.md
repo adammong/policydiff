@@ -147,6 +147,20 @@ One recording file per policy works too, and so does listing paths: `policydiff 
 - **Tasks.** `--task pick` ranks on matching tasks only. Up to six suites get a column each, or use `--group task` for a column per task.
 - **Output.** `--csv` writes one row per policy and scene. `--json` adds every result and range. The last line of the normal output is a command that opens the top two policies where they differ most.
 
+### Rank LeRobot recordings
+
+Save each evaluation episode as one file per policy and scene. Dataset folders and Hugging Face repo IDs both work, and a `next.success` column becomes the outcome.
+
+```python
+from policydiff import save_run
+from policydiff.adapters import lerobot
+
+run, dt = lerobot("user/eval_act", episode=3, name="act", dt=0.1)  # 10 Hz is enough to rank and watch
+save_run("runs/act/3.json.gz", run, dt=dt, seed=3, task="Tea bag")
+```
+
+`seed` must name the same starting scene for every policy, so use the dataset's own scene ID when episodes were run in a different order. If success is stored somewhere else, such as an `eval/success` column in the episode metadata, pass it as `save_run(..., outcome="Success")` or `outcome="Failure"`. Add `decode_video=True` for camera frames. To rank on other columns, such as joint positions, pass `mapping=FieldMapping(state=["joint_state"], action=["joint_action"])`.
+
 ### Watch the front-runners
 
 ```bash
@@ -157,7 +171,7 @@ policydiff rank runs/ --html ranking.html
 `--open` shows the ranking in a browser. Tick up to four policies to replay them on the same scene, overlaid or side by side. Next to the replay is a list of the scenes where the ticked policies differ most: one fails where others succeed, one falls, or one is slower. Click a scene to play it, or list only the scenes where one policy fails. With several tasks, a table shows how each ticked policy does on each task, and clicking a task narrows the list to it.
 
 - **What you see** depends on the recordings. A 3D robot needs a recorded model and poses (`attach_model=True` above, or the same option in the [simulator recorders](integrations.md)). Otherwise the page shows camera frames side by side, or only the signals.
-- **`--html`** saves the page as one offline file to share. It holds the whole ranking, and the runs of up to six front-runners on the eight scenes where they differ most.
+- **`--html`** saves the page as one offline file to share. It holds the whole ranking, and the runs of up to six front-runners on eight scenes where they differ most, taken from as many tasks as possible.
 - With two policies ticked, **Compare these two in detail** opens the full two-policy viewer (`--open` only).
 
 ### Tie-breakers

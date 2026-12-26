@@ -10,6 +10,7 @@ import re
 import tempfile
 import threading
 import unittest
+from collections import Counter
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -107,6 +108,12 @@ class Statistics(unittest.TestCase):
 
 
 class Ranking(Case):
+    def test_reading_in_parallel_gives_the_same_ranking(self):
+        for name, wins in (("a", 30), ("b", 12)):
+            for seed in range(40):
+                self.write(f"{name}/{seed}.json", [episode(seed, solved(seed < wins))])
+        self.assertEqual(rank([self.root], jobs=4, detail=True), rank([self.root], detail=True))
+
     def test_ranks_and_draws_the_line(self):
         self.policy("good", [True] * 18 + [False] * 2)
         self.policy("close", [True] * 16 + [False] * 4)
@@ -488,6 +495,16 @@ class Page(Case):
         self.assertIn("ranking.html", err)
         self.assertTrue(page.exists())
         self.assertEqual(self.cli(self.root, "--json", "--open")[0], 2)
+
+    def test_a_saved_page_covers_several_tasks(self):
+        for name, ok in (("a", True), ("b", False)):
+            for task in ("one", "two", "three"):
+                for seed in range(10):
+                    self.write(f"{name}/{task}-{seed}.json", [episode(seed, solved(ok), task=task)])
+        summary = rank([self.root], detail=True)
+        board = Board(summary, summary.pop("runs"))
+        kept = Counter(summary["scenes"][board.grid["a"].index(scene[0])]["task"] for scene in board._worth_saving())
+        self.assertEqual(sorted(kept.values()), [2, 3, 3])
 
 
 class NextStep(Case):
