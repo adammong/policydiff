@@ -41,6 +41,8 @@ policydiff compare benchmarks/runs/libero-flips.json
 
 `scan` prints per-suite success rates and how many episodes only A or only B solved. For each flip it lists the winner's success time, the first state signal where the runs diverge for at least 0.2 s, and the first gripper switch in each run. `--group task` summarizes per task and `--group dir` per output directory. `--extract` writes only the flip episodes to one file for the viewer, and `--csv` writes one row per episode for further analysis.
 
+To compare more than two policies, sweep each new policy against the same baseline with the same suites and seeds, give each its own entry in `names`, then run `policydiff rank` on the folder that holds all the output. See [Pick the best of many policies](../docs/comparison.md#pick-the-best-of-many-policies).
+
 Before calling a flip a real policy difference, rerun it. Both checkpoints sample actions, so a single flip can be noise. A task with flips at many seeds, or flips all in one direction, points to something systematic. Check the first divergence on those episodes to see where the losing policy goes wrong.
 
 ## Next benchmarks

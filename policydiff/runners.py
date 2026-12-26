@@ -292,6 +292,7 @@ def _rollout_gym(
     steps: int = 1000,
     *,
     capture_obs: bool = False,
+    before_step: Any = None,
 ) -> tuple[Run, str, list[Any]]:
     runner = as_runner(policy)
     run = Run(name)
@@ -305,6 +306,8 @@ def _rollout_gym(
         obs_vals = _to_float_list(obs)
         action = runner.predict(obs)
         act_vals = _to_float_list(action)
+        if before_step:
+            before_step()
         nxt, reward, done, truncated, _ = env.step(action)
         run.log(
             {f"Observation {i}": x for i, x in enumerate(obs_vals)},
