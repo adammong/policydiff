@@ -27,6 +27,14 @@ Choose Hopper seed 42 and select torso height. **First divergence** finds the su
 
 Both policies placed the cube in the basket. In these [independent trials](walkthrough/so101/SOURCES.md), the first gripper close occurred at 5.57 s for π0.5 and 8.33 s for SmolVLA.
 
+### Five models, one scene
+
+[![GR00T N1.7, Cosmos3 Edge, MolmoAct2, X-VLA and SmolVLA overlaid on the same moka pot task](walkthrough/libero-10/preview.jpg)](https://raw.githubusercontent.com/adammong/policydiff/main/walkthrough/libero-10/five-policies.mp4)
+
+[Watch the overlay (15 s)](https://raw.githubusercontent.com/adammong/policydiff/main/walkthrough/libero-10/five-policies.mp4) · [Results and method](walkthrough/libero-10/README.md)
+
+Over 30 simulated LIBERO-10 episodes each, Cosmos3 Edge solved 30, GR00T N1.7 and X-VLA 28, MolmoAct2 25 and SmolVLA 20. That is too few to rank the top four.
+
 ## Compare your recordings
 
 Use two single-run files with matching tasks and seeds, or one [paired recording](docs/format.md). The first run is the baseline.
