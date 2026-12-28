@@ -28,7 +28,7 @@ In the classic viewer (`policydiff serve`), choose **Import**, drop a `.json` or
 
 ## Milestones
 
-When policies behave differently, compare task milestones instead of poses. The **Milestones** panel under the playback bar detects switches in a two-level signal, by default the first signal whose name contains grip, claw or finger. Events are named by direction: for gripper signals a drop is **Close** and a rise is **Open**, assuming lower values are more closed as on SO-100/101 arms; other signals use Fall and Rise. Runs may start with the gripper open or closed. Thresholds use hysteresis around the midpoint of both runs' 5th to 95th percentile range, and a switch must last 0.3 s, so brief chatter is ignored. Pick any other state or action signal from the panel's menu.
+When policies behave differently, compare task milestones instead of poses. The **Milestones** panel under the playback bar detects switches in a two-level signal, by default the first signal whose name contains grip, claw or finger. Events are named by direction: for gripper signals a drop is **Close** and a rise is **Open**, assuming lower values are more closed as on SO-100/101 arms; other signals use Fall and Rise. Runs may start with the gripper open or closed. Thresholds use hysteresis around the midpoint of both runs' 5th to 95th percentile range, and a switch must last 0.3 s, so brief chatter is ignored. Gripper signals also switch when they move a quarter of that range from their most open or closed value, so a grasp on a wide object counts even if the gripper stays over half open. Pick any other state or action signal from the panel's menu.
 
 Each run's events appear on its own lane, positioned when that run reached them; click one to jump there. Events pair in order by direction, skipping an unmatched leading event such as one run opening a closed gripper before the other's first close. Extra events, such as re-grasps, and events one run never reaches are listed rather than forced into a match. The table gives each run's time per segment from motion start to the first milestone, between milestones and to the end. **Sync: milestones** plays both runs in real time between matched events, and the run that arrives first waits, shown as "Waiting at Close 1" on its panel.
 
@@ -37,7 +37,7 @@ policydiff diff pair.json --milestones
 policydiff diff pair.json --milestone-signal action:gripper --json
 ```
 
-The CLI reports the same events and segment timings. Milestones describe when a signal switched, not whether the grasp succeeded: a gripper that closes on nothing still counts. A gripper that holds an object part-way closed can sit near the threshold, so check the lanes against the camera when timings look off. Start with short clips since images are embedded in JSON.
+The CLI reports the same events and segment timings. Milestones describe when a signal switched, not whether the grasp succeeded: a gripper that closes on nothing still counts. Contact that pushes a finger in by a quarter of the range counts too, and a grip on something wider than about three quarters of the opening can be missed, so check the lanes against the camera when timings look off. Start with short clips since images are embedded in JSON.
 
 Writing recordings from another language or custom logger? See the [recording format specification](format.md) and its [JSON Schema](format.schema.json) (with conformance fixtures under `tests/fixtures/format/`).
 

@@ -109,10 +109,15 @@ def main():
     policy, env_pre, env_post, pre, post = vla._load(path, env_cfg, envs, vla._device("auto"), spec.get("rename"))
     print(f"{spec['name']} loaded in {time.time()-t0:.0f}s, mujoco {mujoco.__version__}, "
           f"on {policy.config.device}", flush=True)
+    resets = dict.fromkeys((t for t, _ in todo), 0)
     for t, k in todo:
         env = envs[a.suite][t]
-        env._build()
-        env._envs[0].unwrapped.init_state_id = k  # LeRobot 0.7.1 hides this, so vla._pin has no effect
+        while resets[t] < k:  # LIBERO places fixtures by how often it was reset, so count skipped episodes too
+            env.reset(seed=[k])
+            resets[t] += 1
+        resets[t] += 1
+        if not vla._pin(env, k):
+            sys.exit("Cannot set the initial state with this LeRobot version")
         qpos, eef, actions, tick = [], [], [], []
 
         def capture(e):

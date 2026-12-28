@@ -46,6 +46,25 @@ class DetectTest(unittest.TestCase):
         (events,) = detect([gripper([10, 30], 50)], DT, "valve")
         self.assertEqual([e["label"] for e in events], ["Fall 1", "Rise 1"])
 
+    def test_grasp_on_a_wide_object_counts(self):
+        # Holds a 58 mm object in an 80 mm gripper, then closes fully on nothing.
+        grip = [0.08] * 20 + [0.058] * 30 + [0.08] * 20 + [0.0] * 20
+        (events,) = detect([grip], DT, "Gripper opening (m)")
+        self.assertEqual([(e["label"], e["row"]) for e in events], [("Close 1", 20), ("Open 1", 50), ("Close 2", 70)])
+        # Other signals keep the midpoint rule.
+        (events,) = detect([grip], DT, "valve")
+        self.assertEqual([(e["label"], e["row"]) for e in events], [("Fall 1", 70)])
+
+    def test_slow_close_keeps_midpoint_time(self):
+        grip = [1.0] * 20 + [1 - i / 10 for i in range(1, 10)] + [0.0] * 30
+        (events,) = detect([grip], DT, "gripper")
+        self.assertEqual([(e["label"], e["row"]) for e in events], [("Close 1", 26)])
+
+    def test_object_slipping_out_later_does_not_move_the_grasp(self):
+        grip = [1.0] * 20 + [0.7] * 30 + [0.0] * 20
+        (events,) = detect([grip], DT, "gripper")
+        self.assertEqual([(e["label"], e["row"]) for e in events], [("Close 1", 20)])
+
     def test_flat_signal_has_no_events(self):
         self.assertEqual(detect([[1.0] * 20, [1.0] * 20], DT, "gripper"), [[], []])
 
@@ -364,6 +383,13 @@ console.log(JSON.stringify(results));
             dt=DT,
         )
 
+        # Case 7: a grasp on a wide object, and a slow close.
+        ep_partial = episode(
+            make_run("A", [80.0] * 20 + [58.0] * 30 + [80.0] * 20 + [0.0] * 20),
+            make_run("B", [80.0] * 20 + [80.0 - 8 * i for i in range(1, 10)] + [0.0] * 30),
+            dt=DT,
+        )
+
         cases = [
             ("chatter_012", ep_chatter),
             ("held_012", ep_held),
@@ -371,6 +397,7 @@ console.log(JSON.stringify(results));
             ("pre_motion", ep_pre_motion),
             ("coincident", ep_coincident),
             ("normal", ep_normal),
+            ("partial", ep_partial),
         ]
         payload = [
             {"ep": ep, "col": resolve_signal(ep)[2]}

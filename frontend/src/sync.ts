@@ -32,6 +32,8 @@ export type Warp = {
 
 const GRIP = /grip|claw|finger/i;
 const HOLD_SECONDS = 0.3;
+const PARTIAL_FRACTION = 0.25;
+const PARTIAL_SECONDS = 1.0;
 const ONSET_FRACTION = 0.2;
 
 function roundHalfUp(x: number): number {
@@ -80,29 +82,60 @@ export function detectEvents(
   const hold = Math.max(1, roundHalfUp(holdSeconds / ep.dt));
   const grip = GRIP.test(signalName(ep, col));
 
+  const pastMid = (v: number, up: boolean) => (up ? v > mid + band : v < mid - band);
+
+  // A gripper holding a wide object may never reach the midpoint, so gripper signals also switch
+  // after moving 25% of the range from their extreme since the last switch. If the midpoint rule
+  // is met within 1 s, its time is used. Mirrors detect() in policydiff/milestones.py.
   const detectRun = (runIndex: number): MilestoneEvent[] => {
-    const frames = ep.runs[runIndex].frames;
-    const out: MilestoneEvent[] = [];
-    if (!frames.length) return out;
-    let high = frames[0][col] > mid;
+    const values = ep.runs[runIndex].frames.map((f) => f[col]);
+    if (!values.length) return [];
+    const clipped = values.map((v) => Math.min(hi, Math.max(lo, v)));
+    const first = values[0] > mid;
+    const rows: number[] = [];
+    let high = first;
     let run = 0;
-    let highCount = 0;
-    let lowCount = 0;
-    for (let i = 1; i < frames.length; i++) {
-      const v = frames[i][col];
-      run = (high ? v < mid - band : v > mid + band) ? run + 1 : 0;
+    let extreme = clipped[0];
+    for (let i = 1; i < values.length; i++) {
+      if (grip) extreme = high ? Math.max(extreme, clipped[i]) : Math.min(extreme, clipped[i]);
+      const crossed = grip
+        ? Math.abs(clipped[i] - extreme) > PARTIAL_FRACTION * (hi - lo)
+        : pastMid(values[i], !high);
+      run = crossed ? run + 1 : 0;
       if (run >= hold) {
         high = !high;
         run = 0;
-        const n = high ? ++highCount : ++lowCount;
-        out.push({
-          row: i - hold + 1,
-          high,
-          label: `${high ? (grip ? "Open " : "Rise ") : grip ? "Close " : "Fall "}${n}`,
-        });
+        rows.push(i - hold + 1);
+        const held = clipped.slice(i - hold + 1, i + 1);
+        extreme = high ? Math.max(...held) : Math.min(...held);
       }
     }
-    return out;
+    let highCount = 0;
+    let lowCount = 0;
+    high = first;
+    return rows.map((start, k) => {
+      high = !high;
+      let row = start;
+      if (grip) {
+        const end = Math.min(
+          (rows[k + 1] ?? values.length) - 1,
+          start + roundHalfUp(PARTIAL_SECONDS / ep.dt),
+          values.length - hold,
+        );
+        for (let i = start; i <= end; i++) {
+          if (values.slice(i, i + hold).every((v) => pastMid(v, high))) {
+            row = i;
+            break;
+          }
+        }
+      }
+      const n = high ? ++highCount : ++lowCount;
+      return {
+        row,
+        high,
+        label: `${high ? (grip ? "Open " : "Rise ") : grip ? "Close " : "Fall "}${n}`,
+      };
+    });
   };
 
   return [detectRun(0), detectRun(1)];
