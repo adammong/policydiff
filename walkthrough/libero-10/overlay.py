@@ -113,7 +113,7 @@ class Scene:
     def video(self, path, speed=2, hold=2.0):
         c = av.open(str(path), "w"); size = self.compose(0).size
         v = c.add_stream("libx264", rate=30); v.width, v.height = size[0] // 2 * 2, size[1] // 2 * 2; v.pix_fmt = "yuv420p"; v.options = {"crf": "21"}
-        N = int(self.n / FPS / speed * 30); 
+        N = int(self.n / FPS / speed * 30)
         for f in range(N + int(hold * 30)):
             if f <= N: im = self.compose(min(int(f / 30 * speed * FPS), self.n - 1)).crop((0, 0, v.width, v.height))
             for p in v.encode(av.VideoFrame.from_image(im)): c.mux(p)

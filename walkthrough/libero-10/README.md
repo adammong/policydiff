@@ -1,14 +1,14 @@
 # Five robot models on LIBERO-10
 
-GR00T N1.7, Cosmos3 Edge, MolmoAct2, X-VLA and SmolVLA on the same simulated tasks, drawn in one scene. LIBERO-10 has ten long tasks, most with two steps. Each model ran each task from the same three starting states, so 30 episodes per model.
+GR00T N1.7, Cosmos3 Edge, MolmoAct2, X-VLA and SmolVLA on the same simulated tasks, drawn in one scene. LIBERO-10 has ten long tasks, most with two steps. Each model ran each task from the same three starting states, so 30 episodes per model. Every episode stops after 520 steps (26 s).
 
 [![Five robot arms overlaid at 20 s, with two finished and three still reaching for the second moka pot](preview.jpg)](https://raw.githubusercontent.com/adammong/policydiff/main/walkthrough/libero-10/five-policies.mp4)
 
-Both moka pots, start 2. Cosmos3 Edge finishes at 18.0 s and X-VLA at 18.8 s. The other three place the first pot and run out of time on the second. [Watch it](https://raw.githubusercontent.com/adammong/policydiff/main/walkthrough/libero-10/five-policies.mp4), or [the soup and sauce task](https://raw.githubusercontent.com/adammong/policydiff/main/walkthrough/libero-10/soup-and-sauce.mp4), where only SmolVLA fails. Both play at 2× speed.
+Both moka pots, start 2. Cosmos3 Edge finishes at 18.0 s and X-VLA at 18.8 s. The other three place the first pot and run out of time on the second. [Watch it](https://raw.githubusercontent.com/adammong/policydiff/main/walkthrough/libero-10/five-policies.mp4), or [the soup and sauce task](https://raw.githubusercontent.com/adammong/policydiff/main/walkthrough/libero-10/soup-and-sauce.mp4), start 0, where only SmolVLA fails. Both play at 2× speed.
 
 ## Results
 
-| Model | Solved | 95% interval | Median time when solved | Compute per step |
+| Model | Solved | 95% Wilson interval | Median time when solved | Compute per step |
 |---|---|---|---|---|
 | Cosmos3 Edge | 30 of 30 | 89–100% | 11.8 s | 0.49 s |
 | GR00T N1.7 | 28 of 30 | 79–98% | 11.7 s | 0.11 s |
@@ -16,7 +16,7 @@ Both moka pots, start 2. Cosmos3 Edge finishes at 18.0 s and X-VLA at 18.8 s. Th
 | MolmoAct2 | 25 of 30 | 66–93% | 12.1 s | 0.15 s |
 | SmolVLA | 20 of 30 | 49–81% | 12.0 s | 0.03 s |
 
-Thirty episodes are too few to rank the top four. Only the gap between Cosmos3 Edge and SmolVLA holds up after correcting for the ten pairs compared (exact McNemar test, p = 0.002). Compute per step is wall time on an Apple M5 with 24 GB, including the simulator.
+Thirty episodes are too few to rank the top four. Only the gap between Cosmos3 Edge and SmolVLA holds up after correcting for the ten pairs compared (exact McNemar test, p = 0.002). Compute per step is the median across episodes, in wall time on an Apple M5 with 24 GB, including the simulator.
 
 Solved out of three starts:
 
@@ -37,7 +37,7 @@ Solved out of three starts:
 
 ## Open one in PolicyDiff
 
-The viewer compares two runs at a time. This opens GR00T N1.7 and Cosmos3 Edge on the moka pots:
+The viewer compares two runs at a time. It counts time from the first step at 0 s, so Cosmos3 Edge finishes at 17.95 s there. This opens GR00T N1.7 and Cosmos3 Edge on the moka pots, start 2. The file holds hand position, gripper and actions, with no 3D model or video:
 
 ```bash
 policydiff compare walkthrough/libero-10/groot-vs-cosmos3.json.gz
@@ -61,15 +61,15 @@ policydiff compare walkthrough/libero-10/groot-vs-cosmos3.json.gz
 
 ## Run it again
 
-Needs Python 3.12 and about 40 GB of downloads. Run from the repository root:
+Needs Python 3.12 and about 50 GB of disk space. Run from the repository root:
 
 ```bash
 python -m pip install . "lerobot[smolvla,groot,cosmos3,molmoact2,xvla,libero]==0.7.1" hf-libero mujoco==3.3.7 av pillow
 for model in smolvla xvla groot cosmos3 molmoact2; do
   python walkthrough/libero-10/record.py $model --tasks 0 1 2 3 4 5 6 7 8 9 --episodes 3
 done
-python walkthrough/libero-10/results.py            # scores and PolicyDiff pairs
-python walkthrough/libero-10/overlay.py 8 2 out.mp4  # task 8, start 2
+python walkthrough/libero-10/results.py            # scores, results.csv and PolicyDiff pairs
+python walkthrough/libero-10/overlay.py 8 2 walkthrough/libero-10/rec/out.mp4  # task 8, start 2
 ```
 
 The scripts download the latest version of each checkpoint. They have only been run on macOS. The scenes come from [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) (code under the MIT License).

@@ -1,5 +1,5 @@
-"""Write PolicyDiff pair files (baseline vs each other policy) and a summary of every episode."""
-import json, sys, itertools, math
+"""Write PolicyDiff pair files (baseline vs each other policy), results.csv and a summary of every episode."""
+import csv, json, sys, itertools, math
 from pathlib import Path
 import numpy as np
 from policydiff.recorder import Run, FORMAT_VERSION
@@ -23,6 +23,8 @@ def pair(a, b, t, k):
 keys = [k for k in ORDER if any(q[0] == k for q in rec)]
 eps = sorted({(t, k) for _, t, k in rec}); full = [e for e in eps if all((q, *e) in rec for q in keys)]
 print("episodes per policy", {k: sum(q[0] == k for q in rec) for k in keys}, "shared", len(full))
+if BASE not in keys or not full:
+    sys.exit(f"Record {BASE} first, and at least one episode that every recorded policy shares")
 start = max((np.abs(rec[a, *e]["qpos"][0] - rec[keys[0], *e]["qpos"][0]).max(), a, e) for a in keys for e in full)
 if start[0] > 0:
     sys.exit(f"{start[1]} started episode {start[2]} from a different state")
@@ -50,3 +52,8 @@ out = HERE / "pairs"; out.mkdir(exist_ok=True)
 for q in keys:
     if q != BASE: (out / f"{BASE}-vs-{q}.json").write_text(json.dumps([pair(BASE, q, *e) for e in full]))
 (HERE / "summary.json").write_text(json.dumps(summary, indent=1))
+with open(HERE / "results.csv", "w", newline="") as f:
+    w = csv.writer(f, lineterminator="\n"); w.writerow(["task", "start", "policy", "success", "success_step", f"split_from_{BASE}_s", "split_signal"])
+    for e in summary["episodes"]:
+        for q in keys:
+            d = e["div"].get(q) or {}; w.writerow([e["task"], e["ep"], summary["policies"][q]["name"], e["step"][q] is not None, e["step"][q] or "", d.get("seconds", ""), d.get("signal", "")])

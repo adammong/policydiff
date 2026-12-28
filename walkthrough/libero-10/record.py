@@ -18,7 +18,8 @@ import numpy as np
 
 HERE = Path(__file__).parent
 
-# env: LiberoEnvConfig options. cfg: policy config overrides. Taken from each model's card or the LeRobot docs.
+# env: LiberoEnvConfig options. cfg: policy config overrides. Based on each model's card and the LeRobot docs.
+# Every model gets the suite's default limit of 520 steps, although LeRobot's X-VLA docs use 800.
 POLICIES = {
     "smolvla": dict(name="SmolVLA", repo="lerobot/smolvla_libero"),
     "xvla": dict(name="X-VLA", repo="lerobot/xvla-libero", env=dict(control_mode="absolute")),
@@ -131,14 +132,17 @@ def main():
                           seeds=[k], render_callback=capture, max_episode_steps=a.max_steps)
         success = np.array(res["success"][0].tolist())
         inner = env._envs[0].unwrapped
+        partial = out / f"partial-{a.key}.npz"  # an interrupted save must not look finished
         model_file = out / f"{a.suite}-{t}.mjb"
         if not model_file.exists():
             m = inner._env.env.sim.model._model
-            mujoco.mj_saveModel(m, str(model_file), None)
-        np.savez_compressed(out / f"{a.suite}-{t}-{k}-{a.key}.npz", qpos=np.array(qpos), eef=np.array(eef),
+            mujoco.mj_saveModel(m, str(partial.with_suffix(".mjb")), None)
+            os.replace(partial.with_suffix(".mjb"), model_file)
+        np.savez_compressed(partial, qpos=np.array(qpos), eef=np.array(eef),
                             actions=np.array(actions), reward=np.array(res["reward"][0].tolist()), success=success,
                             wall=tick[-1] - tick[0], name=spec["name"], repo=spec["repo"], task=inner.task_description,
                             max_steps=a.max_steps or inner._max_episode_steps, mujoco=mujoco.__version__)
+        os.replace(partial, out / f"{a.suite}-{t}-{k}-{a.key}.npz")
         done = int(np.argmax(success)) + 1 if success.any() else None
         print(f"RESULT {spec['name']} · {a.suite} {t} ep {k} · {'success at ' + str(done) if done else 'no success'} "
               f"· {len(actions)} steps · {(tick[-1]-tick[0])/60:.1f} min", flush=True)

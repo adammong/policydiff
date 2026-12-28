@@ -10,7 +10,7 @@ See where two robot policies behave differently on the same task. PolicyDiff com
 
 ## What it does
 
-- **Replay** two runs side by side or overlaid, with 3D robots or camera video.
+- **Replay** two runs side by side, with 3D robots or camera video. 3D robots can also be overlaid.
 - **Find the split**: the first moment the runs diverge, and where the gap is largest.
 - **Scan a benchmark** for episodes that only one policy solves.
 - **Catch regressions** in CI when a new checkpoint scores lower.
@@ -29,13 +29,13 @@ python -m pip install .
 policydiff
 ```
 
-This opens a bundled demo of SAC and TD3 on Hopper. Choose seed 42 and torso height: the runs split at 1.464 s, and the gap peaks at 2.416 s, just before SAC falls.
+This opens a bundled demo of SAC and TD3 on Hopper. Choose seed 42 and torso height. Open **First divergence** to jump to 1.464 s, where the runs split. **Peak gap** jumps to 2.416 s, just before SAC falls.
 
 ## Examples
 
 | Example | What it shows |
 |---|---|
-| [**Five models on LIBERO-10**](walkthrough/libero-10/README.md) (simulation) | Over 30 episodes each, Cosmos3 Edge solved 30, GR00T N1.7 and X-VLA 28, MolmoAct2 25 and SmolVLA 20. That is too few to rank the top four. |
+| [**Five models on LIBERO-10**](walkthrough/libero-10/README.md) (simulation) | Over 30 episodes each, Cosmos3 Edge solved 30, GR00T N1.7 and X-VLA 28, MolmoAct2 25 and SmolVLA 20. That is too few to rank the top four. A [script](walkthrough/libero-10/overlay.py) drew the five-model video; the viewer compares two runs. |
 | [**π0.5 vs SmolVLA**](https://raw.githubusercontent.com/adammong/policydiff/main/walkthrough/so101/pi05-vs-smolvla.mp4) (real SO-101 arm) | Both put the cube in the basket. π0.5 first closed its gripper at 5.57 s and SmolVLA at 8.33 s, in [separate trials](walkthrough/so101/SOURCES.md) with different starting conditions. |
 | [**UR5e with delayed commands**](https://raw.githubusercontent.com/adammong/policydiff/main/demos/arm-demo.mp4) (simulation) | A joint heatmap shows which joints a 180 ms delay affects most. |
 | [**SAC vs TD3 on Hopper**](https://raw.githubusercontent.com/adammong/policydiff/main/demos/demo.mp4) (simulation) | Where one policy starts to fall and the other keeps going. |
@@ -44,7 +44,7 @@ The [browser demo](https://adammong.github.io/policydiff/) also has Unitree G1 a
 
 ## Common commands
 
-Try these on a bundled recording of GR00T N1.7 and Cosmos3 Edge:
+Try these on a recording of GR00T N1.7 and Cosmos3 Edge. It has motion and action data, but no 3D model or video.
 
 ```bash
 PAIR=walkthrough/libero-10/groot-vs-cosmos3.json.gz
@@ -53,24 +53,27 @@ policydiff scan $PAIR                       # who succeeded, and where they spli
 policydiff diff $PAIR --html report.html    # save a report to share
 ```
 
-`scan` also takes a folder of recordings. For this one it prints:
+`scan` also takes a folder of recordings. Part of its output here:
 
 ```text
 1 success flip(s):
   [B only] libero_10 8: put both moka pots on the stove · seed 2
-      Cosmos3 Edge succeeds at 17.95 s · diverges on Hand z (m) at 4.20 s · first grasp A 24.00 s / B 14.15 s
+      Cosmos3 Edge succeeds at 17.95 s · diverges on Hand z (m) at 4.20 s
 ```
 
 With your own files, the first run is the baseline. Record both on the same task and seed.
 
 ```bash
 policydiff import run_a.mcap run_b.mcap -o pair.json.gz   # pair two logs
-policydiff check pair.json.gz --tolerance 5               # exit 1 if a return drops by more than 5
-policydiff video pair.json.gz -o both.mp4                 # both robots in one scene
+policydiff check scored.json.gz --tolerance 5             # exit 1 if a return drops by more than 5
+policydiff video robot3d.json.gz -o both.mp4              # both robots in one scene
 policydiff policies model_a model_b                       # compare the models, without running them
 ```
 
-`check` needs recordings with rewards. `video` needs a recording with a 3D model and `pip install '.[overlay]'`. ROS, MCAP, HDF5 and Parquet need [extra packages](docs/integrations.md).
+- `import` stops if the logs don't match. Add `--yes` to fix sampling rates and signal order.
+- `check` needs rewards, and exits 2 if they are missing.
+- `video` needs a recording with a 3D model, and `python -m pip install '.[overlay]'`.
+- LeRobot, ROS, MCAP, HDF5 and Parquet need [extra packages](docs/integrations.md).
 
 ## Guides
 
