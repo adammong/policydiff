@@ -1,0 +1,151 @@
+task,start,policy,success,success_step,split_from_groot_s,split_signal
+0,0,GR00T N1.7,True,368,,
+0,0,Cosmos3 Edge,True,258,1.25,Hand z (m)
+0,0,MolmoAct2,True,246,2.65,Hand x (m)
+0,0,X-VLA,True,252,0.55,Hand y (m)
+0,0,SmolVLA,False,,1.85,Hand z (m)
+0,1,GR00T N1.7,True,244,,
+0,1,Cosmos3 Edge,True,247,0.75,Hand x (m)
+0,1,MolmoAct2,True,250,2.9,Gripper opening (m)
+0,1,X-VLA,True,257,1.1,Hand z (m)
+0,1,SmolVLA,True,259,2.45,Hand x (m)
+0,2,GR00T N1.7,True,250,,
+0,2,Cosmos3 Edge,True,265,0.75,Hand x (m)
+0,2,MolmoAct2,True,242,0.65,Hand x (m)
+0,2,X-VLA,True,251,0.7,Hand x (m)
+0,2,SmolVLA,False,,0.8,Hand x (m)
+1,0,GR00T N1.7,True,229,,
+1,0,Cosmos3 Edge,True,236,2.95,Gripper opening (m)
+1,0,MolmoAct2,True,242,2.95,Gripper opening (m)
+1,0,X-VLA,True,239,1.65,Hand z (m)
+1,0,SmolVLA,False,,1.8,Hand z (m)
+1,1,GR00T N1.7,True,228,,
+1,1,Cosmos3 Edge,True,263,0.6,Hand y (m)
+1,1,MolmoAct2,True,241,1.25,Hand x (m)
+1,1,X-VLA,True,255,1.4,Hand x (m)
+1,1,SmolVLA,True,240,0.6,Hand x (m)
+1,2,GR00T N1.7,True,223,,
+1,2,Cosmos3 Edge,True,237,0.7,Hand x (m)
+1,2,MolmoAct2,True,240,1.55,Hand z (m)
+1,2,X-VLA,True,239,1.6,Hand z (m)
+1,2,SmolVLA,True,232,1.65,Hand z (m)
+2,0,GR00T N1.7,True,197,,
+2,0,Cosmos3 Edge,True,216,0.35,Hand y (m)
+2,0,MolmoAct2,True,260,0.25,Hand y (m)
+2,0,X-VLA,True,230,0.25,Hand y (m)
+2,0,SmolVLA,True,238,0.3,Hand y (m)
+2,1,GR00T N1.7,True,288,,
+2,1,Cosmos3 Edge,True,243,0.7,Hand x (m)
+2,1,MolmoAct2,True,262,0.85,Hand y (m)
+2,1,X-VLA,True,242,0.75,Hand y (m)
+2,1,SmolVLA,True,242,0.65,Hand y (m)
+2,2,GR00T N1.7,True,253,,
+2,2,Cosmos3 Edge,True,238,0.8,Hand y (m)
+2,2,MolmoAct2,True,260,0.6,Hand y (m)
+2,2,X-VLA,True,239,0.9,Hand y (m)
+2,2,SmolVLA,True,226,0.75,Hand y (m)
+3,0,GR00T N1.7,True,213,,
+3,0,Cosmos3 Edge,True,217,3.6,Gripper opening (m)
+3,0,MolmoAct2,False,,1.45,Hand z (m)
+3,0,X-VLA,False,,2.1,Hand z (m)
+3,0,SmolVLA,True,273,1.45,Hand x (m)
+3,1,GR00T N1.7,True,201,,
+3,1,Cosmos3 Edge,True,218,0.65,Hand x (m)
+3,1,MolmoAct2,True,212,1.55,Hand z (m)
+3,1,X-VLA,True,226,0.7,Hand x (m)
+3,1,SmolVLA,True,224,0.6,Hand x (m)
+3,2,GR00T N1.7,True,279,,
+3,2,Cosmos3 Edge,True,210,3.65,Gripper opening (m)
+3,2,MolmoAct2,False,,1.25,Hand z (m)
+3,2,X-VLA,False,,2.0,Hand z (m)
+3,2,SmolVLA,True,328,1.3,Hand x (m)
+4,0,GR00T N1.7,True,252,,
+4,0,Cosmos3 Edge,True,225,1.2,Hand z (m)
+4,0,MolmoAct2,True,218,0.9,Hand z (m)
+4,0,X-VLA,True,226,0.9,Hand z (m)
+4,0,SmolVLA,True,221,0.85,Hand y (m)
+4,1,GR00T N1.7,True,224,,
+4,1,Cosmos3 Edge,True,211,0.45,Hand z (m)
+4,1,MolmoAct2,True,217,0.45,Hand z (m)
+4,1,X-VLA,True,221,0.5,Hand y (m)
+4,1,SmolVLA,False,,0.45,Hand z (m)
+4,2,GR00T N1.7,True,211,,
+4,2,Cosmos3 Edge,True,218,2.0,Gripper opening (m)
+4,2,MolmoAct2,True,213,1.9,Gripper opening (m)
+4,2,X-VLA,True,220,2.05,Gripper opening (m)
+4,2,SmolVLA,False,,1.05,Hand z (m)
+5,0,GR00T N1.7,True,150,,
+5,0,Cosmos3 Edge,True,152,1.2,Hand x (m)
+5,0,MolmoAct2,True,159,3.4,Gripper opening (m)
+5,0,X-VLA,True,170,3.2,Gripper opening (m)
+5,0,SmolVLA,True,159,1.8,Hand x (m)
+5,1,GR00T N1.7,True,167,,
+5,1,Cosmos3 Edge,True,173,0.7,Hand y (m)
+5,1,MolmoAct2,True,151,2.3,Hand z (m)
+5,1,X-VLA,True,186,0.7,Hand y (m)
+5,1,SmolVLA,False,,0.8,Hand y (m)
+5,2,GR00T N1.7,True,178,,
+5,2,Cosmos3 Edge,True,191,0.5,Hand y (m)
+5,2,MolmoAct2,True,152,0.6,Hand x (m)
+5,2,X-VLA,True,205,0.65,Hand y (m)
+5,2,SmolVLA,True,172,0.55,Hand y (m)
+6,0,GR00T N1.7,True,212,,
+6,0,Cosmos3 Edge,True,218,0.4,Hand y (m)
+6,0,MolmoAct2,True,216,2.15,Gripper opening (m)
+6,0,X-VLA,True,216,0.55,Hand y (m)
+6,0,SmolVLA,False,,2.15,Gripper opening (m)
+6,1,GR00T N1.7,True,249,,
+6,1,Cosmos3 Edge,True,218,3.35,Gripper opening (m)
+6,1,MolmoAct2,True,224,0.5,Hand y (m)
+6,1,X-VLA,True,234,1.35,Hand z (m)
+6,1,SmolVLA,True,315,0.8,Hand y (m)
+6,2,GR00T N1.7,True,193,,
+6,2,Cosmos3 Edge,True,207,0.9,Hand z (m)
+6,2,MolmoAct2,True,220,1.9,Gripper opening (m)
+6,2,X-VLA,True,234,0.35,Hand y (m)
+6,2,SmolVLA,True,214,0.8,Hand z (m)
+7,0,GR00T N1.7,True,248,,
+7,0,Cosmos3 Edge,True,235,2.95,Gripper opening (m)
+7,0,MolmoAct2,True,250,0.75,Hand x (m)
+7,0,X-VLA,True,250,3.1,Gripper opening (m)
+7,0,SmolVLA,False,,0.7,Hand x (m)
+7,1,GR00T N1.7,True,232,,
+7,1,Cosmos3 Edge,True,237,0.7,Hand x (m)
+7,1,MolmoAct2,True,259,1.1,Hand z (m)
+7,1,X-VLA,True,255,5.2,Hand z (m)
+7,1,SmolVLA,True,230,0.7,Hand x (m)
+7,2,GR00T N1.7,True,244,,
+7,2,Cosmos3 Edge,True,239,2.6,Gripper opening (m)
+7,2,MolmoAct2,True,241,3.1,Hand z (m)
+7,2,X-VLA,True,255,1.45,Hand x (m)
+7,2,SmolVLA,False,,2.5,Hand z (m)
+8,0,GR00T N1.7,True,359,,
+8,0,Cosmos3 Edge,True,366,1.85,Hand x (m)
+8,0,MolmoAct2,True,517,5.5,Gripper opening (m)
+8,0,X-VLA,True,376,2.0,Hand x (m)
+8,0,SmolVLA,True,386,1.85,Hand x (m)
+8,1,GR00T N1.7,False,,,
+8,1,Cosmos3 Edge,True,420,0.75,Hand x (m)
+8,1,MolmoAct2,False,,0.6,Hand x (m)
+8,1,X-VLA,True,377,0.65,Hand x (m)
+8,1,SmolVLA,True,442,0.85,Hand x (m)
+8,2,GR00T N1.7,False,,,
+8,2,Cosmos3 Edge,True,360,4.2,Hand z (m)
+8,2,MolmoAct2,False,,5.35,Gripper opening (m)
+8,2,X-VLA,True,375,2.75,Hand z (m)
+8,2,SmolVLA,False,,2.4,Hand z (m)
+9,0,GR00T N1.7,True,270,,
+9,0,Cosmos3 Edge,True,240,4.05,Gripper opening (m)
+9,0,MolmoAct2,True,243,4.1,Gripper opening (m)
+9,0,X-VLA,True,260,1.35,Hand z (m)
+9,0,SmolVLA,True,250,2.2,Hand y (m)
+9,1,GR00T N1.7,True,279,,
+9,1,Cosmos3 Edge,True,237,1.8,Hand x (m)
+9,1,MolmoAct2,False,,4.0,Gripper opening (m)
+9,1,X-VLA,True,263,1.75,Hand z (m)
+9,1,SmolVLA,True,240,1.6,Hand x (m)
+9,2,GR00T N1.7,True,236,,
+9,2,Cosmos3 Edge,True,245,3.15,Hand z (m)
+9,2,MolmoAct2,True,241,1.0,Hand x (m)
+9,2,X-VLA,True,266,1.95,Hand z (m)
+9,2,SmolVLA,True,249,3.85,Gripper opening (m)
