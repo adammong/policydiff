@@ -13,6 +13,7 @@ See where two robot policies behave differently on the same task. PolicyDiff com
 - **Replay** two runs side by side, with 3D robots or camera video. 3D robots can also be overlaid.
 - **Find the split**: the first moment the runs diverge, and where the gap is largest.
 - **Scan a benchmark** for episodes that only one policy solves.
+- **Find dead zones**: which commands a policy ignores, and how closely it follows the rest.
 - **Catch regressions** in CI when a new checkpoint scores lower.
 - **Compare the models**: size, structure, settings and weights.
 
@@ -38,6 +39,7 @@ This opens a bundled demo of SAC and TD3 on Hopper. Choose seed 42 and torso hei
 | [**Five models on LIBERO-10**](walkthrough/libero-10/README.md) (simulation) | Over 30 episodes each, Cosmos3 Edge solved 30, GR00T N1.7 and X-VLA 28, MolmoAct2 25 and SmolVLA 20. That is too few to rank the top four. A [script](walkthrough/libero-10/overlay.py) drew the five-model video; the viewer compares two runs. |
 | [**π0.5 vs SmolVLA**](https://raw.githubusercontent.com/adammong/policydiff/main/walkthrough/so101/pi05-vs-smolvla.mp4) (real SO-101 arm) | Both put the cube in the basket. π0.5 first closed its gripper at 5.57 s and SmolVLA at 8.33 s, in [separate trials](walkthrough/so101/SOURCES.md) with different starting conditions. |
 | [**UR5e with delayed commands**](https://raw.githubusercontent.com/adammong/policydiff/main/demos/arm-demo.mp4) (simulation) | A joint heatmap shows which joints a 180 ms delay affects most. |
+| [**Microduck release check**](examples/microduck/README.md) (simulation) | Pollen Robotics rolled back a walking policy. The check shows what it gained (turning) and lost (time to get up). |
 | [**SAC vs TD3 on Hopper**](https://raw.githubusercontent.com/adammong/policydiff/main/demos/demo.mp4) (simulation) | Where one policy starts to fall and the other keeps going. |
 
 The [browser demo](https://adammong.github.io/policydiff/) also has Unitree G1 and Go2 robots and a two-arm ALOHA assembly.
