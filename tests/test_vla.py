@@ -126,7 +126,7 @@ class ComparePairing(unittest.TestCase):
         made, closed = [], []
         config = lambda **options: types.SimpleNamespace(fps=20, **options)
         modules = {name: types.ModuleType(name) for name in
-                   ("lerobot", "lerobot.envs", "lerobot.envs.configs", "lerobot.envs.factory", "lerobot.envs.utils")}
+                   ("torch", "lerobot", "lerobot.envs", "lerobot.envs.configs", "lerobot.envs.factory", "lerobot.envs.utils")}
         modules["lerobot.envs.configs"].EnvConfig = types.SimpleNamespace(get_choice_class=lambda env: config)
         modules["lerobot.envs.factory"].make_env = lambda cfg, n_envs: made.append({"suite": {0: object()}}) or made[-1]
         modules["lerobot.envs.utils"].close_envs = closed.append
