@@ -74,6 +74,15 @@ b_on_a = onnx_same_input("b.onnx", a)
 
 `OnnxRunner` reads explicit input and output names, dtypes, and shapes via `onnx_interface` (requiring `input_name`/`output_name` when a graph exposes multiple inputs or outputs), casts observations to the model's expected dtype (`FLOAT` to `float32`, `DOUBLE` to `float64`, etc.), and converts 1D `(obs_dim,)` observations to batched `(1, obs_dim)` inputs automatically while returning 1D action arrays compatible with `record_gym`. Only run trusted ONNX models.
 
+A policy with memory, such as an LSTM, passes its memory in and out on every step. Name each memory input and the output that feeds it:
+
+```python
+runner = OnnxRunner("walk.onnx", state={"h_in": "h_out", "c_in": "c_out"})
+b_on_a = onnx_same_input(runner, a)
+```
+
+Memory starts at zero, and `reset()` clears it. `record_gym` and `onnx_same_input` do that for you.
+
 ## TorchScript policies
 
 PyTorch 2.16 removed the TorchScript loader. Use the dedicated extra for a compatible PyTorch version.

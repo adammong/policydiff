@@ -15,7 +15,8 @@
     uv run examples/microduck/microduck.py BASELINE CANDIDATE   # two of your own
 
 A policy is a local .onnx file or OWNER/REPO[@REVISION][:FILE] on Hugging Face. Both run on
-Pollen Robotics' MuJoCo model and motor simulation, with matching seeds, pushes and delays.
+Pollen Robotics' MuJoCo model and motor simulation, with matching seeds, pushes and delays, and
+with the scaling and smoothing the real robot applies.
 Writes a report, the recordings behind it and 3D replays. Exits 1 if a check fails.
 """
 
@@ -40,7 +41,8 @@ import urllib.request
 import mujoco as mj
 import numpy as np
 
-from policydiff import Run, attach_model, episode, onnx_same_input, save_episodes
+from policydiff import OnnxRunner, Run, attach_model, episode, onnx_same_input, save_episodes
+from policydiff.artifacts import onnx_interface
 from policydiff.response import chart, page, response
 
 HERE = Path(__file__).resolve().parent
@@ -52,6 +54,12 @@ V7 = f"{OFFICIAL}@6677ec007142bbaf05123a468f6ae58d13808786:velstand.onnx"
 V8 = f"{OFFICIAL}@665ae4eb20bfe13bca1ef4ea6d4bb6b4a096e448:velstand.onnx"
 
 DT, SUBSTEPS = 0.02, 4
+# What the robot does around a walking policy: robotd's defaults in walking mode, from
+# github.com/pollen-robotics/microduck at 40f02ee. Every policy in its walk slot gets the same.
+SCALE, NOMINAL_VOLTS, VOLTS_RANGE = 0.9, 7.4, (6.0, 9.5)
+COMMAND_BLEND, HEAD_BLEND, LEG_BLEND = 0.2, 0.5, 0.7  # share of the new value each step
+HEAD, BEAK = slice(5, 9), 9  # places among the 15 joints
+BEAK_INPUTS = [6 + BEAK, 21 + BEAK, 36 + BEAK, 64]  # its position, velocity, last action, command
 COMMAND_X, COMMAND_YAW = "command forward (m/s)", "command turn (rad/s)"
 SPEED, TURN = "forward speed (m/s)", "turn rate (rad/s)"
 SPEEDS = (-0.4, -0.3, -0.2, -0.1, 0.1, 0.2, 0.25, 0.3, 0.4)  # trained on -0.4 to 0.4
@@ -140,49 +148,97 @@ def inference():
     return infer_policy
 
 
-def check_shape(path):
-    import onnxruntime
+class Policy:
+    """A walking policy in one of the robot's two layouts, with or without LSTM memory.
 
-    session = onnxruntime.InferenceSession(str(path))
-    shapes = [[tuple(t.shape) for t in side] for side in (session.get_inputs(), session.get_outputs())]
-    if [len(side) for side in shapes] != [1, 1] or (shapes[0][0][-1], shapes[1][0][-1]) != (61, 14):
-        raise ValueError(f"{path} has inputs {shapes[0]} and outputs {shapes[1]}. Only policies with "
-                         "61 observations, 14 actions and no memory are supported")
+    Both layouts are read from the full 15-joint robot. Older policies leave out the beak: they
+    have 61 inputs instead of 65, and 14 outputs instead of 15.
+    """
+
+    def __init__(self, path):
+        try:
+            memory = {"h_in": "h_out", "c_in": "c_out"}
+            names = {i["name"] for i in onnx_interface(path)["inputs"].values()}
+            self.runner = OnnxRunner(path, state=memory if names & set(memory) else None)
+        except ValueError as exc:
+            raise ValueError(f"{path} can't be used: {exc}") from exc
+        meta = self.runner.session.get_modelmeta().custom_metadata_map
+        shape = [(self.runner.input_shape or [None])[-1], (self.runner.output_shape or [None])[-1]]
+        if shape not in ([61, 14], [65, 15]):
+            raise ValueError(f"{path} has {shape[0]} inputs and {shape[1]} outputs. "
+                             "A Microduck walking policy has 61 and 14, or 65 and 15 with the beak")
+        self.beak = shape[0] == 65
+        self.owner = meta.get("mouth") or "robot"
+        if self.owner not in ("robot", "policy") or (self.owner == "policy" and not self.beak):
+            raise ValueError(f"{path} says {self.owner!r} moves the beak, which the robot refuses")
+        if self.beak and (meta.get("layout") or "mouth-v1") != "mouth-v1":
+            raise ValueError(f"{path} uses the observation layout {meta['layout']!r}, not 'mouth-v1'")
+
+    def inputs(self, observation):
+        return observation if self.beak else np.delete(observation, BEAK_INPUTS, axis=-1)
+
+    def outputs(self, action, beak, scale):
+        """All 15 joints. When the robot moves the beak, its place gets the matching action."""
+        action = np.array(action, dtype=float) if self.beak else np.insert(action, BEAK, 0.0, axis=-1)
+        if self.owner == "robot":
+            action[..., BEAK] = beak / scale
+        return action
+
+
+@lru_cache(maxsize=4)
+def load(path):
+    return Policy(path)
+
+
+def smooth(target, previous):
+    """The robot's smoothing of its head and leg targets. The beak is not smoothed."""
+    if previous is None:
+        return target
+    blend = np.full(target.shape[-1], LEG_BLEND)
+    blend[HEAD], blend[BEAK] = HEAD_BLEND, 1.0
+    return blend * target + (1 - blend) * previous
 
 
 def rollout(path, name, task, seed, condition="normal", replay=False):
-    """One recorded episode. Returns the run, its outcome, its metrics and the observations."""
+    """One recorded episode. Returns the run, its outcome, its metrics and what the policy saw."""
     ip = inference()
+    policy = load(path)
+    policy.runner.reset()
     seconds, start, forward, turn, pushed = TASKS[task]
     options = CONDITIONS[condition]
     rng = np.random.default_rng(seed)
-    noise, angle = rng.normal(0, 0.02, 14), rng.uniform(0, 2 * math.pi)
+    noise, angle = np.insert(rng.normal(0, 0.02, 14), BEAK, 0.0), rng.uniform(0, 2 * math.pi)
+    volts = options.get("volts", NOMINAL_VOLTS)
+    scale = SCALE * NOMINAL_VOLTS / np.clip(volts, *VOLTS_RANGE)  # A flat battery gets larger commands.
     scene = simulator() / "src/mjlab_microduck/robot/microduck/scene_allcollisions.xml"
     with contextlib.redirect_stdout(io.StringIO()):
-        motors = ip.load_bam_model(ip.BAM_KP_FW, options.get("volts", 7.4), None)
+        motors = ip.load_bam_model(ip.BAM_KP_FW, volts, None)
         m, d, control, _ = ip.load_mujoco_with_bam(str(scene), motors, DT / SUBSTEPS, 0.1, ip.BAM_VIN_MIN)
-        duck = ip.PolicyInference(m, d, bam_ctrl=control, walking_onnx_path=str(path),
-                                  use_projected_gravity=True, new_cmd_obs=True)
     if "friction" in options:
         # MuJoCo uses the larger friction of the two touching surfaces.
         for g in range(m.ngeom):
             if m.geom_type[g] == mj.mjtGeom.mjGEOM_PLANE or m.geom(g).name.endswith("foot_collision"):
                 m.geom_friction[g, 0] = options["friction"]
-    root = m.joint("trunk_base_freejoint")
+    root, trunk = m.joint("trunk_base_freejoint"), m.body("trunk_base").id
     q, v = int(root.qposadr[0]), int(root.dofadr[0])
+    joints = [m.joint(m.actuator_trnid[i, 0]) for i in range(m.nu)]
+    names, positions, velocities = ([j.name for j in joints], [int(j.qposadr[0]) for j in joints],
+                                    [int(j.dofadr[0]) for j in joints])
+    home = np.array([ip.DEFAULT_POSE_BY_NAME[n] for n in names])
+    beak = ip.MOUTH_CLOSED
     pitch = {"stand": 0, "front": math.pi / 2, "back": -math.pi / 2}[start]
     d.qpos[q:q + 7] = 0, 0, 0.125, math.cos(pitch / 2), 0, math.sin(pitch / 2), 0
-    d.qpos[duck.joint_qpos_indices] = duck.default_pose + noise
-    duck.set_mouth(ip.MOUTH_CLOSED)
+    d.qpos[positions] = home + noise
     control.reset(d.qpos)
-    duck.bam_delay = ip.BamCommandDelay(*options.get("delay", (ip.BAM_DELAY_MIN_LAG, ip.BAM_DELAY_MAX_LAG)), seed=seed)
-    duck.bam_delay.reset(duck.full_targets(duck.default_pose))
-    duck.set_position_targets(duck.default_pose)
+    delay = ip.BamCommandDelay(*options.get("delay", (ip.BAM_DELAY_MIN_LAG, ip.BAM_DELAY_MAX_LAG)), seed=seed)
+    rest = home.copy()
+    rest[BEAK] += beak
+    delay.reset(rest)
     mj.mj_forward(m, d)
 
     def advance():
         for _ in range(SUBSTEPS):
-            duck.bam_delay.apply(control)
+            delay.apply(control)
             control.update()
             mj.mj_step(m, d)
 
@@ -190,18 +246,24 @@ def rollout(path, name, task, seed, condition="normal", replay=False):
         for _ in range(100):  # Lie on the floor for 2 s before the policy takes over.
             advance()
 
-    run, poses, observations = Run(name, source="MuJoCo with BAM motor model"), [], []
+    run, poses = Run(name, source="MuJoCo with BAM motor model"), []
+    seen = {"observations": [], "previous": [], "home": home, "beak": beak, "scale": scale}
+    asked, last_action, previous = np.zeros(3), np.zeros(m.nu), None
     for k in range(round(seconds / DT)):
         if pushed and k == round(3 / DT):
             d.qvel[v:v + 2] = 0.5 * math.cos(angle), 0.5 * math.sin(angle)
-        moving = k * DT >= 1
-        command = (forward if moving else 0, 0, turn if moving else 0)
-        duck.vel_cmd[:] = command
-        duck._update_command()
-        observations.append(duck.get_observations())
-        action = duck.infer()
-        duck.apply_action(action)
-        up = d.xmat[duck.trunk_base_id].reshape(3, 3)
+        command = np.array([forward, 0, turn]) * (k * DT >= 1)
+        asked += COMMAND_BLEND * (command - asked)
+        up = d.xmat[trunk].reshape(3, 3)
+        observation = np.concatenate([
+            d.sensor("imu_ang_vel").data, -up[2], d.qpos[positions] - home, d.qvel[velocities],
+            last_action, asked, np.zeros(10), [beak],  # The zeros ask for a level head and body.
+        ]).astype(np.float32)
+        last_action = policy.outputs(policy.runner(policy.inputs(observation)), beak, scale)
+        seen["observations"].append(observation)
+        seen["previous"].append(previous)
+        previous = smooth(home + scale * last_action, previous)
+        delay.command = previous
         heading = math.atan2(up[1, 0], up[0, 0])
         run.log(
             {
@@ -209,19 +271,26 @@ def rollout(path, name, task, seed, condition="normal", replay=False):
                 TURN: d.qvel[v + 5],
                 "tilt (deg)": math.degrees(math.acos(np.clip(up[2, 2], -1, 1))),
                 "trunk height (m)": d.qpos[q + 2],
-                "joint speed (rad/s)": float(np.sqrt(np.mean(duck.get_joint_vel() ** 2))),
+                "joint speed (rad/s)": float(np.sqrt(np.mean(np.delete(d.qvel[velocities], BEAK) ** 2))),
                 COMMAND_X: command[0],
                 COMMAND_YAW: command[2],
             },
-            dict(zip(duck.policy_joint_names, (duck.default_pose + action).tolist())),
+            dict(zip(names, previous.tolist())),
         )
         poses.append(d.qpos.copy())
         advance()
     if replay:
-        # No action_unit: the robot, not the policy, drives the beak, so joint heatmaps
-        # would have no command for it.
-        attach_model(run, m, poses, attribution="Microduck model by Pollen Robotics, CC BY-NC-SA 4.0, simplified")
-    return run, *measure(run, task), np.array(observations)
+        attach_model(run, m, poses, action_unit="rad",
+                     attribution="Microduck model by Pollen Robotics, CC BY-NC-SA 4.0, simplified")
+    return run, *measure(run, task), seen
+
+
+def same_input(path, seen):
+    """What this policy would have sent to the motors, given everything another one saw."""
+    policy = load(path)
+    actions = onnx_same_input(policy.runner, policy.inputs(np.array(seen["observations"])))
+    targets = seen["home"] + seen["scale"] * policy.outputs(actions, seen["beak"], seen["scale"])
+    return [smooth(target, previous).tolist() for target, previous in zip(targets, seen["previous"])]
 
 
 def measure(run, task):
@@ -231,7 +300,7 @@ def measure(run, task):
     metrics = {
         "speed_error": abs(speed[late].mean() - ask_x[-1]),
         "turn_error": abs(turn[late].mean() - ask_yaw[-1]),
-        "jerk": float(np.sqrt(np.mean(np.diff(frames[late, 7:], n=2, axis=0) ** 2))),
+        "jerk": float(np.sqrt(np.mean(np.diff(np.delete(frames[late, 7:], BEAK, axis=1), n=2, axis=0) ** 2))),
         "joint_speed": joints[late].mean(),
     }
     if task in GET_UP:
@@ -346,7 +415,7 @@ def main():
     try:
         paths = [fetch(ref) for ref in refs]
         for path in paths:
-            check_shape(path)
+            load(path)
         simulator()
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))
@@ -388,8 +457,7 @@ def main():
             shrink(run, max_faces=900, digits=4)
         title = task if condition == "normal" else f"{task}, {condition}"
         ep = episode(a[0], b[0], dt=DT, seed=seed, task=title, outcomes=(a[1], b[1]))
-        rest = np.array([inference().DEFAULT_POSE_BY_NAME[n] for n in ep["signals"][1]])
-        ep["same_input"] = (onnx_same_input(paths[1], a[3]) + rest).tolist()
+        ep["same_input"] = same_input(paths[1], a[3])
         replays.append(ep)
         if args.video:
             from policydiff.video import save_video
