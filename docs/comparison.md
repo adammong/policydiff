@@ -74,6 +74,15 @@ b_on_a = onnx_same_input("b.onnx", a)
 
 `OnnxRunner` reads explicit input and output names, dtypes, and shapes via `onnx_interface` (requiring `input_name`/`output_name` when a graph exposes multiple inputs or outputs), casts observations to the model's expected dtype (`FLOAT` to `float32`, `DOUBLE` to `float64`, etc.), and converts 1D `(obs_dim,)` observations to batched `(1, obs_dim)` inputs automatically while returning 1D action arrays compatible with `record_gym`. Only run trusted ONNX models.
 
+A policy with memory, such as an LSTM, passes its memory in and out on every step. Name each memory input and the output that feeds it:
+
+```python
+runner = OnnxRunner("walk.onnx", state={"h_in": "h_out", "c_in": "c_out"})
+b_on_a = onnx_same_input(runner, a)
+```
+
+Memory starts at zero, and `reset()` clears it. `record_gym` and `onnx_same_input` do that for you.
+
 ## TorchScript policies
 
 PyTorch 2.16 removed the TorchScript loader. Use the dedicated extra for a compatible PyTorch version.
@@ -202,6 +211,17 @@ policydiff compare flips.json
 ```
 
 Success comes from the run outcome (`Success at step N` and `No success in N steps`, as written by `policydiff vla`). `Time limit` and `Terminated` only say how an episode ended, so those runs are unknown and left out of the rates. Pass `--success-score` to count them as successful when their total reward reaches that value. A divergence is a gap of more than `--fraction` (default 0.1) of the signal's range that lasts `--hold` seconds (default 0.2). `--extract` writes only the flip episodes, as one paired file for the viewer. See [benchmarks/](../benchmarks/README.md) for a LIBERO sweep that produces these files.
+
+## Find commands a policy ignores
+
+`policydiff response` plots what each policy does for each command it is given. Record paired episodes that each hold a different constant command, with the command and the matching measurement as state signals in the same unit.
+
+```bash
+policydiff response turning.json.gz --command "command turn (rad/s)" --measured "turn rate (rad/s)"
+policydiff response runs/ --command "command vx (m/s)" --measured "vx (m/s)" --html response.html
+```
+
+Each run gives one point: the average measurement after its last command has been held for `--settle` seconds (default 1). A run responds when it reaches `--responds` of the command (default 0.25) in the right direction. A policy responds from the smallest command that at least half its runs respond to. Runs with a failed outcome, such as `Failed: fell at step 90`, are counted but left out of the averages. The [Microduck example](../examples/microduck/README.md) records a full sweep.
 
 ## Behavioral tests
 

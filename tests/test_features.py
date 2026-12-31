@@ -5738,6 +5738,72 @@ class OnnxRunnerEdgeCaseTests(unittest.TestCase):
             batched = runner([[0.0, 0.0], [0.0, 0.0]])
             np.testing.assert_array_equal(batched, [[1.0, 2.0], [1.0, 2.0]])
 
+    def test_policy_with_memory_carries_and_resets_its_state(self):
+        import numpy as np
+        from onnx import helper
+        from policydiff import OnnxRunner, onnx_same_input
+
+        with TemporaryDirectory() as tmp:
+            # Memory is a running sum of the observations, which is also the action.
+            path = self._make_model(
+                tmp,
+                'memory',
+                [
+                    helper.make_node('Add', ['obs', 'h_in'], ['actions']),
+                    helper.make_node('Identity', ['actions'], ['h_out']),
+                ],
+                inputs=[('obs', [1, 2]), ('h_in', ['batch', 2])],
+                outputs=[('actions', [1, 2]), ('h_out', ['batch', 2])],
+            )
+            with self.assertRaisesRegex(ValueError, "or state if they are"):
+                OnnxRunner(path, input_name='obs', output_name='actions')
+            runner = OnnxRunner(path, state={'h_in': 'h_out'})
+            np.testing.assert_array_equal(runner([1.0, 2.0]), [1.0, 2.0])
+            np.testing.assert_array_equal(runner([1.0, 2.0]), [2.0, 4.0])
+            runner.reset()
+            np.testing.assert_array_equal(runner([1.0, 2.0]), [1.0, 2.0])
+            # A recorded sequence starts from empty memory, whatever ran before.
+            expected = [[1.0, 0.0], [2.0, 0.0], [3.0, 1.0]]
+            obs = [[1.0, 0.0], [1.0, 0.0], [1.0, 1.0]]
+            np.testing.assert_array_equal(onnx_same_input(runner, obs), expected)
+            np.testing.assert_array_equal(
+                onnx_same_input(path, obs, state={'h_in': 'h_out'}), expected
+            )
+
+    def test_policy_memory_mistakes_are_explained(self):
+        from onnx import helper
+        from policydiff import OnnxRunner
+
+        def model(name, state_shape, batch=1):
+            return self._make_model(
+                tmp,
+                name,
+                [
+                    helper.make_node('Add', ['obs', 'h_in'], ['actions']),
+                    helper.make_node('Identity', ['actions'], ['h_out']),
+                ],
+                inputs=[('obs', [batch, 2]), ('h_in', state_shape)],
+                outputs=[('actions', [batch, 2]), ('h_out', state_shape)],
+            )
+
+        with TemporaryDirectory() as tmp:
+            path = model('fixed', [1, 2])
+            for state, message in (
+                ({'nope': 'h_out'}, "Unknown ONNX input 'nope' in state"),
+                ({'h_in': 'nope'}, "Unknown ONNX output 'nope' in state"),
+            ):
+                with self.assertRaisesRegex(ValueError, message):
+                    OnnxRunner(path, state=state)
+            with self.assertRaisesRegex(ValueError, "both state and extra_inputs"):
+                OnnxRunner(
+                    path, state={'h_in': 'h_out'}, extra_inputs={'h_in': [[0.0, 0.0]]}
+                )
+            with self.assertRaisesRegex(ValueError, "no fixed size"):
+                OnnxRunner(model('free', [1, 'hidden']), state={'h_in': 'h_out'})
+            batched = OnnxRunner(model('batched', [1, 2], 'batch'), state={'h_in': 'h_out'})
+            with self.assertRaisesRegex(ValueError, "one observation at a time"):
+                batched([[1.0, 2.0], [3.0, 4.0]])
+
     def test_multi_row_extra_input_preserves_output_dims(self):
         import numpy as np
         from onnx import helper

@@ -118,14 +118,28 @@ class OnnxRunner:
     directly to :func:`policydiff.record_gym`. Inputs declared without any
     shape information (unknown rank) accept observations of any shape, while
     rank-0 scalar inputs accept ``()`` or size-1 ``(1,)`` observations.
+
+    ``state`` runs a policy with memory, such as an LSTM. It maps each memory
+    input to the output that feeds it on the next step, for example
+    ``{"h_in": "h_out", "c_in": "c_out"}``. Memory starts at zero, and
+    :meth:`reset` clears it, so call that before each episode.
     """
 
-    def __init__(self, path, *, input_name=None, output_name=None, extra_inputs=None):
+    def __init__(
+        self, path, *, input_name=None, output_name=None, extra_inputs=None, state=None
+    ):
         np, ort = _require_onnxruntime()
         self.path = Path(path)
         self.interface = onnx_interface(self.path)
-        self.input_spec = _select_io(self.interface["inputs"], input_name, "input")
-        self.output_spec = _select_io(self.interface["outputs"], output_name, "output")
+        self._state_map = dict(state or {})
+        self.input_spec = _select_io(
+            self._without_state("inputs", self._state_map), input_name, "input"
+        )
+        self.output_spec = _select_io(
+            self._without_state("outputs", self._state_map.values()),
+            output_name,
+            "output",
+        )
         self.input_name = self.input_spec["name"]
         self.output_name = self.output_spec["name"]
         unknown_rank = _unknown_rank_inputs(self.path)
@@ -144,6 +158,24 @@ class OnnxRunner:
         input_specs = {s["name"]: s for s in self.interface["inputs"].values()}
         self._extra_feed = {}
         self._expand_batch = set()
+        self._state_zeros = {}
+        for name in self._state_map:
+            if name in (extra_inputs or {}):
+                raise ValueError(f"{name!r} is in both state and extra_inputs")
+            if name in unknown_rank:
+                raise ValueError(f"State input {name!r} has no shape in the model")
+            shape = input_specs[name]["shape"]
+            # Free layer or batch axes are 1 here. The last axis is the memory
+            # size, which cannot be guessed.
+            if shape and not _static_dim(shape[-1]):
+                raise ValueError(
+                    f"State input {name!r} has no fixed size in the model: {list(shape)}"
+                )
+            self._state_zeros[name] = np.zeros(
+                [dim if _static_dim(dim) else 1 for dim in shape],
+                dtype=_numpy_dtype(np, input_specs[name]["dtype"], name),
+            )
+        self._state = dict(self._state_zeros)
         primary_batch_dim = (
             self.input_shape[0]
             if self.input_shape is not None and len(self.input_shape) >= 2
@@ -183,12 +215,15 @@ class OnnxRunner:
         missing_inputs = [
             name
             for name in input_specs
-            if name != self.input_name and name not in self._extra_feed
+            if name != self.input_name
+            and name not in self._extra_feed
+            and name not in self._state_map
         ]
         if missing_inputs:
             names = ", ".join(missing_inputs)
             raise ValueError(
-                f"ONNX model requires additional input(s) ({names}); pass extra_inputs"
+                f"ONNX model requires additional input(s) ({names}); pass extra_inputs, "
+                "or state if they are the policy's memory"
             )
 
         options = ort.SessionOptions()
@@ -208,22 +243,55 @@ class OnnxRunner:
         self._np = np
         self._seed = None
 
+    def _without_state(self, side, names):
+        """The model's tensors on one side, leaving out the memory ones."""
+        names = list(names)
+        specs = self.interface[side]
+        available = [spec["name"] for spec in specs.values()]
+        for name in names:
+            if name not in available:
+                raise ValueError(
+                    f"Unknown ONNX {side[:-1]} {name!r} in state; "
+                    f"available {side}: {', '.join(available)}"
+                )
+        if len(set(names)) != len(names):
+            raise ValueError("Each state output can feed only one input")
+        return {key: spec for key, spec in specs.items() if spec["name"] not in names}
+
     def reset(self, seed=None):
-        """Reset episode state before a rollout."""
+        """Reset episode state, including a policy's memory, before a rollout."""
         self._seed = seed
+        self._state = dict(self._state_zeros)
 
     def _run_array(self, arr):
         feed = {self.input_name: arr}
         batch = arr.shape[0] if arr.ndim >= 2 else 1
+        if self._state_map and batch > 1:
+            raise ValueError(
+                "A policy with memory runs one observation at a time; got a batch of "
+                f"{batch}. Use onnx_same_input for a recorded sequence"
+            )
         for name, extra in self._extra_feed.items():
             if name in self._expand_batch and extra.shape[0] == 1 and batch > 1:
                 feed[name] = self._np.repeat(extra, batch, axis=0)
             else:
                 feed[name] = extra
-        (out,) = self.session.run([self.output_name], feed)
+        feed.update(self._state)
+        out, *memory = self.session.run(
+            [self.output_name, *self._state_map.values()], feed
+        )
+        for name, value in zip(self._state_map, memory):
+            if value.shape != self._state_zeros[name].shape:
+                raise ValueError(
+                    f"State output {self._state_map[name]!r} has shape {value.shape}, "
+                    f"but {name!r} needs {self._state_zeros[name].shape}"
+                )
+        self._state = dict(zip(self._state_map, memory))
         return self._np.asarray(out)
 
     def _run_rows(self, rows):
+        if self._state_map and len(rows) > 1:
+            raise ValueError("A policy with memory runs one observation at a time")
         outs = []
         for row in rows:
             out = self._run_array(self._np.asarray(row))
@@ -311,13 +379,16 @@ class OnnxRunner:
         return self.predict(obs)
 
 
-def onnx_runner(path, *, input_name=None, output_name=None, extra_inputs=None):
+def onnx_runner(
+    path, *, input_name=None, output_name=None, extra_inputs=None, state=None
+):
     """Create a deterministic CPU :class:`OnnxRunner` for an ONNX policy."""
     return OnnxRunner(
         path,
         input_name=input_name,
         output_name=output_name,
         extra_inputs=extra_inputs,
+        state=state,
     )
 
 
@@ -328,6 +399,7 @@ def onnx_same_input(
     input_name=None,
     output_name=None,
     extra_inputs=None,
+    state=None,
     seed=None,
 ):
     """Evaluate an ONNX policy on a sequence of recorded observations.
@@ -337,7 +409,8 @@ def onnx_same_input(
     an iterable of 1D observation vectors, or a :class:`policydiff.Run`.
     Returns a NumPy array of shape ``(steps, action_dim)`` (or
     ``(steps, *action_shape)`` for multi-row actions) computed step by step for
-    bit-exact parity with :meth:`OnnxRunner.predict`.
+    bit-exact parity with :meth:`OnnxRunner.predict`. A policy with memory
+    (``state``) starts from zero and remembers the observations before each one.
     """
     np, _ = _require_onnxruntime()
     if isinstance(path, OnnxRunner):
@@ -352,12 +425,15 @@ def onnx_same_input(
             )
         if extra_inputs is not None:
             raise ValueError("Pass extra_inputs when constructing OnnxRunner")
+        if state is not None:
+            raise ValueError("Pass state when constructing OnnxRunner")
     else:
         runner = OnnxRunner(
             path,
             input_name=input_name,
             output_name=output_name,
             extra_inputs=extra_inputs,
+            state=state,
         )
 
     if isinstance(observations, Run):
