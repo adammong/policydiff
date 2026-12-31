@@ -404,10 +404,11 @@ def main():
         "--version", action="version", version=f"%(prog)s {get_version()}"
     )
     cmd = parser.add_subparsers(dest="command")
-    from . import diff, importer, parity, policy_info, revisions, scan, video
+    from . import diff, importer, parity, policy_info, rank, revisions, scan, video
 
     diff.register(cmd)
     scan.register(cmd)
+    rank.register(cmd)
     importer.register(cmd)
     parity.register(cmd)
     policy_info.register(cmd)
@@ -662,6 +663,8 @@ def main():
             return importer.run(args)
         if args.command == "scan":
             return scan.run(args)
+        if args.command == "rank":
+            return rank.run(args)
         if args.command == "replay":
             return replay_command(args)
         if args.command == "parity":

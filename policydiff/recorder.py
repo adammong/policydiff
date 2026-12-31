@@ -1160,12 +1160,29 @@ def save_episodes(path, episodes):
     _write_json(path, payload)
 
 
-def record_gym(env, predict, name, seed, steps=1000):
-    """Gymnasium with flat Box observations and actions, PolicyRunner or predict(obs)."""
+def record_gym(env, predict, name, seed, steps=1000, *, attach_model=False):
+    """Gymnasium with flat Box observations and actions, PolicyRunner or predict(obs).
+
+    Sets ``run.outcome`` to how the episode ended. ``attach_model=True`` adds the robot's
+    geometry and pose for 3D replay, and needs a MuJoCo environment.
+    """
     from .runners import _rollout_gym
 
-    run, _, _ = _rollout_gym(env, predict, name, seed, steps=steps, capture_obs=False)
-    return run
+    if not attach_model:
+        run, outcome, _ = _rollout_gym(env, predict, name, seed, steps=steps)
+        run.outcome = outcome
+        return run
+    sim = env.unwrapped
+    if not hasattr(getattr(sim, "data", None), "qpos"):
+        raise ValueError("attach_model needs a Gymnasium environment built on MuJoCo")
+    from . import geometry
+
+    poses = []
+    run, outcome, _ = _rollout_gym(
+        env, predict, name, seed, steps=steps, before_step=lambda: poses.append(sim.data.qpos.copy())
+    )
+    run.outcome = outcome
+    return geometry.attach_model(run, sim.model, poses)
 
 
 def record_vector_gym(
@@ -1229,8 +1246,13 @@ def record_vector_gym(
     return recorder.runs
 
 
-def save_run(path, run, *, dt, seed=0, task="Robot", outcome="Recorded"):
-    """Write one side of a future two-file diff."""
+def save_run(path, run, *, dt, seed=0, task="Robot", outcome=None):
+    """Write one side of a future two-file diff.
+
+    The outcome defaults to the one the recorder set on the run.
+    """
+    if outcome is None:
+        outcome = getattr(run, "outcome", None) or "Recorded"
     _validate_dt(dt)
     seed = _validate_seed(seed)
     _validate_task(task)
