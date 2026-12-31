@@ -1,18 +1,24 @@
 import contextlib
 import csv
 import gzip
+import http.client
 import io
 import json
 import math
 import random
+import re
 import tempfile
+import threading
 import unittest
+from collections import Counter
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
 from policydiff.artifacts import paired
 from policydiff.cli import main as cli_main
 from policydiff.rank import mean_range, p_ahead, parse_column, rank, scenes_needed, terminal, wilson
+from policydiff.rank_view import Board, _handler
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -102,6 +108,12 @@ class Statistics(unittest.TestCase):
 
 
 class Ranking(Case):
+    def test_reading_in_parallel_gives_the_same_ranking(self):
+        for name, wins in (("a", 30), ("b", 12)):
+            for seed in range(40):
+                self.write(f"{name}/{seed}.json", [episode(seed, solved(seed < wins))])
+        self.assertEqual(rank([self.root], jobs=4, detail=True), rank([self.root], detail=True))
+
     def test_ranks_and_draws_the_line(self):
         self.policy("good", [True] * 18 + [False] * 2)
         self.policy("close", [True] * 16 + [False] * 4)
@@ -179,11 +191,11 @@ class Ranking(Case):
 
     def test_unknown_outcomes_are_reported(self):
         self.policy("a", [True] * 4)
-        self.write("b.json", [episode(i, solved(True)) for i in range(3)] + [episode(3, run("Policy", "Terminated"))])
+        self.write("b.json", [episode(i, solved(True)) for i in range(3)] + [episode(3, run("Policy", "Stopped"))])
         summary = rank([self.root])
         self.assertEqual(len(summary["scenes"]), 3)
         self.assertIn("1 of 8 runs don't say whether they succeeded and are left out", summary["notes"][0])
-        self.assertIn("'Terminated'", summary["notes"][0])
+        self.assertIn("'Stopped'", summary["notes"][0])
 
     def test_repeats_are_averaged(self):
         self.write("a/try-1.json", [episode(0, solved(True)), episode(1, solved(True))])
@@ -273,6 +285,20 @@ class Trust(Case):
             episode(i, solved(True) if i < 6 else run("Policy", "Crashed: out of memory")) for i in range(10)
         ])
         self.policy("c", [True] * 5 + [False] * 5)
+
+    def test_time_limits_are_failures_when_other_runs_are_marked_successes(self):
+        # Leaving them out would keep only the scenes both solved, and tie the two at 100%.
+        for name, wins in (("a", 9), ("b", 3)):
+            outcome = lambda i: "Success at step 2" if i < wins else "Time limit"
+            self.write(f"{name}.json", [episode(i, run(name, outcome(i))) for i in range(10)])
+        summary = rank([self.root])
+        self.assertEqual([p["value"] for p in summary["policies"]], [0.9, 0.3])
+        self.assertIn("8 runs ended with 'Time limit' and count as failures", summary["notes"][0])
+
+    def test_an_outcome_that_says_nothing_stays_unknown(self):
+        for name in ("a", "b"):
+            self.write(f"{name}.json", [episode(0, solved(True)), episode(1, solved(False)), episode(2, run("Policy"))])
+        self.assertEqual([p["value"] for p in rank([self.root])["policies"]], [0.5, 0.5])
 
     def test_hidden_failures_are_called_out(self):
         self.crashes()
@@ -411,6 +437,88 @@ class TieBreakers(Case):
         self.assertIsNone(scenes_needed([0.0] * 9, 0.05))
         # A gap of half a standard deviation at 5% and 80% power needs about 25 scenes.
         self.assertAlmostEqual(scenes_needed([1.5, -0.5] * 3, 0.05), 30, delta=3)
+
+
+class Page(Case):
+    def board(self, **kwargs):
+        summary = rank([self.root], detail=True, **kwargs)
+        return Board(summary, summary.pop("runs")), summary
+
+    def data(self, page):
+        return json.loads(re.search(r'<script type="application/json" id="data">(.*?)</script>', page, re.S)[1])
+
+    def test_serves_the_page_runs_and_pairs(self):
+        self.policy("a", [True, True], task="</script><b>")
+        self.policy("b", [True, False], task="</script><b>")
+        board, _ = self.board()
+        kind, page = board.respond("/")
+        self.assertEqual(kind, "text/html")
+        self.assertNotIn("</script><b>", page)
+        data = self.data(page)
+        self.assertEqual(data["scenes"][0]["task"], "</script><b>")
+        lost = data["grid"]["b"][1]
+        self.assertIs(data["runs"][lost]["success"], False)
+        self.assertEqual(json.loads(board.respond(f"/run/{lost}")[1])["frames"][1][1], 1.0)
+        self.assertIn('id="recordings"', board.respond(f"/pair/{data['grid']['a'][1]}/{lost}")[1])
+        for path in ("/run/99", "/run/-1", "/pair/0/99", "/model/none", "/../etc/passwd"):
+            self.assertIsNone(board.respond(path), path)
+
+    def test_a_scene_never_run_has_no_run(self):
+        self.policy("a", [True, True, False])
+        self.policy("b", [True])
+        board, _ = self.board(missing="fail")
+        self.assertEqual(self.data(board.page())["grid"]["b"][1:], [None, None])
+        self.assertGreater(board.save(self.root.parent / "page.html"), 0)
+
+    def test_models_are_sent_once(self):
+        with gzip.open(ROOT / "policydiff" / "arm.json.gz") as handle:
+            demo = json.load(handle)
+        demo = demo if isinstance(demo, dict) else demo[0]
+        for name, side in zip("ab", demo["runs"]):
+            self.write(f"{name}.json", [{**demo, "runs": [side]}])
+        board, _ = self.board()
+        first, second = (json.loads(board.respond(f"/run/{i}")[1]) for i in (0, 1))
+        self.assertEqual(first["model"], second["model"])
+        self.assertEqual(json.loads(board.respond(f"/model/{first['model']}")[1]), demo["model"])
+        self.assertEqual(len(first["poses"]), len(first["frames"]))
+        board.save(self.root.parent / "page.html")
+        saved = self.data((self.root.parent / "page.html").read_text(encoding="utf8"))["saved"]
+        self.assertEqual((len(saved["runs"]), len(saved["models"])), (2, 1))
+
+    def test_only_local_pages_can_read_recordings(self):
+        self.policy("a", [True])
+        self.policy("b", [False])
+        board, _ = self.board()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _handler(board))
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        for host, expected in (("localhost:9999", 200), ("127.0.0.1", 200), ("evil.example", 403)):
+            link = http.client.HTTPConnection("127.0.0.1", server.server_port)
+            link.request("GET", "/run/0", headers={"Host": host})
+            self.assertEqual(link.getresponse().status, expected, host)
+            link.close()
+
+    def test_html_works_with_json(self):
+        self.policy("a", [True])
+        self.policy("b", [False])
+        page = self.root.parent / "ranking.html"
+        code, out, err = self.cli(self.root, "--json", "--html", page)
+        self.assertEqual(code, 0)
+        self.assertNotIn("runs", json.loads(out))
+        self.assertIn("ranking.html", err)
+        self.assertTrue(page.exists())
+        self.assertEqual(self.cli(self.root, "--json", "--open")[0], 2)
+
+    def test_a_saved_page_covers_several_tasks(self):
+        for name, ok in (("a", True), ("b", False)):
+            for task in ("one", "two", "three"):
+                for seed in range(10):
+                    self.write(f"{name}/{task}-{seed}.json", [episode(seed, solved(ok), task=task)])
+        summary = rank([self.root], detail=True)
+        board = Board(summary, summary.pop("runs"))
+        kept = Counter(summary["scenes"][board.grid["a"].index(scene[0])]["task"] for scene in board._worth_saving())
+        self.assertEqual(sorted(kept.values()), [2, 3, 3])
 
 
 class NextStep(Case):

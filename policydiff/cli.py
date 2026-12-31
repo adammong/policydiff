@@ -171,7 +171,11 @@ def render_comparison(inputs, *, classic=False):
         if not trace:
             raise ValueError(f"Expected a recording in {source}")
         paths.append(trace)
-    episodes = paired(paths) if paths else read(None)
+    return render_episodes(paired(paths) if paths else read(None), classic=classic)
+
+
+def render_episodes(episodes, *, classic=False):
+    """Build the comparison page from paired episodes already in memory."""
     if any(
         ep.get("model")
         or any(r.get("skeleton") or r.get("motion") for r in ep["runs"])

@@ -237,12 +237,17 @@ def _is_finite_number(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value)
 
 
+def _all_finite(values):
+    """`all(_is_finite_number(x) for x in values)` for a list, at C speed when it holds plain numbers."""
+    from math import isfinite
+
+    if set(map(type, values)) <= {int, float}:
+        return all(map(isfinite, values))
+    return all(_is_finite_number(x) for x in values)
+
+
 def _is_vec(value, length):
-    return (
-        isinstance(value, list)
-        and len(value) == length
-        and all(_is_finite_number(x) for x in value)
-    )
+    return isinstance(value, list) and len(value) == length and _all_finite(value)
 
 
 def _has_mesh(meshes, key):
@@ -259,10 +264,13 @@ def _valid_mesh(mesh):
     return (
         isinstance(vertices, list)
         and len(vertices) % 3 == 0
-        and all(_is_finite_number(x) for x in vertices)
+        and _all_finite(vertices)
         and isinstance(faces, list)
         and len(faces) % 3 == 0
-        and all(_is_int(i) and 0 <= i and 3 * i < len(vertices) for i in faces)
+        and (
+            not faces
+            or (all(t is int for t in set(map(type, faces))) and min(faces) >= 0 and 3 * max(faces) < len(vertices))
+        )
     )
 
 
@@ -477,12 +485,8 @@ def geometry_issues(ep):
             if valid_n and (
                 not isinstance(pose, list)
                 or len(pose) != n
-                or any(
-                    not isinstance(p, list)
-                    or len(p) != 7
-                    or not all(_is_finite_number(x) for x in p)
-                    for p in pose
-                )
+                or not all(isinstance(p, list) and len(p) == 7 for p in pose)
+                or not _all_finite([x for p in pose for x in p])
             ):
                 issues.append(
                     Issue(
@@ -496,7 +500,7 @@ def geometry_issues(ep):
         for fi, q in enumerate(motion["qpos"]):
             if (
                 not isinstance(q, list)
-                or not all(_is_finite_number(x) for x in q)
+                or not _all_finite(q)
                 or any(j["column"] >= len(q) for j in valid_joints)
             ):
                 issues.append(

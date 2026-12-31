@@ -411,6 +411,19 @@ def interval(times, *, tol=DEFAULT_INTERVAL_TOL, fps=None, dt_tol=None):
     return dt
 
 
+_OUTCOME_STEP = re.compile(r"(\bstep )(\d+)", re.I)
+
+
+def _resampled_outcome(outcome: Any, times: list[float], grid: list[float]) -> Any:
+    """Move the step in an outcome such as "Success at step 300" to the resampled clock."""
+    match = _OUTCOME_STEP.search(outcome) if isinstance(outcome, str) else None
+    if match is None or not 1 <= int(match[2]) <= len(times):
+        return outcome
+    when = times[int(match[2]) - 1]
+    step = min(range(len(grid)), key=lambda i: abs(grid[i] - when)) + 1
+    return f"{outcome[:match.start(2)]}{step}{outcome[match.end(2):]}"
+
+
 def resample(run, timestamps, *, dt, method="linear", action_method="zoh"):
     """Resample a :class:`Run` onto a uniform grid with spacing ``dt``.
 
@@ -482,6 +495,8 @@ def resample(run, timestamps, *, dt, method="linear", action_method="zoh"):
     for attr in ("episode", "seed", "outcome", "policy"):
         if hasattr(run, attr):
             setattr(result, attr, getattr(run, attr))
+    if hasattr(result, "outcome"):
+        result.outcome = _resampled_outcome(result.outcome, time_list, grid_times)
     return result
 
 
@@ -733,16 +748,57 @@ class NativeAdapter:
         return result, float(ep["dt"])
 
 
-def _expand_parquet_fields(row: dict[str, Any], columns: list[str]) -> dict[str, float]:
+def _expand_parquet_fields(
+    row: dict[str, Any], columns: list[str], names: dict[str, list[str]] | None = None
+) -> dict[str, float]:
     out: dict[str, float] = {}
     for col in columns:
         val = row[col]
         if isinstance(val, (list, tuple)):
-            for i, x in enumerate(val):
-                out[f"{col} {i}"] = float(x)
+            labels = (names or {}).get(col) or [f"{col} {i}" for i in range(len(val))]
+            if len(labels) != len(val):
+                raise ValueError(f"Inconsistent width of {col} in LeRobot episode")
+            out.update((label, float(x)) for label, x in zip(labels, val))
         else:
             out[col] = float(val)
     return out
+
+
+def _lerobot_mapped_names(
+    info: dict[str, Any] | None,
+    row: dict[str, Any],
+    columns: list[str],
+    mapping: FieldMapping,
+) -> dict[str, list[str]]:
+    """Signal names for mapped LeRobot columns, using the dataset's own names where it has them."""
+    result: dict[str, list[str]] = {}
+    for col in columns:
+        if isinstance(row[col], (list, tuple)):
+            numbered = [f"{col} {i}" for i in range(len(row[col]))]
+            # A mapping that renames or converts "joint_state 0" relies on the numbered names.
+            used = any(name in mapping.renames or name in mapping.units for name in numbered)
+            result[col] = numbered if used else _lerobot_feature_names(info, col, col, len(row[col]))
+    every = [name for names in result.values() for name in names] + [c for c in columns if c not in result]
+    if len(set(every)) != len(every):
+        result = {
+            col: [n if n.startswith(f"{col} ") else f"{col}.{n}" for n in names]
+            for col, names in result.items()
+        }
+    return result
+
+
+def _lerobot_outcome(rows: list[dict[str, Any]]) -> str | None:
+    """The outcome in LeRobot's `next.success` column, or None when there isn't one."""
+    flags = []
+    for row in rows:
+        value = row.get("next.success")
+        if isinstance(value, (list, tuple)):
+            value = value[0] if len(value) == 1 else None
+        flags.append(value)
+    if all(flag is None for flag in flags):
+        return None
+    step = next((i for i, flag in enumerate(flags, 1) if flag), None)
+    return "Failure" if step is None else f"Success at step {step}"
 
 
 _V2_SHARD_RE = re.compile(r"episode_(\d+)\.parquet$")
@@ -1358,7 +1414,7 @@ def _read_shard_rows(
     if not _shard_may_contain_episode(pf, episode):
         return []
     cols = list(dict.fromkeys([*s_cols, *a_cols]))
-    for optional in ("timestamp", "frame_index", "index", "next.reward"):
+    for optional in ("timestamp", "frame_index", "index", "next.reward", "next.success"):
         if optional in names:
             cols.append(optional)
     table = pq.read_table(
@@ -1872,6 +1928,11 @@ def _build_lerobot_run(
     result = Run(name, source, has_rewards=has_reward)
     if seed is not None:
         result.seed = int(seed)
+    mapped_state = mapped_action = None
+    if field_mapping is not None and field_mapping.state is not None:
+        mapped_state = _lerobot_mapped_names(info, rows[0], field_mapping.state, field_mapping)
+    if field_mapping is not None and field_mapping.action is not None:
+        mapped_action = _lerobot_mapped_names(info, rows[0], field_mapping.action, field_mapping)
     for idx, row in enumerate(rows):
         if use_default_state:
             assert state_names is not None
@@ -1884,7 +1945,7 @@ def _build_lerobot_run(
             state = {k: float(v) for k, v in zip(state_names, state_vals, strict=True)}
         else:
             assert field_mapping is not None and field_mapping.state is not None
-            state = _expand_parquet_fields(row, field_mapping.state)
+            state = _expand_parquet_fields(row, field_mapping.state, mapped_state)
 
         if use_default_action:
             assert action_names is not None
@@ -1899,7 +1960,7 @@ def _build_lerobot_run(
             }
         else:
             assert field_mapping is not None and field_mapping.action is not None
-            action = _expand_parquet_fields(row, field_mapping.action)
+            action = _expand_parquet_fields(row, field_mapping.action, mapped_action)
 
         if field_mapping is not None:
             state, action = field_mapping.apply(state, action)
@@ -1910,6 +1971,10 @@ def _build_lerobot_run(
         )
         jpeg = jpegs[idx] if jpegs is not None else None
         result.log(state, action, reward=reward, jpeg=jpeg)
+
+    outcome = _lerobot_outcome(rows)
+    if outcome is not None:
+        result.outcome = outcome
 
     has_any_timestamp_col = any("timestamp" in row for row in rows)
     times = [row.get("timestamp") for row in rows] if has_any_timestamp_col else None

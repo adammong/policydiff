@@ -11,7 +11,9 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
 import random
+import re
 import shlex
 import sys
 from collections import Counter, OrderedDict
@@ -24,6 +26,7 @@ RECORDINGS = SUFFIXES + (".pdrec.jsonl", ".pdrec.jsonl.gz")
 CONFIDENCE = 0.95
 FLIPS = 10_000
 _EPS = 1e-9
+_ENDED = re.compile(r"\s*(time limit|terminated|truncated)[\s.!]*$", re.I)
 
 
 # --- Reading -------------------------------------------------------------------------
@@ -143,36 +146,52 @@ def _load(path):
     return episodes
 
 
-def collect(inputs, by=None, columns=()):
-    """Read every run once and keep only what ranking needs, so video never piles up."""
+def _read_file(path, columns):
+    """Every run in one file, reduced to what ranking needs, so video never piles up."""
+    episodes = _load(path)
+    if episodes is None:
+        return []
+    # Two files can open side by side only when all of this matches.
+    shape = frozenset((ep.get("task"), ep["seed"], ep["dt"], json.dumps(ep.get("signals"))) for ep in episodes)
+    return [
+        {
+            **_measure(ep, run, columns),
+            "episode": index,
+            "run": side,
+            "run_name": run.get("name") or "",
+            "paired": len(ep["runs"]) > 1,
+            "scene": (ep.get("task"), ep["seed"]),
+            "outcome": run.get("outcome"),
+            "score": run["score"],
+            "has_rewards": ep.get("has_rewards") is not False and run.get("has_rewards") is not False,
+            "file": path,
+            "shape": shape,
+        }
+        for index, ep in enumerate(episodes)
+        for side, run in enumerate(ep["runs"])
+    ]
+
+
+def _read_files(paths, columns, jobs):
+    """Read files in order. Large sets use several processes, since reading is mostly parsing."""
+    jobs = min(jobs, len(paths) // 16)
+    if jobs < 2:
+        return [_read_file(path, columns) for path in paths]
+    from concurrent.futures import ProcessPoolExecutor
+
+    with ProcessPoolExecutor(jobs) as pool:
+        return list(pool.map(_read_file, paths, [columns] * len(paths), chunksize=4))
+
+
+def collect(inputs, by=None, columns=(), jobs=1):
+    """Read every run once and work out which policy each one belongs to."""
+    located = locate(inputs)
+    found = iter(_read_files([path for _, files in located for path in files], columns, jobs))
     rows, notes = [], []
-    for label, files in locate(inputs):
-        before = len(rows)
-        for path in files:
-            episodes = _load(path)
-            if episodes is None:
-                continue
-            # Two files can open side by side only when all of this matches.
-            shape = frozenset(
-                (ep.get("task"), ep["seed"], ep["dt"], json.dumps(ep.get("signals"))) for ep in episodes
-            )
-            for index, ep in enumerate(episodes):
-                for side, run in enumerate(ep["runs"]):
-                    rows.append({
-                        **_measure(ep, run, columns),
-                        "episode": index,
-                        "run": side,
-                        "location": label,
-                        "run_name": run.get("name") or "",
-                        "paired": len(ep["runs"]) > 1,
-                        "scene": (ep.get("task"), ep["seed"]),
-                        "outcome": run.get("outcome"),
-                        "score": run["score"],
-                        "has_rewards": ep.get("has_rewards") is not False and run.get("has_rewards") is not False,
-                        "file": path,
-                        "shape": shape,
-                    })
-        if len(rows) == before:
+    for label, files in located:
+        mine = [{**row, "location": label} for _ in files for row in next(found)]
+        rows += mine
+        if not mine:
             notes.append(f"{label} has no recordings, so it is not ranked.")
     if not rows:
         raise ValueError("No recordings found")
@@ -405,15 +424,19 @@ def _side_by_side(first, second, scenes):
 
 
 def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_by="suite", min_scenes=1,
-         columns=(), success_outcomes=(), missing="skip"):
-    """Rank policies on the scenes they all ran. Returns a JSON-ready summary."""
+         columns=(), success_outcomes=(), missing="skip", detail=False, jobs=1):
+    """Rank policies on the scenes they all ran. Returns a JSON-ready summary.
+
+    `detail` adds every run behind the ranking under "runs", for the viewer. `jobs` is how
+    many processes may read files; a script that sets it needs an `if __name__` guard.
+    """
     columns = [parse_column(c) for c in columns]
     if metric == "reward" and success_score is not None:
         raise ValueError("--success-score needs --metric success")
     if metric == "reward" and success_outcomes:
         raise ValueError("--success-outcome needs --metric success")
     wanted = {str(o).strip().lower() for o in success_outcomes}
-    rows, notes, by = collect(inputs, by, columns)
+    rows, notes, by = collect(inputs, by, columns, jobs)
     if task:
         rows = [r for r in rows if task.lower() in str(r["scene"][0] or "").lower()]
         if not rows:
@@ -425,6 +448,17 @@ def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_b
                 row["success"] = row["has_rewards"] and row["score"] >= success_score
         else:
             row["success"] = succeeded(row, success_score)
+    if any(r["success"] for r in rows) and metric != "reward":
+        # Runs marked as successes make plain endings failures. Dropping them would keep only scenes everyone solved.
+        ended = [r for r in rows if r["success"] is None and _ENDED.match(r["outcome"] or "")]
+        for row in ended:
+            row["success"] = False
+        if ended:
+            seen = ", ".join(f"'{text}'" for text in OrderedDict.fromkeys(r["outcome"] for r in ended))
+            notes.append(
+                f"{len(ended)} runs ended with {seen} and count as failures, because other runs are marked as "
+                "successes. If those endings are successes too, use --success-outcome."
+            )
     if metric is None:
         known = success_score is not None or any(r["success"] is not None for r in rows)
         metric = "success" if known else "reward"
@@ -580,6 +614,10 @@ def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_b
         "compare": _side_by_side(policies[table[0]["policy"]], policies[table[1]["policy"]], shared),
         "notes": notes,
     }
+    if detail:
+        summary["runs"] = {
+            p["policy"]: [policies[p["policy"]].get(scene, []) for scene in shared] for p in table
+        }
     return summary
 
 
@@ -662,7 +700,7 @@ def terminal(summary):
     if timed:
         lines.append(f"Time to success: {timed['note'][0].lower()}{timed['note'][1:]}.")
     if split > MAX_GROUPS:
-        lines.append(f"{split} groups are too many for columns. Use --csv to see each one, or --task to pick some.")
+        lines.append(f"{split} groups are too many for columns. Use --open or --csv to see each one, or --task to pick some.")
     if summary["compare"]:
         lines.append(f"\nWatch {table[0]['policy']} and {table[1]['policy']} where they differ:")
         lines.append("  policydiff compare " + " ".join(shlex.quote(p) for p in summary["compare"]))
@@ -726,11 +764,17 @@ def register(cmd):
         "--column", action="append", default=[], metavar="[LABEL=]STAT:SIGNAL",
         help=f"Add a tie-breaker from a recorded signal, such as 'Lowest torso=min:Observation 0'. STAT is {', '.join(STATS)}",
     )
+    p.add_argument("--open", action="store_true", help="Open the ranking in a browser and replay up to four policies together")
+    p.add_argument("--html", type=Path, help="Save that page as one offline file, with the runs most worth watching")
+    p.add_argument("--port", type=int, help="Port for --open (default: 8765, or a free one if that is taken)")
+    p.add_argument("--no-browser", action="store_true", help="With --open, only start the server")
     p.add_argument("--json", action="store_true", help="Machine-readable output, with every result")
     p.add_argument("--csv", type=Path, help="Write one row per policy and scene")
 
 
 def run(args):
+    if args.json and args.open:
+        raise ValueError("--json and --open can't be used together")
     summary = rank(
         args.inputs,
         by=args.by,
@@ -742,7 +786,10 @@ def run(args):
         columns=args.column,
         success_outcomes=args.success_outcome,
         missing=args.missing,
+        detail=args.open or bool(args.html),
+        jobs=os.cpu_count() or 1,
     )
+    runs = summary.pop("runs", None)
     if args.csv:
         write_csv(args.csv, summary)
     failed = int(args.strict and bool(summary["notes"]))
@@ -752,7 +799,16 @@ def run(args):
         print(terminal(summary))
         if args.csv:
             print(f"\nWrote {args.csv}")
+    if runs:
+        from .rank_view import Board
+
+        board = Board(summary, runs)
+        if args.html:
+            size = board.save(args.html)
+            print(f"\nWrote {args.html} ({size / 1e6:.1f} MB)", file=sys.stderr if args.json else sys.stdout)
     sys.stdout.flush()
     for note in summary["notes"]:
         print(f"note: {note}", file=sys.stderr)
+    if args.open:
+        board.serve(args.port, not args.no_browser)
     return failed

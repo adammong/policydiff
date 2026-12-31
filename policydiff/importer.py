@@ -22,6 +22,9 @@ from .adapters import (
     UnitSpec,
     _apply_mapping_to_run,
     _expand_parquet_fields,
+    _lerobot_mapped_names,
+    _lerobot_outcome,
+    _resampled_outcome,
     _infer_tabular_schema,
     _lerobot_feature_names,
     _lerobot_layout,
@@ -1456,7 +1459,7 @@ def _extract_raw_lerobot(
     if path.is_dir():
         dataset = _lerobot_layout(path)
         info = dataset["info"]
-        indexed_rows = _collect_dataset_rows(
+        indexed_rows, _ = _collect_dataset_rows(
             dataset, ep_id, state_cols=state_cols, action_cols=action_cols
         )
     else:
@@ -1480,17 +1483,22 @@ def _extract_raw_lerobot(
         if use_default_action
         else None
     )
+    mapped_state = None if state_names else _lerobot_mapped_names(info, rows[0], state_cols, field_mapping)
+    mapped_action = None if action_names else _lerobot_mapped_names(info, rows[0], action_cols, field_mapping)
     run = Run(ref.name or f"episode_{ep_id}", ref.source or "Hardware")
+    outcome = _lerobot_outcome(rows)
+    if outcome is not None:
+        run.outcome = outcome
     for row in rows:
         state = (
             {k: float(v) for k, v in zip(state_names, row["observation.state"], strict=True)}
             if use_default_state and state_names is not None
-            else _expand_parquet_fields(row, field_mapping.state)  # type: ignore[arg-type]
+            else _expand_parquet_fields(row, field_mapping.state, mapped_state)  # type: ignore[arg-type]
         )
         action = (
             {k: float(v) for k, v in zip(action_names, row["action"], strict=True)}
             if use_default_action and action_names is not None
-            else _expand_parquet_fields(row, field_mapping.action)  # type: ignore[arg-type]
+            else _expand_parquet_fields(row, field_mapping.action, mapped_action)  # type: ignore[arg-type]
         )
         if field_mapping is not None:
             state, action = field_mapping.apply(state, action)
@@ -1519,10 +1527,10 @@ def _episode_from_run(
     *,
     seed: int,
     task: str,
-    outcome: str = "Recorded",
+    outcome: str | None = None,
     timestamps: list[float] | None = None,
 ) -> dict[str, Any]:
-    run_dict = run.data(outcome)
+    run_dict = run.data(outcome or getattr(run, "outcome", None) or "Recorded")
     if timestamps is not None:
         run_dict["timestamps"] = timestamps
     ep: dict[str, Any] = {
@@ -1598,6 +1606,7 @@ def _resample_run_dict(
         if k not in ("timestamps", "alt_actions", "skeleton")
     }
     updated["frames"] = new_frames
+    updated["outcome"] = _resampled_outcome(updated.get("outcome"), times, grid_times)
     return updated
 
 

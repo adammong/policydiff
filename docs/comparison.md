@@ -138,7 +138,7 @@ policydiff rank runs/
 One recording file per policy works too, and so does listing paths: `policydiff rank a.json b.json c/`. Files that hold two policies, such as those from `benchmarks/sweep.py`, are split by the run name inside them. A baseline that appears in several of those files counts as one policy.
 
 - **Score.** Policies are ranked by success rate when the recordings say whether they succeeded, using the same outcome rules as [`scan`](#find-success-flips-across-a-benchmark), and by average total reward otherwise. `save_run(..., outcome="Success at step 84")` records a success.
-- **Defining success.** `--success-score 2000` counts a run as successful at that total reward. `--success-outcome "Time limit"` counts only runs with that outcome, which is what a walking robot needs: finishing means it never fell. Pass both for a walker, because a robot that stands still also finishes. With `--success-score` alone, a robot that scores enough and then falls still counts as a success, and a note says how many did.
+- **Defining success.** When some runs are marked `Success at step 84`, runs that only say `Time limit` or `Terminated` count as failures, and a note says how many. `--success-score 2000` counts a run as successful at that total reward. `--success-outcome "Time limit"` counts only runs with that outcome, which is what a walking robot needs: finishing means it never fell. Pass both for a walker, because a robot that stands still also finishes. With `--success-score` alone, a robot that scores enough and then falls still counts as a success, and a note says how many did.
 - **The line.** Policies below `clearly worse than` lost to the leader by more than luck explains, judged scene by scene. If scenes are a fair sample, the truly best policy stays above the line at least 95% of the time, however many policies you compare. Everything above the line is still in the running, so spend further episodes there.
 - **95% range** covers one policy's score on its own. Two ranges can overlap even when one policy clearly beats the other on the same scenes, so go by the line.
 - **Crashes and gaps.** Only scenes with a result from every policy count. If a policy crashed on the hard scenes, that hides its failures, so a note says which policies lack results. Pass `--missing fail` to count those scenes as failures, or `--min-scenes` to drop unfinished policies.
@@ -146,6 +146,33 @@ One recording file per policy works too, and so does listing paths: `policydiff 
 - **How many more scenes?** The output gives a rough lower guess of how many scenes would separate the top two, assuming the gap seen so far is real.
 - **Tasks.** `--task pick` ranks on matching tasks only. Up to six suites get a column each, or use `--group task` for a column per task.
 - **Output.** `--csv` writes one row per policy and scene. `--json` adds every result and range. The last line of the normal output is a command that opens the top two policies where they differ most.
+
+### Rank LeRobot recordings
+
+Save each evaluation episode as one file per policy and scene. Dataset folders and Hugging Face repo IDs both work, and a `next.success` column becomes the outcome.
+
+```python
+from policydiff import save_run
+from policydiff.adapters import lerobot
+
+run, dt = lerobot("user/eval_act", episode=3, name="act", dt=0.1)  # 10 Hz is enough to rank and watch
+save_run("runs/act/3.json.gz", run, dt=dt, seed=3, task="Tea bag")
+```
+
+`seed` must name the same starting scene for every policy, so use the dataset's own scene ID when episodes were run in a different order. If success is stored somewhere else, such as an `eval/success` column in the episode metadata, pass it as `save_run(..., outcome="Success")` or `outcome="Failure"`. Add `decode_video=True` for camera frames. To rank on other columns, such as joint positions, pass `mapping=FieldMapping(state=["joint_state"], action=["joint_action"])`.
+
+### Watch the front-runners
+
+```bash
+policydiff rank runs/ --open
+policydiff rank runs/ --html ranking.html
+```
+
+`--open` shows the ranking in a browser. Tick up to four policies to replay them on the same scene, overlaid or side by side. Next to the replay is a list of the scenes where the ticked policies differ most: one fails where others succeed, one falls, or one is slower. Click a scene to play it, or list only the scenes where one policy fails. With several tasks, a table shows how each ticked policy does on each task, and clicking a task narrows the list to it.
+
+- **What you see** depends on the recordings. A 3D robot needs a recorded model and poses (`attach_model=True` above, or the same option in the [simulator recorders](integrations.md)). Otherwise the page shows camera frames side by side, or only the signals.
+- **`--html`** saves the page as one offline file to share. It holds the whole ranking, and the runs of up to six front-runners on eight scenes where they differ most, taken from as many tasks as possible.
+- With two policies ticked, **Compare these two in detail** opens the full two-policy viewer (`--open` only).
 
 ### Tie-breakers
 
@@ -160,7 +187,7 @@ Success rate alone can hide a lot, so the ranking adds columns that the recordin
 | Action change | How fast the commands change. Lower is smoother |
 | Action size | How large the commands are. With torque control this is effort |
 
-The two action columns are relative to the leader, so 2× is twice the leader's. Every action channel counts equally, whatever its unit. Add your own from any recorded signal with `--column`, for example `--column "Lowest torso=min:Observation 0"`. It takes `min`, `max`, `mean`, `final` or `travel` (total movement). These columns don't change the order or the line.
+The two action columns are relative to the leader, so 2× is twice the leader's. Every action channel counts equally, whatever its unit. Add your own from any recorded signal with `--column`, for example `--column "Lowest torso=min:Observation 0"`. It takes `min`, `max`, `mean`, `final` or `travel` (total movement). These columns don't change the order or the line. On the page, a bold value beats every other policy above the line by more than luck.
 
 When several policies are still in the running, the leader's score is partly luck. Check it on new seeds before you rely on the number.
 
