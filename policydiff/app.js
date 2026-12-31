@@ -211,22 +211,36 @@ function detectEvents(j){
  // Hysteresis around the midpoint of the pooled 5th–95th percentile range, and a switch must
  // persist for 0.3 s, so gripper chatter does not count. Events are named by direction: for
  // gripper signals a drop is Close and a rise is Open (lower values assumed more closed).
+ // A gripper holding a wide object may never reach the midpoint, so gripper signals also switch
+ // after moving 25% of the range from their extreme since the last switch. If the midpoint rule
+ // is met within 1 s, its time is used. Mirrors detect() in milestones.py.
  const all=runs.flatMap(r=>r.frames.map(f=>f[j])).sort((a,b)=>a-b)
  if(!all.length)return runs.map(()=>[])
  const q=p=>all[Math.floor(p*(all.length-1)+.5)]
  const lo=q(.05),hi=q(.95);if(!(hi-lo>1e-9))return runs.map(()=>[])
  const mid=(lo+hi)/2,band=.1*(hi-lo),hold=Math.max(1,Math.floor(.3/ep.dt+.5)),grip=GRIP.test(signals[j][0])
+ const pastMid=(x,up)=>up?x>mid+band:x<mid-band
  return runs.map(r=>{
-  const v=r.frames.map(f=>f[j]),out=[],n={true:0,false:0};if(!v.length)return out
-  let high=v[0]>mid,run=0
+  const v=r.frames.map(f=>f[j]),rows=[],n={true:0,false:0};if(!v.length)return []
+  const c=v.map(x=>Math.min(hi,Math.max(lo,x))),first=v[0]>mid
+  let high=first,run=0,ext=c[0]
   for(let i=1;i<v.length;i++){
-   run=(high?v[i]<mid-band:v[i]>mid+band)?run+1:0
+   if(grip)ext=high?Math.max(ext,c[i]):Math.min(ext,c[i])
+   run=(grip?Math.abs(c[i]-ext)>.25*(hi-lo):pastMid(v[i],!high))?run+1:0
    if(run>=hold){
-    high=!high;run=0
-    out.push({row:i-hold+1,high,label:(high?(grip?'Open ':'Rise '):(grip?'Close ':'Fall '))+(++n[high])})
+    high=!high;run=0;rows.push(i-hold+1)
+    const held=c.slice(i-hold+1,i+1);ext=high?Math.max(...held):Math.min(...held)
    }
   }
-  return out
+  high=first
+  return rows.map((start,k)=>{
+   high=!high;let row=start
+   if(grip){
+    const end=Math.min((rows[k+1]??v.length)-1,start+Math.floor(1/ep.dt+.5),v.length-hold)
+    for(let i=start;i<=end;i++)if(v.slice(i,i+hold).every(x=>pastMid(x,high))){row=i;break}
+   }
+   return {row,high,label:(high?(grip?'Open ':'Rise '):(grip?'Close ':'Fall '))+(++n[high])}
+  })
  })
 }
 function pairEvents([a,b]){

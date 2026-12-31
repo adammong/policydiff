@@ -712,6 +712,37 @@ class RecorderTests(unittest.TestCase):
         self.assertEqual(subset.outcomes, {10: "Recorded", 30: "Terminated"})
 
     @unittest.skipUnless(
+        importlib.util.find_spec("gymnasium") and importlib.util.find_spec("mujoco"),
+        "gymnasium and mujoco required",
+    )
+    def test_record_gym_keeps_the_outcome_and_the_robot(self):
+        import gymnasium as gym
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "run.json"
+            env = gym.make("InvertedPendulum-v5", max_episode_steps=40)
+            try:
+                fell = recorder.record_gym(env, lambda obs: [3.0], "Push", seed=0, attach_model=True)
+                stood = recorder.record_gym(env, lambda obs: [3 * obs[1] + obs[3]], "Balance", seed=0)
+                qpos = env.unwrapped.model.nq
+            finally:
+                env.close()
+            self.assertEqual((fell.outcome, stood.outcome), ("Terminated", "Time limit"))
+            self.assertEqual(len(fell.motion["qpos"]), len(fell.frames))
+            # Each pose belongs to the observation the policy acted on, not the one after.
+            self.assertAlmostEqual(fell.motion["qpos"][0][0], fell.frames[0][1], places=6)
+            self.assertEqual(len(fell.motion["qpos"][0]), qpos)
+            recorder.save_run(path, fell, dt=0.04)
+            saved = json.loads(path.read_text())[0]
+            self.assertEqual(saved["runs"][0]["outcome"], "Terminated")
+            self.assertTrue(saved["model"]["geoms"])
+            recorder.save_run(path, fell, dt=0.04, outcome="Fell")
+            self.assertEqual(json.loads(path.read_text())[0]["runs"][0]["outcome"], "Fell")
+            pendulum = gym.make("Pendulum-v1")
+            with self.assertRaisesRegex(ValueError, "built on MuJoCo"):
+                recorder.record_gym(pendulum, lambda obs: [0.0], "Zero", seed=0, attach_model=True)
+
+    @unittest.skipUnless(
         importlib.util.find_spec("gymnasium") and importlib.util.find_spec("numpy"),
         "gymnasium and numpy required",
     )

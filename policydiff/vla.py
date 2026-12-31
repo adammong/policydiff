@@ -141,12 +141,34 @@ def _load(path, env_cfg, envs, device, rename_map):
 
 
 def _pin(env, index):
-    """Start sub-env 0 on initial state `index`; LIBERO otherwise advances it every reset."""
+    """Start every sub-env on initial state `index`; LIBERO otherwise advances it every reset.
+
+    Returns False when the simulator has no numbered initial states.
+    """
     try:
         env.get_attr("init_state_id")
     except AttributeError:
-        return
-    env.set_attr("init_state_id", [index] * env.num_envs)
+        pass
+    else:
+        env.set_attr("init_state_id", [index] * env.num_envs)
+        return True
+    # LeRobot 0.7.1's vector env exposes only a few attributes and builds its simulators on first use.
+    try:
+        env.call("_max_episode_steps")
+    except AttributeError:
+        pass
+    inner = [getattr(e, "unwrapped", e) for e in getattr(env, "_envs", [])]
+    if not inner or not all(hasattr(e, "init_state_id") for e in inner):
+        return False
+    for e in inner:
+        e.init_state_id = index
+    return True
+
+
+def _start(run):
+    """The state and camera frame recorded before the first action acts."""
+    row, states = run.frames[0], len(run.schema[0])
+    return row[1 : 1 + states], row[-1]
 
 
 def _rollouts(path, name, env_cfg, envs, plan, *, device, rename_map, image_size, max_steps):
@@ -157,7 +179,11 @@ def _rollouts(path, name, env_cfg, envs, plan, *, device, rename_map, image_size
     runs = []
     for suite, task_id, index, seed in plan:
         env = envs[suite][task_id]
-        _pin(env, index)
+        if not _pin(env, index) and getattr(env_cfg, "init_states", False):
+            raise ValueError(
+                f"Cannot set the initial state of {suite} task {task_id} with this LeRobot version, "
+                "so the two policies would start from different states"
+            )
         states, actions, frames = [], [], []
         capture = (lambda e: frames.append(_jpeg(e.call("render")[0], image_size))
                    ) if image_size else None
@@ -208,23 +234,29 @@ def compare(policy_a, policy_b, output, *, env="libero", task="libero_spatial", 
     options = {"task": task}
     if task_ids:
         options["task_ids"] = list(task_ids)
-    env_cfg = EnvConfig.get_choice_class(env)(**options)
-    envs = make_env(env_cfg, n_envs=1)
     device = _device(device)
-    plan = [(suite, t, k, seed + k) for suite, tasks in envs.items() for t in tasks
-            for k in range(episodes)]
     names = names or (policy_a.rstrip("/").split("/")[-1], policy_b.rstrip("/").split("/")[-1])
     if names[0] == names[1]:
         names = (names[0] + " (A)", names[1] + " (B)")
-    try:
-        sides = [_rollouts(p, n, env_cfg, envs, plan, device=device, rename_map=rename_map,
-                           image_size=image_size, max_steps=max_steps)
-                 for p, n in zip((policy_a, policy_b), names)]
-    finally:
-        close_envs(envs)
+    sides = []
+    for path, name in zip((policy_a, policy_b), names):
+        # Each policy gets new simulators: LIBERO places fixtures such as stoves and cabinets by
+        # how often it has been reset, so reusing them would move the furniture for policy B.
+        env_cfg = EnvConfig.get_choice_class(env)(**options)
+        envs = make_env(env_cfg, n_envs=1)
+        try:
+            plan = [(suite, t, k, seed + k) for suite, tasks in envs.items() for t in tasks
+                    for k in range(episodes)]
+            sides.append(_rollouts(path, name, env_cfg, envs, plan, device=device,
+                                   rename_map=rename_map, image_size=image_size, max_steps=max_steps))
+        finally:
+            close_envs(envs)
     data = []
     for (suite, task_id, index, ep_seed), (a, out_a, _, text), (b, out_b, _, _) in zip(plan, *sides):
         run_a, run_b = a.data(out_a), b.data(out_b)
+        if _start(a) != _start(b):
+            print(f"warning: {suite} task {task_id} episode {index} looks different at the start of "
+                  "the two runs, so they may not be comparable", file=sys.stderr)
         data.append(dict(format=FORMAT_VERSION, task=f"{suite} {task_id}: {text}".strip().rstrip(":"), signals=a.schema,
                          seed=ep_seed, dt=1 / env_cfg.fps, runs=[run_a, run_b]))
     Path(output).write_text(json.dumps(data, allow_nan=False), encoding="utf8")

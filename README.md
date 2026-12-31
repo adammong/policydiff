@@ -14,6 +14,7 @@ See where two robot policies behave differently on the same task. PolicyDiff com
 - **Find the split**: the first moment the runs diverge, and where the gap is largest.
 - **Scan a benchmark** for episodes that only one policy solves.
 - **Find dead zones**: which commands a policy ignores, and how closely it follows the rest.
+- **Pick the best of many**: rank policies on the same scenes, and see which are too close to call.
 - **Catch regressions** in CI when a new checkpoint scores lower.
 - **Compare the models**: size, structure, settings and weights.
 
@@ -69,11 +70,13 @@ With your own files, the first run is the baseline. Record both on the same task
 policydiff import run_a.mcap run_b.mcap -o pair.json.gz   # pair two logs
 policydiff check scored.json.gz --tolerance 5             # exit 1 if a return drops by more than 5
 policydiff video robot3d.json.gz -o both.mp4              # both robots in one scene
+policydiff rank runs/ --open                              # rank many policies, one folder of recordings each
 policydiff policies model_a model_b                       # compare the models, without running them
 ```
 
 - `import` stops if the logs don't match. Add `--yes` to fix sampling rates and signal order.
 - `check` needs rewards, and exits 2 if they are missing.
+- `rank` needs every policy run on the same seeds. `--open` replays up to four of them together. See [how it decides](docs/comparison.md#pick-the-best-of-many-policies).
 - `video` needs a recording with a 3D model, and `python -m pip install '.[overlay]'`.
 - LeRobot, ROS, MCAP, HDF5 and Parquet need [extra packages](docs/integrations.md).
 

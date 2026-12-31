@@ -171,7 +171,11 @@ def render_comparison(inputs, *, classic=False):
         if not trace:
             raise ValueError(f"Expected a recording in {source}")
         paths.append(trace)
-    episodes = paired(paths) if paths else read(None)
+    return render_episodes(paired(paths) if paths else read(None), classic=classic)
+
+
+def render_episodes(episodes, *, classic=False):
+    """Build the comparison page from paired episodes already in memory."""
     if any(
         ep.get("model")
         or any(r.get("skeleton") or r.get("motion") for r in ep["runs"])
@@ -404,10 +408,21 @@ def main():
         "--version", action="version", version=f"%(prog)s {get_version()}"
     )
     cmd = parser.add_subparsers(dest="command")
-    from . import diff, importer, parity, policy_info, response, revisions, scan, video
+    from . import (
+        diff,
+        importer,
+        parity,
+        policy_info,
+        rank,
+        response,
+        revisions,
+        scan,
+        video,
+    )
 
     diff.register(cmd)
     scan.register(cmd)
+    rank.register(cmd)
     response.register(cmd)
     importer.register(cmd)
     parity.register(cmd)
@@ -665,6 +680,8 @@ def main():
             return scan.run(args)
         if args.command == "response":
             return response.run(args)
+        if args.command == "rank":
+            return rank.run(args)
         if args.command == "replay":
             return replay_command(args)
         if args.command == "parity":
