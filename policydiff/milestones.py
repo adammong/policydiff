@@ -12,6 +12,8 @@ import re
 GRIP = re.compile(r"grip|claw|finger", re.I)
 HOLD_SECONDS = 0.3
 ONSET_FRACTION = 0.2
+PARTIAL_FRACTION = 0.25
+PARTIAL_SECONDS = 1.0
 HOPPER_STATES = (
     "height",
     "pitch",
@@ -79,6 +81,10 @@ def detect(series, dt, name="", hold_seconds=HOLD_SECONDS):
     switch must persist for hold_seconds so brief chatter is ignored. Events are named by
     direction: for gripper-like signals a drop is Close and a rise is Open, assuming lower values
     are more closed; other signals use Fall and Rise.
+
+    A gripper holding a wide object may never reach the midpoint. So gripper-like signals also
+    switch when they move PARTIAL_FRACTION of the range away from their most open or closed value
+    since the last switch. If the midpoint rule is met within PARTIAL_SECONDS, its time is used.
     """
     pooled = sorted(v for values in series for v in values)
     if not pooled:
@@ -91,20 +97,43 @@ def detect(series, dt, name="", hold_seconds=HOLD_SECONDS):
     hold = max(1, _round_half_up(hold_seconds / dt))
     grip = bool(GRIP.search(name))
     words = {True: "Open" if grip else "Rise", False: "Close" if grip else "Fall"}
+    past_mid = lambda v, high: v > mid + band if high else v < mid - band
     out = []
     for values in series:
         if not values:
             out.append([])
             continue
-        high, run, counts, events = values[0] > mid, 0, {True: 0, False: 0}, []
+        rows, high, run, first = [], values[0] > mid, 0, values[0] > mid
+        clipped = [min(hi, max(lo, v)) for v in values]
+        extreme = clipped[0]
         for i in range(1, len(values)):
-            crossed = values[i] < mid - band if high else values[i] > mid + band
+            if grip:
+                v = clipped[i]
+                extreme = max(extreme, v) if high else min(extreme, v)
+                crossed = abs(v - extreme) > PARTIAL_FRACTION * (hi - lo)
+            else:
+                crossed = past_mid(values[i], not high)
             run = run + 1 if crossed else 0
             if run >= hold:
                 high, run = not high, 0
-                counts[high] += 1
-                row = i - hold + 1
-                events.append({"label": f"{words[high]} {counts[high]}", "high": high, "row": row, "seconds": round(row * dt, 6)})
+                rows.append(i - hold + 1)
+                held = clipped[i - hold + 1 : i + 1]
+                extreme = max(held) if high else min(held)
+        if grip:
+            limit = _round_half_up(PARTIAL_SECONDS / dt)
+            starts, high = rows + [len(values)], first
+            for k, start in enumerate(rows):
+                high = not high
+                for row in range(start, min(starts[k + 1] - 1, start + limit) + 1):
+                    held = values[row : row + hold]
+                    if len(held) == hold and all(past_mid(v, high) for v in held):
+                        rows[k] = row
+                        break
+        high, counts, events = first, {True: 0, False: 0}, []
+        for row in rows:
+            high = not high
+            counts[high] += 1
+            events.append({"label": f"{words[high]} {counts[high]}", "high": high, "row": row, "seconds": round(row * dt, 6)})
         out.append(events)
     return out
 
