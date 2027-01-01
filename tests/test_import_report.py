@@ -161,10 +161,67 @@ class Native(Case):
         self.assertEqual(self.codes(swapped), {"columns_look_swapped", "start_mismatch"})
 
 
+class Labelled(Case):
+    def test_a_run_labelled_a_success_may_be_shorter(self):
+        inputs = self.csv_pair(b={"steps": 80})
+        self.assertEqual(self.codes(inputs), {"duration_mismatch"})
+        labels = self.dir / "outcomes.csv"
+        labels.write_text("run,episode,outcome\nA,0,success\nB,0,success\n")
+        self.assertEqual(self.codes(inputs, outcomes=labels), set())
+        labels.write_text("run,episode,outcome\nA,0,success\nB,0,failure\n")
+        self.assertEqual(self.codes(inputs, outcomes=labels), {"duration_mismatch"})
+
+
+class Messages(Case):
+    def failing(self, inputs, **options):
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            try:
+                code = import_recordings(inputs, self.out, stream=printed, non_interactive=True, **options)
+            except ValueError as exc:
+                return None, str(exc)
+        return code, printed.getvalue()
+
+    def test_a_bad_value_names_its_file(self):
+        good, bad = self.csv_pair()
+        bad.write_text(bad.read_text().replace("\n0.100000,", "\n0.100000,nan,", 1).replace("nan,0.", "nan,", 1))
+        _, message = self.failing([good, bad])
+        self.assertIn(str(bad), message)
+        self.assertNotIn(str(good), message)
+
+    def test_degrees_against_radians_suggests_converting_not_renaming(self):
+        a = write_csv(self.dir / "a.csv", columns=("elbow (rad)",))
+        b = write_csv(self.dir / "b.csv", columns=("elbow (deg)",), scale=180 / math.pi)
+        code, text = self.failing([a, b])
+        self.assertEqual(code, 2)
+        self.assertIn('units: {"state.elbow (deg)": 0.01745329252}', text)
+        renames = {f"{g}.elbow (deg)": f"{g}.elbow (rad)" for g in ("state", "action")}
+        units = dict.fromkeys(renames, math.pi / 180)
+        self.assertEqual(self.codes([a, b], mapping={"renames": renames, "units": units}), set())
+
+    @unittest.skipUnless(has("h5py"), "hdf5 extra")
+    def test_dt_is_the_interval_of_a_file_that_stores_none(self):
+        import h5py
+
+        inputs = [self.dir / "a.hdf5", self.dir / "b.hdf5"]
+        for path in inputs:
+            with h5py.File(path, "w") as f:
+                f["observations/qpos"] = [[wave(i, 0)] for i in range(50)]
+                f["action"] = [[wave(i, 0)] for i in range(50)]
+        _, message = self.failing(inputs)
+        self.assertIn("--dt", message)
+        saved = self.dir / "map.json"
+        self.assertEqual(self.failing(inputs, dt=0.04, save_map=saved)[0], 0)
+        episode = json.loads(self.out.read_text())[0]
+        self.assertEqual((episode["dt"], len(episode["runs"][0]["frames"])), (0.04, 50))
+        self.assertEqual(self.failing(inputs, mapping=saved)[0], 0)
+
+
 @unittest.skipUnless(has("mcap_ros2"), "logs extra")
 class Bags(Case):
     def bag(self, name, *, steps=60, topics=("/arm/trajectory",), array=False, points=1,
-            effort=True, pause=None, every=1, second_arm=False):
+            effort=True, pause=None, every=1, second_arm=False,
+            second_until=10**9):
         from mcap_ros2.writer import Writer
 
         from tests.test_ros_commands import ARRAY, HEADER, JOINT_STATE, TRAJECTORY, ZERO
@@ -194,7 +251,7 @@ class Bags(Case):
                 state = {"header": HEADER, "name": ["a", "b"], "position": q, "velocity": [],
                          "effort": q if effort else []}
                 send("/joint_states", js, state, t + 1000)
-                if second_arm:
+                if second_arm and i < second_until:
                     send("/other/joint_states", js, {**state, "name": ["c", "d"]}, t + 2000)
             w.finish()
         return path
@@ -214,6 +271,19 @@ class Bags(Case):
         inputs = self.pair(second_arm=True)
         self.assertEqual(self.codes(inputs), {"several_state_sources"})
         self.assertEqual(self.codes(inputs, episode="/joint_states"), set())
+
+    def test_a_publisher_that_stops_early_is_reported(self):
+        inputs = self.pair(second_arm=True, second_until=20)
+        both = ["/joint_states", "/other/joint_states"]
+        self.assertEqual(self.codes(inputs, states=both), {"gaps_filled"})
+
+    def test_two_arms_merged_with_state(self):
+        inputs = self.pair(second_arm=True)
+        _, _, data = self.run_import(inputs)
+        self.assertIn("--state /joint_states --state /other/joint_states", data["warnings"][0]["next"])
+        self.assertEqual(self.codes(inputs, states=["/joint_states", "/other/joint_states"]), set())
+        side = self.run_import(inputs, states=["/joint_states", "/other/joint_states"])[2]["episodes"][0]["sides"][0]
+        self.assertEqual(side["state"]["signals"], ["a", "b", "c", "d"])
 
     def test_an_episode_number_meant_for_a_dataset_does_not_choose_the_arm(self):
         table = write_csv(self.dir / "many.csv", episodes=2, columns=("a", "b"), steps=60, hz=20.0)
@@ -239,7 +309,8 @@ class Bags(Case):
 
     def test_gaps_and_commands_faster_than_the_joint_states(self):
         self.assertEqual(self.codes([self.bag("a", steps=200), self.bag("b", steps=200, pause=30)]), {"gaps_filled"})
-        self.assertEqual(self.codes(self.pair(every=4)), {"command_samples_dropped"})
+        self.assertEqual(self.codes(self.pair(every=4)), set())  # sampled at the command rate
+        self.assertEqual(self.codes(self.pair(every=4), dt=0.05), {"command_samples_dropped"})
 
 
 if __name__ == "__main__":

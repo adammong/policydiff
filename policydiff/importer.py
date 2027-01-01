@@ -7,6 +7,7 @@ import copy
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import difflib
+import io
 import json
 import math
 from pathlib import Path
@@ -515,7 +516,11 @@ def _estimate_lag_between_runs(
     run_a: dict[str, Any] | None = None,
     run_b: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Estimate clock lag between two aligned episodes using simreal.tracking()."""
+    """A clock lag that most moving signals agree on, or None.
+
+    One signal that shifting happens to suit is usually the one that changed, so a lag counts
+    only when more than half of the moving signals show it and it brings each of them together.
+    """
     if "signals" not in ep_a or "signals" not in ep_b:
         return None
     if ep_a["signals"] != ep_b["signals"]:
@@ -529,27 +534,45 @@ def _estimate_lag_between_runs(
     max_shift = min(20, (min_len - 3) // 2)
     if max_shift < 1:
         return None
-    best: dict[str, Any] | None = None
-    best_gain = -1.0
-    for sig in ep_a["signals"][0]:
+    names = ep_a["signals"][0]
+    spreads = []
+    for i in range(len(names)):
+        values = [[row[1 + i] for row in run["frames"]] for run in (ra, rb)]
+        spreads.append(max(max(v) - min(v) for v in values))
+    moving = [n for n, spread in zip(names, spreads) if spread > 0.1 * max(spreads, default=0.0)]
+    aligned: list[dict[str, Any]] = []
+    for sig in moving:
         try:
             res = tracking(ra, rb, sig, dt_a, max_shift=max_shift, signals=ep_a["signals"])
         except ValueError:
             continue
-        gain = float(res["rmse"]) - float(res["aligned_rmse"])
-        shift_samples = int(round(res["lag_seconds"] / dt_a))
-        cand = {
-            "signal": sig,
-            "lag_seconds": float(res["lag_seconds"]),
-            "shift_samples": shift_samples,
-            "rmse": float(res["rmse"]),
-            "aligned_rmse": float(res["aligned_rmse"]),
-            "samples": int(res["samples"]),
-        }
-        if gain > best_gain:
-            best_gain = gain
-            best = cand
-    return best
+        if res.get("lag_seconds") is None:
+            continue
+        shift = int(round(res["lag_seconds"] / dt_a))
+        # A best shift at the edge of the search is not a lag that was found.
+        if not 0 < abs(shift) < max_shift or res["aligned_rmse"] >= 0.5 * res["rmse"]:
+            continue
+        aligned.append(
+            {
+                "signal": sig,
+                "lag_seconds": float(res["lag_seconds"]),
+                "shift_samples": shift,
+                "rmse": float(res["rmse"]),
+                "aligned_rmse": float(res["aligned_rmse"]),
+                "samples": int(res["samples"]),
+            }
+        )
+    best, support = None, 0
+    for c in aligned:
+        near = sum(
+            abs(o["shift_samples"] - c["shift_samples"]) <= 1 and o["shift_samples"] * c["shift_samples"] > 0
+            for o in aligned
+        )
+        if near > support:
+            best, support = c, near
+    if 2 * support <= len(moving):
+        return None
+    return {**best, "agreeing": support, "moving": len(moving)}
 
 
 def _find_unit_mismatches(
@@ -772,19 +795,17 @@ def _interactive_wizard_single(
             lag_info = _estimate_lag_between_runs(
                 ep, ep, run_a=ep["runs"][0], run_b=ep["runs"][1]
             )
-            has_lag = bool(origin_warnings) or (
-                lag_info is not None
-                and lag_info["shift_samples"] != 0
-                and lag_info["aligned_rmse"] < lag_info["rmse"] * 0.99
-            )
-            if not has_lag:
+            if not origin_warnings and lag_info is None:
                 continue
             print(f"\nClock lag check (episode {idx}):", file=out)
             for w in origin_warnings:
                 print(f"  {format_issue(w)}", file=out)
-            if lag_info is not None:
+            if lag_info is None:
+                print("  no lag that most signals agree on, so no trim is offered", file=out)
+            else:
                 print(
-                    f"  estimated via tracking({lag_info['signal']!r}): "
+                    f"  estimated via tracking({lag_info['signal']!r}), with {lag_info['agreeing']} of "
+                    f"{lag_info['moving']} moving signals agreeing: "
                     f"lag={lag_info['lag_seconds']:+.4g}s ({lag_info['shift_samples']:+d} sample(s)), "
                     f"rmse={lag_info['rmse']:.4g} -> aligned_rmse={lag_info['aligned_rmse']:.4g}",
                     file=out,
@@ -797,7 +818,7 @@ def _interactive_wizard_single(
                     if len(ep["runs"][run_idx]["frames"]) - trim_n >= 2:
                         if _ask_yes_no(
                             f"  Trim {trim_n} leading sample(s) from run {side.upper()}?",
-                            default=True,
+                            default=False,
                         ):
                             single_run_ep = dict(ep, runs=[ep["runs"][run_idx]])
                             trimmed = _trim_episode_leading(single_run_ep, trim_n)
@@ -1063,18 +1084,16 @@ def _interactive_wizard_pair(
             i for i in check_pair(cur_a, cur_b) if i.code == "time_origin_mismatch"
         ]
         lag_info = _estimate_lag_between_runs(cur_a, cur_b)
-        has_lag = bool(origin_warnings) or (
-            lag_info is not None
-            and lag_info["shift_samples"] != 0
-            and lag_info["aligned_rmse"] < lag_info["rmse"] * 0.99
-        )
-        if has_lag:
+        if origin_warnings or lag_info is not None:
             print("\nClock lag check:", file=out)
             for w in origin_warnings:
                 print(f"  {format_issue(w)}", file=out)
-            if lag_info is not None:
+            if lag_info is None:
+                print("  no lag that most signals agree on, so no trim is offered", file=out)
+            else:
                 print(
-                    f"  estimated via tracking({lag_info['signal']!r}): "
+                    f"  estimated via tracking({lag_info['signal']!r}), with {lag_info['agreeing']} of "
+                    f"{lag_info['moving']} moving signals agreeing: "
                     f"lag={lag_info['lag_seconds']:+.4g}s ({lag_info['shift_samples']:+d} sample(s)), "
                     f"rmse={lag_info['rmse']:.4g} -> aligned_rmse={lag_info['aligned_rmse']:.4g}",
                     file=out,
@@ -1087,7 +1106,7 @@ def _interactive_wizard_pair(
                     if len(target_ep["runs"][0]["frames"]) - trim_n >= 2:
                         if _ask_yes_no(
                             f"  Trim {trim_n} leading sample(s) from {side.upper()}?",
-                            default=True,
+                            default=False,
                         ):
                             trimmed = _trim_episode_leading(target_ep, trim_n)
                             if side == "b":
@@ -1160,6 +1179,16 @@ def _format_fix_hint(issue: Issue) -> str | None:
         src = fix.get("from")
         dst = fix.get("to")
         if src and dst:
+            base_src, unit_src = _split_unit(src)
+            base_dst, unit_dst = _split_unit(dst)
+            if unit_src and unit_dst and base_src == base_dst and unit_src.lower() != unit_dst.lower():
+                scale = _unit_conversion_scale(unit_src, unit_dst)
+                if scale is None:
+                    return f"convert {src!r} to {unit_dst} in the file; renaming it would leave the values as they are"
+                return (
+                    f"convert the values, not only the name: in a --map file set renames: {{{json.dumps(src)}: "
+                    f"{json.dumps(dst)}}} and units: {{{json.dumps(src)}: {scale:.10g}}}"
+                )
             return f"pass --map mapping.yaml to rename {src!r} -> {dst!r}"
         return "pass --map mapping.yaml to align signal names"
     if op == "align_lag":
@@ -1240,7 +1269,7 @@ def _plain_bag_errors(path: Path):
         if "Signal order changed" in str(exc):
             raise ValueError(
                 f"{path.name} has a topic that lists different joints from one message to the next, "
-                "which import can't combine. Publish all the joints in one message"
+                "which import can't read as measurements. Compare commands instead, with --action TOPIC"
             ) from exc
         raise
     except Exception as exc:
@@ -1248,6 +1277,17 @@ def _plain_bag_errors(path: Path):
             raise
         fix = f". Try: mcap recover {path.name} -o recovered.mcap" if path.suffix == ".mcap" else ""
         raise ValueError(f"{path.name} is incomplete or damaged{fix}") from exc
+
+
+@contextmanager
+def _naming_the_file(path: Path):
+    """Put the file's path on a reader's error that doesn't say which input it is about."""
+    try:
+        yield
+    except ValueError as exc:
+        if str(path) in str(exc):
+            raise
+        raise ValueError(f"{path}: {exc}") from exc
 
 
 def _episode_refs(adapter, path: Path) -> list[EpisodeRef]:
@@ -1808,7 +1848,8 @@ def _load_one_side(
     path: Path, adapter, *, record: Record, **options: Any
 ) -> tuple[dict[str, Any], bool]:
     if adapter.name not in _ROS_ADAPTERS:
-        ep, native = _read_side(path, adapter, record=record, **options)
+        with _naming_the_file(path):
+            ep, native = _read_side(path, adapter, record=record, **options)
     else:
         with _plain_bag_errors(path):
             ep, native = _read_side(path, adapter, record=record, **options)
@@ -1827,9 +1868,15 @@ def _read_side(
     task_override: str | None,
     stream: TextIO,
     actions: list[str] | None = None,
+    dt: float | None = None,
+    states: list[str] | None = None,
     record: Record,
 ) -> tuple[dict[str, Any], bool]:
     """Load one episode. ``episode_arg`` may be an entry already picked from _episode_catalog()."""
+    if states and adapter.name in _ROS_ADAPTERS:
+        if str(episode_arg or "").startswith("/"):
+            raise ValueError("Choose joint state topics with --state or with --episode, not both")
+        episode_arg = states[0]
     picked = isinstance(episode_arg, (EpisodeRef, dict))
     refs = _episode_refs(adapter, path) if adapter.name != "native" and not picked else None
     if adapter.name == "native":
@@ -1921,9 +1968,19 @@ def _read_side(
     topic = chosen_ref.meta.get("topic") or str(chosen_ref.id)
     if ros:
         record.topic = topic
+    if ros and states and not (actions or detect):
+        raise ValueError("--state merges topics for command recordings; the map asks for measured actions")
     if ros and (actions or detect):
         record.ros = {}
-        found = read_run(path, adapter.name, topic, chosen_ref.name, chosen_ref.source, actions, record.ros)
+        found = read_run(
+            path, adapter.name, topic, chosen_ref.name, chosen_ref.source, actions, record.ros,
+            more_states=(states or [])[1:], dt=dt,
+        )
+        if found is None and len(states or ()) > 1:
+            raise ValueError(
+                f"{path.name} has no command topic for the joints of {', '.join(states)}, so --state can't "
+                "merge them. Choose the command topics with --action"
+            )
         if found is not None and not actions and mapping is not None:
             # "velocity" and the like select JointState fields, which a command recording lacks.
             states, commands = map(set, found[0].schema)
@@ -1952,7 +2009,20 @@ def _read_side(
                 False,
             )
     try:
-        loaded_run, loaded_dt = adapter.load(path, chosen_ref, mapping=mapping)
+        try:
+            loaded_run, loaded_dt = adapter.load(path, chosen_ref, mapping=mapping)
+        except ValueError as exc:
+            if adapter.name != "hdf5" or "Cannot determine timestep" not in str(exc):
+                raise
+            if dt is None:
+                raise ValueError(
+                    f"{path} stores no sampling interval. Pass --dt SEC with the interval it was recorded at"
+                ) from exc
+            # The file has no interval of its own, so --dt is what it was recorded at.
+            chosen_ref.meta["dt"] = dt
+            record.took_dt = True
+            print(f"  {chosen_ref.name}: the file stores no sampling interval; reading it as {dt:g} s", file=stream)
+            loaded_run, loaded_dt = adapter.load(path, chosen_ref, mapping=mapping)
         if ros:
             note(loaded_run)
         return (
@@ -1992,7 +2062,8 @@ def _episode_catalog(path: Path, adapter) -> list[tuple[Any, str | None, int]] |
         return [(ep, ep.get("task"), ep.get("seed")) for ep in payload]
     if adapter.name in _ROS_ADAPTERS:
         return None  # A bag lists the topics of a single run.
-    return [(ref, ref.task, ref.seed) for ref in adapter.episodes(path)]
+    with _naming_the_file(path):
+        return [(ref, ref.task, ref.seed) for ref in adapter.episodes(path)]
 
 
 def _match_episodes(
@@ -2199,6 +2270,7 @@ def import_recordings(
     names: list[str] | None = None,
     source: str | None = None,
     actions: list[str] | None = None,
+    states: list[str] | None = None,
     robot: str | Path | None = None,
     save_map: str | Path | None = None,
     non_interactive: bool = False,
@@ -2229,6 +2301,8 @@ def import_recordings(
         dt = float(_validate_dt(dt))
     if policy_info and not policies:
         raise ValueError("--policy-info adds details to the models given with --policies")
+    if states:
+        states = [topic.removesuffix(":position") for topic in states]
     # Read the models first, so a bad one stops the import before any questions are asked.
     described = load_policies(policies, policy_info) if policies else None
     labels = read_labels(outcomes) if outcomes is not None else None
@@ -2274,6 +2348,8 @@ def import_recordings(
         resolved.append((adp, auto))
     if actions and not any(adp.name in _ROS_ADAPTERS for adp, _ in resolved):
         raise ValueError("--action chooses ROS topics. Use --map to choose columns in other formats")
+    if states and not any(adp.name in _ROS_ADAPTERS for adp, _ in resolved):
+        raise ValueError("--state chooses ROS joint state topics. Use --map to choose columns in other formats")
 
     # --- Single input path (paired native file OR single-run recording) ---
     if len(paths) == 1:
@@ -2319,6 +2395,8 @@ def import_recordings(
                 task_override=effective_task,
                 stream=out,
                 actions=actions,
+                dt=effective_dt,
+                states=states,
                 record=record,
             )
             if effective_seed is not None:
@@ -2327,6 +2405,8 @@ def import_recordings(
 
         as_read = episodes
         applied_fixes: list[str] = []
+        if effective_dt is not None and (record.ros.get("specs") or record.took_dt):
+            saved_map.dt = effective_dt  # it was used while reading, so no resampling records it
         if effective_dt is not None:
             new_eps = []
             for idx, ep in enumerate(episodes):
@@ -2409,6 +2489,7 @@ def import_recordings(
                 )
 
         if errors:
+            audit.check_lengths(episodes)
             audit.finish(out, err, failed=True)
             for issue in errors:
                 print(format_issue(issue), file=err)
@@ -2418,6 +2499,7 @@ def import_recordings(
 
         if labels:
             apply_labels(episodes, labels, out)
+        audit.check_lengths(episodes)
         if not audit.finish(out, err):
             return 2
 
@@ -2461,30 +2543,43 @@ def import_recordings(
         Returns the episode and the fixes applied, or None and advice for the user.
         """
         records = [Record(paths[0], adp_a.name), Record(paths[1], adp_b.name)]
-        ep_a, native_a = _load_one_side(
-            paths[0],
-            adp_a,
-            mapping=field_mapping,
-            episode_arg=pick_a,
-            run_name=name_a,
-            source=source,
-            task_override=effective_task,
-            stream=out,
-            actions=actions,
-            record=records[0],
-        )
-        ep_b, native_b = _load_one_side(
-            paths[1],
-            adp_b,
-            mapping=field_mapping,
-            episode_arg=pick_b,
-            run_name=name_b,
-            source=source,
-            task_override=effective_task,
-            stream=out,
-            actions=actions,
-            record=records[1],
-        )
+
+        def load(side: int, dt: float | None, stream: TextIO):
+            records[side] = Record(paths[side], (adp_a, adp_b)[side].name)
+            return _load_one_side(
+                paths[side],
+                (adp_a, adp_b)[side],
+                mapping=field_mapping,
+                episode_arg=(pick_a, pick_b)[side],
+                run_name=(name_a, name_b)[side],
+                source=source,
+                task_override=effective_task,
+                stream=stream,
+                actions=actions,
+                dt=dt,
+                states=states,
+                record=records[side],
+            )
+
+        ep_a, native_a = load(0, effective_dt, out)
+        ep_b, native_b = load(1, effective_dt, out)
+
+        if any(r.took_dt for r in records):
+            saved_map.dt = effective_dt
+
+        # Two bags with commands are sampled from their messages at one interval, so neither
+        # is resampled afterwards and no command is lost to the other run's rate.
+        read = [r.ros for r in records]
+        if all(r.get("specs") for r in read):
+            if effective_dt is not None:
+                saved_map.dt = effective_dt
+            else:
+                needed = [r["wanted_dt"] for r in read if r["wanted_dt"] < 0.9 * r["state_dt"]]
+                shared = min([max(float(ep_a["dt"]), float(ep_b["dt"])), *needed])
+                if float(ep_a["dt"]) != shared or float(ep_b["dt"]) != shared:
+                    if not _is_close_dt(float(ep_a["dt"]), float(ep_b["dt"])):
+                        print(f"  {prefix}sampling both runs every {shared:g} s", file=out)
+                    ep_a, ep_b = (load(side, shared, io.StringIO())[0] for side in (0, 1))
 
         for side, chosen, ep, other in (("A", pick_a, ep_a, ep_b), ("B", pick_b, ep_b, ep_a)):
             if numbered and chosen is None:
@@ -2566,13 +2661,7 @@ def import_recordings(
 
         lag_detected = False
         if prompt and not has_map and not errors:
-            lag_info = _estimate_lag_between_runs(ep_a, ep_b)
-            if (
-                lag_info is not None
-                and lag_info["shift_samples"] != 0
-                and lag_info["aligned_rmse"] < lag_info["rmse"] * 0.99
-            ):
-                lag_detected = True
+            lag_detected = _estimate_lag_between_runs(ep_a, ep_b) is not None
 
         should_wizard = prompt and (
             bool(errors)
@@ -2662,6 +2751,7 @@ def import_recordings(
     payload = [ep for ep, _ in results if ep is not None]
     if labels and len(payload) == len(results):
         apply_labels(payload, labels, out)
+    audit.check_lengths(payload)
     allowed = audit.finish(out, err, failed=len(payload) < len(results))
     if len(payload) < len(results):
         if len(results) > 1:
@@ -2797,6 +2887,12 @@ def register(subparsers) -> None:
         help="ROS topic holding the policy's commands, repeatable (default: detected)",
     )
     imp.add_argument(
+        "--state",
+        action="append",
+        metavar="TOPIC",
+        help="ROS JointState topic to read; repeat it to merge several by joint name (default: one is detected)",
+    )
+    imp.add_argument(
         "--policies",
         nargs="+",
         metavar="MODEL",
@@ -2841,6 +2937,7 @@ def run(args) -> int:
         names=args.names,
         source=args.source,
         actions=args.action,
+        states=args.state,
         robot=args.robot,
         save_map=args.save_map,
         non_interactive=args.non_interactive,

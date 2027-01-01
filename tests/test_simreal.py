@@ -73,6 +73,53 @@ class LagTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "max_shift"):
             estimate_lag(wave(), wave(), 0.1, -1)
 
+    def test_a_shift_at_the_search_limit_is_not_a_lag(self):
+        for limit in (3, 5):
+            r = estimate_lag(wave(), wave(9), 0.1, limit)
+            self.assertEqual((r["reliable"], r["reason"]), (False, "limit"))
+        self.assertTrue(estimate_lag(wave(), wave(3), 0.1, 5)["reliable"])
+
+    def test_a_shift_that_barely_helps_is_not_a_lag(self):
+        # B is A one sample late, under noise far larger than the delay matters.
+        r = estimate_lag(wave(), [v + 0.5 * (-1) ** i for i, v in enumerate(wave(1))], 0.1, 5)
+        self.assertEqual((r["lag_seconds"], r["reliable"], r["reason"]), (0.1, False, "weak"))
+
+    def test_flat_signals_have_no_lag(self):
+        r = estimate_lag([1.0] * 40, [1.0] * 40, 0.1, 5)
+        self.assertEqual((r["reliable"], r["reason"]), (False, "flat"))
+        r = estimate_lag(wave(), wave(), 0.1, 5)
+        self.assertEqual((r["lag_seconds"], r["reliable"], r["reason"]), (0, True, None))
+
+    def test_diff_says_when_there_is_no_lag(self):
+        pair(self.path, shift=30)
+        status, out, _ = invoke(["diff", self.path, "--lag", "--max-shift", "5"])
+        self.assertEqual(status, 0)
+        self.assertIn("none", out)
+        self.assertIn("best shift is at the search limit", out)
+        status, out, _ = invoke(["diff", self.path, "--lag", "--max-shift", "5", "--json"])
+        row = json.loads(out)["episodes"][0]["lag"][0]
+        self.assertEqual((row["reliable"], row["reason"]), (False, "limit"))
+
+    def test_import_suggests_no_trim_from_an_unreliable_lag(self):
+        from policydiff.importer import _estimate_lag_between_runs
+
+        def episode(**columns):
+            a = [[0.0, *(c[0][i] for c in columns.values()), 0.0] for i in range(80)]
+            b = [[0.0, *(c[1][i] for c in columns.values()), 0.0] for i in range(80)]
+            return {"signals": [list(columns), ["u"]], "dt": 0.1, "runs": [{"frames": a}, {"frames": b}]}
+
+        def estimate(**columns):
+            ep = episode(**columns)
+            return _estimate_lag_between_runs(ep, ep, run_b=ep["runs"][1])
+
+        # "far" is best aligned at the search limit, so it is no evidence of a lag.
+        far = ([0.03 * i for i in range(80)], [0.03 * (i - 60) for i in range(80)])
+        near = (wave(), wave(3))
+        self.assertIsNone(estimate(far=far))
+        self.assertIsNone(estimate(far=far, near=near))  # one signal of two is not most of them
+        got = estimate(far=far, near=near, also=near)
+        self.assertEqual((got["signal"], got["shift_samples"], got["agreeing"]), ("near", 3, 2))
+
     def test_saved_runs_match_in_memory_runs(self):
         live = tracking(self.a, self.b, "q", 0.02, 5)
         a, b = self.ep["runs"]

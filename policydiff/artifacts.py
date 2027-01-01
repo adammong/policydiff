@@ -1,5 +1,6 @@
 """Discover local artifacts and check their compatibility before comparing them."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 import difflib
 import gzip
@@ -7,6 +8,7 @@ import io
 import json
 import math
 import pickle
+import struct
 from statistics import median
 import zipfile
 import zlib
@@ -313,12 +315,22 @@ def discover(source, wanted):
         return found
     if path.is_dir():
         found = {}
-        for item in sorted(path.iterdir()):
+        items = sorted(path.iterdir())
+        # LeRobot keeps its normalisation statistics beside the model, in files of their own.
+        model = [p for p in items if p.suffix.lower() in WEIGHTS and not _is_processor_file(p)]
+        # Several safetensors files may be the shards of one model, which is then the folder.
+        sharded = len(model) > 1 and all(p.suffix.lower() == ".safetensors" for p in model)
+        if sharded and "weights" in wanted:
+            _safetensors_files(path)
+            found["weights"] = path
+        for item in items:
             if is_orbax(item):
                 kind = "weights"
             elif not item.is_file():
                 continue
             elif (ext := item.suffix.lower()) in WEIGHTS:
+                if sharded or model and _is_processor_file(item):
+                    continue
                 kind = "weights"
             elif (
                 Path(item_name := item.name.lower().removesuffix(".gz")).stem
@@ -1642,6 +1654,85 @@ def _torchscript_runtime():
     )
 
 
+def _is_processor_file(path):
+    return path.suffix.lower() == ".safetensors" and "processor" in path.name
+
+
+def _safetensors_files(folder):
+    """The shards of the one model in a folder, as `policydiff policies` picks them."""
+    from .policy_info import _files
+
+    files = _files(folder)
+    if not files or files[0].suffix.lower() != ".safetensors":
+        raise ValueError(f"No model weights in {folder}. Pass explicit files.")
+    return files
+
+
+def _float8_table(np, exponent_bits):
+    """Every value of an 8-bit float: float8_e4m3fn (4) or float8_e5m2 (5)."""
+    code = np.arange(256)
+    mantissa_bits = 7 - exponent_bits
+    exponent = (code >> mantissa_bits) & ((1 << exponent_bits) - 1)
+    mantissa = code & ((1 << mantissa_bits) - 1)
+    bias = (1 << (exponent_bits - 1)) - 1
+    fraction = mantissa / (1 << mantissa_bits)
+    value = np.where(exponent == 0, fraction * 2.0 ** (1 - bias), (1 + fraction) * 2.0 ** (exponent - bias))
+    top = exponent == (1 << exponent_bits) - 1
+    if exponent_bits == 5:  # infinity and NaN, as in IEEE
+        value = np.where(top, np.where(mantissa == 0, np.inf, np.nan), value)
+    else:  # e4m3fn has no infinity and one NaN
+        value = np.where(top & (mantissa == (1 << mantissa_bits) - 1), np.nan, value)
+    return np.where(code >= 128, -value, value).astype(np.float32)
+
+
+class _SafeTensors(Mapping):
+    """The tensors of safetensors files, each read when asked for and not kept.
+
+    NumPy has no bfloat16 or float8, so those come as float32, which holds them exactly.
+    """
+
+    _TYPES = {
+        "float64": "<f8", "float32": "<f4", "float16": "<f2", "int64": "<i8", "int32": "<i4", "int16": "<i2",
+        "int8": "i1", "uint8": "u1", "bool": "?", "u16": "<u2", "u32": "<u4", "u64": "<u8",
+        "bfloat16": "<u2", "float8_e4m3fn": "u1", "float8_e5m2": "u1",
+    }
+
+    def __init__(self, files):
+        from .policy_info import _safetensors
+
+        self._tensors = {}
+        for path in files:
+            for t in _safetensors(path):
+                if t.name in self._tensors:
+                    raise ValueError(f"Tensor {t.name} is in two files. They are not parts of one model")
+                if t.dtype not in self._TYPES:
+                    raise ValueError(f"Tensor {t.name} is {t.dtype}, which isn't supported")
+                self._tensors[t.name] = t
+
+    def __len__(self):
+        return len(self._tensors)
+
+    def __iter__(self):
+        return iter(self._tensors)
+
+    def __getitem__(self, name):
+        import numpy as np
+
+        t = self._tensors[name]
+        path, start, _ = t.at
+        raw = np.fromfile(path, dtype=self._TYPES[t.dtype], count=t.size, offset=start)
+        if raw.size != t.size:
+            raise ValueError(f"Cannot read tensor checkpoint {path}")
+        if t.dtype == "bfloat16":  # the high half of a float32
+            wide = raw.astype(np.uint32)
+            del raw
+            wide <<= 16
+            raw = wide.view(np.float32)
+        elif t.dtype.startswith("float8"):
+            raw = _float8_table(np, 4 if t.dtype == "float8_e4m3fn" else 5)[raw]
+        return raw.reshape(t.shape)
+
+
 def weights(path, *, allow_torchscript=False):
     from . import jax_checkpoints as jc
 
@@ -1662,7 +1753,9 @@ def weights(path, *, allow_torchscript=False):
         raise ValueError("Install the weights extra for checkpoints") from exc
     ext = path.suffix.lower()
     try:
-        if path.is_dir():
+        if path.is_dir() and not is_orbax(path) and any(path.glob("*.safetensors")):
+            raw = _SafeTensors(_safetensors_files(path))
+        elif path.is_dir():
             raw = jc.orbax_tensors(path)
         elif ext == ".msgpack":
             raw = jc.msgpack_tensors(path)
@@ -1672,13 +1765,10 @@ def weights(path, *, allow_torchscript=False):
             with np.load(path, allow_pickle=False) as archive:
                 raw = dict(archive)
         elif ext == ".safetensors":
-            from safetensors import SafetensorError
-            from safetensors.numpy import load_file
-
             try:
-                raw = load_file(str(path))
-            except SafetensorError as exc:
-                raise ValueError(f"Cannot read tensor checkpoint {path}") from exc
+                raw = _SafeTensors([path])
+            except (ValueError, KeyError, TypeError, IndexError, AttributeError, struct.error) as exc:
+                raise ValueError(f"Cannot read tensor checkpoint {path}: {exc}") from exc
         elif torchscript:
             torch = _torchscript_runtime()
 
@@ -1814,6 +1904,22 @@ def _integer_norms(x, y):
     return delta, na, nb, dot
 
 
+def _float_norms(x, y, chunk=1 << 20):
+    """|y - x|, |x|, |y| and x·y in float64, a piece at a time so a large tensor isn't copied whole."""
+    import numpy as np
+
+    x, y = x.reshape(-1), y.reshape(-1)
+    delta = na = nb = dot = np.float64(0)
+    for i in range(0, x.size, chunk):
+        u, v = x[i : i + chunk].astype(float), y[i : i + chunk].astype(float)
+        na += u @ u
+        nb += v @ v
+        dot += u @ v
+        v -= u
+        delta += v @ v
+    return float(np.sqrt(delta)), float(np.sqrt(na)), float(np.sqrt(nb)), float(dot)
+
+
 def compare_weights(a, b):
     import numpy as np
 
@@ -1834,10 +1940,7 @@ def compare_weights(a, b):
             if integers and max(x.dtype.itemsize, y.dtype.itemsize) > 4:
                 delta, na, nb, dot = _integer_norms(x, y)
             else:
-                u, v = x.astype(float).ravel(), y.astype(float).ravel()
-                na, nb = float(np.linalg.norm(u)), float(np.linalg.norm(v))
-                delta = float(np.linalg.norm(v - u))
-                dot = float(u @ v)
+                delta, na, nb, dot = _float_norms(x, y)
             row.update(
                 status="changed" if delta else "equal",
                 l2=delta,
