@@ -564,7 +564,8 @@ def read_run(
         count = "a pause" if len(gaps) == 1 else f"{len(gaps)} pauses"
         notes.append(f"has {count} of up to {max(gaps):.1f} s, so it may hold several episodes; the pauses are filled in")
     if len(sources) > 1:
-        notes.append(f"merged joint states by name from {len(sources)} publishers on {', '.join(state_topics)}")
+        who = f"{len(sources)} publishers on " if len(sources) > len(state_topics) else ""
+        notes.append(f"merged joint states by name from {who}{', '.join(state_topics)}")
     followed = [t for t in by_topic if stats[t]["multi"] > stats[t]["untimed"]]
     if followed:
         notes.append(f"follows the trajectories on {', '.join(followed)} in time_from_start")

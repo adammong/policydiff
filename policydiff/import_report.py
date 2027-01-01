@@ -358,12 +358,15 @@ class ImportReport:
         state_topic = record.topic
         specs = seen.get("specs") or []
         used = [s.topic for s in specs]
-        info["state"]["source"] = f"{state_topic}:position" if specs else state_topic
+        read_states = seen.get("state_topics") or [state_topic]
+        info["state"]["source"] = [f"{t}:position" for t in read_states] if len(read_states) > 1 else (
+            f"{state_topic}:position" if specs else state_topic
+        )
         if specs:
             info["action"]["source"] = [f"{s.topic}:{s.field or 'data'}" for s in specs]
             info["joints"] = seen.get("joints")
             info["start_offset_s"] = seen.get("start_offset_s")
-            info["samples"]["state_messages"] = topics.get(state_topic, ("", 0))[1]
+            info["samples"]["state_messages"] = seen.get("state_messages")
         else:
             fields = sorted({n.rsplit(" ", 1)[1] for n in info["action"]["signals"] if n.endswith((" effort", " velocity"))})
             info["action"]["source"] = [f"{state_topic}:{'/'.join(fields) or 'mapped fields'}"]
@@ -372,7 +375,7 @@ class ImportReport:
 
         commands, states = [], []
         for topic, (kind, count) in sorted(topics.items()):
-            if topic == state_topic or topic in used:
+            if topic in (seen.get("state_topics") or [state_topic]) or topic in used:
                 continue
             msg = firsts.get(topic)
             wordy = bool(ros.COMMAND_WORDS.search(topic))
@@ -403,11 +406,18 @@ class ImportReport:
         explicit_measure = self.mapping is not None and self.mapping.action is not None and all(
             re.match(r"(position|velocity|effort)(\.|$)", k) for k in self.mapping.action
         )
+        # Topics whose joints aren't read yet can be merged with the ones that are.
+        others = [
+            line.split(" ", 1)[0] for line in states
+            if joints and not joints & {str(n) for n in firsts[line.split(" ", 1)[0]].name}
+        ]
+        both = " ".join(f"--state {t}" for t in [state_topic, *others])
         if states and not record.picked_by_user:
+            merge = f", or {both} to compare all of their joints" if others else ""
             self.warn(
                 "several_state_sources",
                 f"measured joints came from {state_topic}; ignored {_listed(states)}",
-                f"pass --episode {state_topic} to keep that one, or --episode /other_topic for another",
+                f"pass --episode {state_topic} to keep that one, or --episode /other_topic for another{merge}",
                 label,
             )
         if specs and not self.actions:
@@ -420,7 +430,8 @@ class ImportReport:
                 self.warn(
                     "several_command_sources",
                     f"commands came from {_listed(used)}; ignored {_listed(commands)}",
-                    f"pass {chosen} to keep this choice, or --action with the topic the policy publishes",
+                    f"pass {chosen} to keep this choice, or --action with the topic the policy publishes"
+                    + (f"; commands for the joints of {_listed(others)} need {both}" if others else ""),
                     label,
                 )
             elif len(same_joints) > 1:

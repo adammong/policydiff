@@ -1241,7 +1241,7 @@ def _plain_bag_errors(path: Path):
         if "Signal order changed" in str(exc):
             raise ValueError(
                 f"{path.name} has a topic that lists different joints from one message to the next, "
-                "which import can't combine. Publish all the joints in one message"
+                "which import can't read as measurements. Compare commands instead, with --action TOPIC"
             ) from exc
         raise
     except Exception as exc:
@@ -1829,9 +1829,14 @@ def _read_side(
     stream: TextIO,
     actions: list[str] | None = None,
     dt: float | None = None,
+    states: list[str] | None = None,
     record: Record,
 ) -> tuple[dict[str, Any], bool]:
     """Load one episode. ``episode_arg`` may be an entry already picked from _episode_catalog()."""
+    if states and adapter.name in _ROS_ADAPTERS:
+        if str(episode_arg or "").startswith("/"):
+            raise ValueError("Choose joint state topics with --state or with --episode, not both")
+        episode_arg = states[0]
     picked = isinstance(episode_arg, (EpisodeRef, dict))
     refs = _episode_refs(adapter, path) if adapter.name != "native" and not picked else None
     if adapter.name == "native":
@@ -1923,11 +1928,19 @@ def _read_side(
     topic = chosen_ref.meta.get("topic") or str(chosen_ref.id)
     if ros:
         record.topic = topic
+    if ros and states and not (actions or detect):
+        raise ValueError("--state merges topics for command recordings; the map asks for measured actions")
     if ros and (actions or detect):
         record.ros = {}
         found = read_run(
-            path, adapter.name, topic, chosen_ref.name, chosen_ref.source, actions, record.ros, dt=dt
+            path, adapter.name, topic, chosen_ref.name, chosen_ref.source, actions, record.ros,
+            more_states=(states or [])[1:], dt=dt,
         )
+        if found is None and len(states or ()) > 1:
+            raise ValueError(
+                f"{path.name} has no command topic for the joints of {', '.join(states)}, so --state can't "
+                "merge them. Choose the command topics with --action"
+            )
         if found is not None and not actions and mapping is not None:
             # "velocity" and the like select JointState fields, which a command recording lacks.
             states, commands = map(set, found[0].schema)
@@ -2203,6 +2216,7 @@ def import_recordings(
     names: list[str] | None = None,
     source: str | None = None,
     actions: list[str] | None = None,
+    states: list[str] | None = None,
     robot: str | Path | None = None,
     save_map: str | Path | None = None,
     non_interactive: bool = False,
@@ -2278,6 +2292,8 @@ def import_recordings(
         resolved.append((adp, auto))
     if actions and not any(adp.name in _ROS_ADAPTERS for adp, _ in resolved):
         raise ValueError("--action chooses ROS topics. Use --map to choose columns in other formats")
+    if states and not any(adp.name in _ROS_ADAPTERS for adp, _ in resolved):
+        raise ValueError("--state chooses ROS joint state topics. Use --map to choose columns in other formats")
 
     # --- Single input path (paired native file OR single-run recording) ---
     if len(paths) == 1:
@@ -2324,6 +2340,7 @@ def import_recordings(
                 stream=out,
                 actions=actions,
                 dt=effective_dt,
+                states=states,
                 record=record,
             )
             if effective_seed is not None:
@@ -2482,6 +2499,7 @@ def import_recordings(
                 stream=stream,
                 actions=actions,
                 dt=dt,
+                states=states,
                 record=records[side],
             )
 
@@ -2813,6 +2831,12 @@ def register(subparsers) -> None:
         help="ROS topic holding the policy's commands, repeatable (default: detected)",
     )
     imp.add_argument(
+        "--state",
+        action="append",
+        metavar="TOPIC",
+        help="ROS JointState topic to read; repeat it to merge several by joint name (default: one is detected)",
+    )
+    imp.add_argument(
         "--policies",
         nargs="+",
         metavar="MODEL",
@@ -2857,6 +2881,7 @@ def run(args) -> int:
         names=args.names,
         source=args.source,
         actions=args.action,
+        states=args.state,
         robot=args.robot,
         save_map=args.save_map,
         non_interactive=args.non_interactive,

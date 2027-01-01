@@ -215,6 +215,14 @@ class Bags(Case):
         self.assertEqual(self.codes(inputs), {"several_state_sources"})
         self.assertEqual(self.codes(inputs, episode="/joint_states"), set())
 
+    def test_two_arms_merged_with_state(self):
+        inputs = self.pair(second_arm=True)
+        _, _, data = self.run_import(inputs)
+        self.assertIn("--state /joint_states --state /other/joint_states", data["warnings"][0]["next"])
+        self.assertEqual(self.codes(inputs, states=["/joint_states", "/other/joint_states"]), set())
+        side = self.run_import(inputs, states=["/joint_states", "/other/joint_states"])[2]["episodes"][0]["sides"][0]
+        self.assertEqual(side["state"]["signals"], ["a", "b", "c", "d"])
+
     def test_an_episode_number_meant_for_a_dataset_does_not_choose_the_arm(self):
         table = write_csv(self.dir / "many.csv", episodes=2, columns=("a", "b"), steps=60, hz=20.0)
         _, _, data = self.run_import([self.bag("a", second_arm=True), table], episode=1)
