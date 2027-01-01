@@ -24,6 +24,24 @@ Open **Comparison report** and choose seed 42. In the observations table, click 
 - **Peak** is the earliest largest absolute difference. MAE and RMSE use the original signal units. Correlation is undefined for constant inputs. Use `--frequency` with the analysis extra for the dominant non-DC FFT bin in Hz after mean removal and Hann windowing. Treat short, irregular and nonstationary signals with care.
 - **Failures only** filters for lower B returns. On seed 7 B scores 4.09 points less even though both policies reach the time limit. This flag measures reward regression, not task failure. Use `--json` for scripts. The diff command exits 0 on a successful comparison even when differences exist.
 
+## Find which signal diverged first
+
+```bash
+policydiff diff pair.json --divergence
+policydiff diff pair.json --divergence --hold 0.1 --json
+```
+
+`--divergence` lists every state and action signal that diverges in each episode, earliest first. A signal diverges once |B − A| is more than `--fraction` (default 0.1) of its range for `--hold` seconds (default 0.2). The first state signal listed is the one [`scan`](#find-success-flips-across-a-benchmark) reports. **Gap** is the largest difference during that first stretch, in the signal's own units (recordings without unit names show a bare number), and **% range** is the gap divided by the range. The [viewer](viewer.md) shows the same list under **All diverging signals**.
+
+Treat the list as a place to start looking, not a diagnosis.
+
+- Healthy runs drift apart too. A late start or a little sensor noise can be enough in a walking robot, so compare with a pair you know is healthy.
+- The earliest signal is not necessarily the cause.
+- The range covers both runs over the samples they share. A fall widens it, which can make that signal cross later or not at all.
+- Samples after the shorter run ends are ignored. A gap that starts less than `--hold` seconds before then is not listed, so try a shorter `--hold` for sudden falls.
+- Small signals are judged against their own range, so check the gap in units before you act on it. Constant signals and rounding noise (a range under one millionth of the signal's size, or under 0.000001) are left out.
+- The command compares raw time. It does not align gait phase, and it does not learn how much healthy runs vary.
+
 ## Files and training directories
 
 ```bash
