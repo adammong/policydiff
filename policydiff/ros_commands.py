@@ -329,13 +329,15 @@ def _never_reached(segments: dict[str, list[_Segment]], last: int) -> tuple[int,
             if not segment.times or len(segment.times) < 2:
                 continue
             times = segment.times
+            # Points whose successor was already due when the message arrived are skipped.
+            late = sum(t <= segment.arrive for t in times[1:])
             if i + 1 < len(made):
                 # A point is used if the one before it is passed with time to spare.
                 end = made[i + 1].arrive
-                cut = sum(times[k - 1] >= end - 0.1 * (times[k] - times[k - 1]) for k in range(1, len(times)))
+                cut = late + sum(times[k - 1] >= end - 0.1 * (times[k] - times[k - 1]) for k in range(1, len(times)))
             else:
                 # A plan that runs a moment past the end of the recording is not worth a warning.
-                cut = sum(t > last + 500_000_000 for t in times[1:])
+                cut = late + sum(t > last + 500_000_000 for t in times[1:])
             seen = messages.get(segment.arrive, (0, 0))
             messages[segment.arrive] = (max(seen[0], len(times)), max(seen[1], cut))
     return (
@@ -606,12 +608,19 @@ def read_run(
             late=late,
             borrowed=borrowed,
             state_topics=state_topics,
+            # The stamps that bear on the recording, with one on each side of it.
             state_series=[
-                (topic, [(s - state_stamps[0]) * 1e-9 for s in stamps])
+                (topic, [(s - state_stamps[0]) * 1e-9 for s in
+                         stamps[max(0, bisect_right(stamps, started) - 1) : bisect_left(stamps, last) + 1]])
                 for (topic, _names), (stamps, _values) in sources.items()
             ],
+            # Publishers that are silent at an end of the recording, where their joints are held.
+            state_held=[
+                (topic, len(names), max(0, stamps[0] - started) * 1e-9, max(0, last - stamps[-1]) * 1e-9)
+                for (topic, names), (stamps, _values) in sources.items()
+                if max(stamps[0] - started, last - stamps[-1]) > max(5e8, 5e9 * _median_step(stamps))
+            ],
             state_messages=sum(len(stamps) for stamps, _values in sources.values()),
-            state_tail=(last - state_stamps[-1]) * 1e-9,
             first_state=state_stamps[0],
             last_state=last,
             state_dt=state_dt,

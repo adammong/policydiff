@@ -170,6 +170,11 @@ class Trajectories(unittest.TestCase):
             found = read({"/joint_states": states(2, a=0.0), "/plan": (TRAJECTORY, [(ns(0), plan)])})
             self.assertEqual(found.info["points"]["/plan"]["unreached"], unreached)
 
+    def test_points_already_due_on_arrival_count_as_unused(self):
+        plan = trajectory([[float(k)] for k in range(10)], [k * 0.1 for k in range(10)], stamp=(START - 5e8) / 1e9)
+        found = read({"/joint_states": states(2, a=0.0), "/plan": (TRAJECTORY, [(ns(0), plan)])})
+        self.assertEqual(found.info["points"]["/plan"]["unreached"], 5)
+
     def test_a_newer_chunk_replaces_the_rest_of_the_one_before(self):
         def chunk(t):
             # Points from 0.3 s ahead are wrong, but the next chunk arrives before they are due.

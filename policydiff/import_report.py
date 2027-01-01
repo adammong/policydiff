@@ -209,6 +209,8 @@ class ImportReport:
         series = record.ros.get("state_series") or [(None, raw_times)]
         read_count = record.ros.get("state_messages") or len(raw_run["frames"])
         raw_times = max(series, key=lambda s: len(s[1]))[1]
+        if len(raw_times) < 2:
+            raw_times = times
         steps = [s for s in _steps(raw_times) if s > 0]
         step = median(steps) if steps else float(raw_ep["dt"])
         duration = times[-1] - times[0] if times else 0.0
@@ -265,15 +267,18 @@ class ImportReport:
             )
         for topic, stamps in series:
             own = [s for s in _steps(stamps) if s > 0]
+            if len(stamps) < 2:
+                continue
             self._gaps(label, info, stamps, median(own) if own else step, float(ep["dt"]), topic)
-        tail = record.ros.get("state_tail") or 0.0
-        if tail > 0:
+        for i, (topic, joints, lead, tail) in enumerate(record.ros.get("state_held") or ()):
+            quiet = [f"starts {lead:.2f} s after the recording does"] if lead > 0 else []
+            quiet += [f"stops {tail:.2f} s before it ends"] if tail > 0 else []
             self.warn(
                 "gaps_filled",
-                f"joint states stop {tail:.2f} s before the commands do; the last positions are held",
+                f"the positions of {joints} joint(s) on {topic} {' and '.join(quiet)}; the nearest reading is held",
                 "record that stretch again",
                 label,
-                "state tail",
+                f"state held {i}",
             )
 
         inspect = {

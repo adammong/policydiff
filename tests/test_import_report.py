@@ -220,7 +220,8 @@ class Messages(Case):
 @unittest.skipUnless(has("mcap_ros2"), "logs extra")
 class Bags(Case):
     def bag(self, name, *, steps=60, topics=("/arm/trajectory",), array=False, points=1,
-            effort=True, pause=None, every=1, second_arm=False):
+            effort=True, pause=None, every=1, second_arm=False,
+            second_until=10**9):
         from mcap_ros2.writer import Writer
 
         from tests.test_ros_commands import ARRAY, HEADER, JOINT_STATE, TRAJECTORY, ZERO
@@ -250,7 +251,7 @@ class Bags(Case):
                 state = {"header": HEADER, "name": ["a", "b"], "position": q, "velocity": [],
                          "effort": q if effort else []}
                 send("/joint_states", js, state, t + 1000)
-                if second_arm:
+                if second_arm and i < second_until:
                     send("/other/joint_states", js, {**state, "name": ["c", "d"]}, t + 2000)
             w.finish()
         return path
@@ -270,6 +271,11 @@ class Bags(Case):
         inputs = self.pair(second_arm=True)
         self.assertEqual(self.codes(inputs), {"several_state_sources"})
         self.assertEqual(self.codes(inputs, episode="/joint_states"), set())
+
+    def test_a_publisher_that_stops_early_is_reported(self):
+        inputs = self.pair(second_arm=True, second_until=20)
+        both = ["/joint_states", "/other/joint_states"]
+        self.assertEqual(self.codes(inputs, states=both), {"gaps_filled"})
 
     def test_two_arms_merged_with_state(self):
         inputs = self.pair(second_arm=True)
