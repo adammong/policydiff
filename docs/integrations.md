@@ -86,6 +86,31 @@ The report lists each file and its format, the topics or columns used for state 
 
 These checks are heuristics. Passing them does not prove the pair is right: for example, two columns swapped between joints that move alike cannot be told apart.
 
+### Say which runs succeeded
+
+Real robot recordings often don't say whether a trial worked, so those runs are unknown to `scan`, `rank` and `check`. Write the results in a CSV file, by hand or in a spreadsheet, and pass it at import:
+
+```text
+run,episode,outcome,time,note
+A,0,success,12.4,
+A,1,failure,,dropped the cube
+B,0,success,,
+B,1,success,9.8,second grasp
+```
+
+```bash
+policydiff import baseline_data candidate_data -o pair.json.gz --outcomes trials.csv
+policydiff check pair.json.gz --max-success-drop 0.1
+```
+
+- `run` is `A` or `B`, the first or second input, or the run's name.
+- `episode` is the episode's number in the dataset, which the output stores as `seed`. If several tasks use the same number, add a `task` column.
+- `outcome` is `success` or `failure`.
+- `time` is optional: seconds from the start of the recording to the success. It becomes `Success at step N`.
+- `note` is optional and for your own use. It is not copied into the recording.
+
+A label replaces the outcome the recording had, and the import says when the two disagree. Runs without a row keep their outcome. A row that matches no run, a run listed twice or a value that can't be read stops the import, and nothing is written. With a single LeRobot folder, HDF5 file or table, import takes one episode at a time, so the CSV may only list that one. [Gate a release on success rate](comparison.md#gate-a-release-on-success-rate) explains the check.
+
 ## Compare the models
 
 ```bash

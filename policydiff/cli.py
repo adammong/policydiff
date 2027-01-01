@@ -315,6 +315,43 @@ def serve(html, port, launch, *, classic=False):
             pass
 
 
+def _fraction(text):
+    try:
+        return float(text[:-1]) / 100 if text.endswith("%") else float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected a fraction such as 0.1 or 10%, got {text!r}") from None
+
+
+def check_success(args):
+    """`check --max-success-drop`: JSON on stdout, the same in words on stderr."""
+    from . import success_gate
+
+    # The return check runs alongside only when asked for: at its default of 0 it fails equal policies.
+    rows = None if args.tolerance is None else report(args.file, args.tolerance)
+    summary = success_gate.gate(
+        read(args.file), args.max_success_drop,
+        success_score=args.success_score, success_outcomes=args.success_outcome,
+    )
+    code = summary.pop("exit_code")
+    if rows is not None:
+        if any(r["regression"] for r in rows):
+            code = 1
+        elif any(not r["scored"] for r in rows):
+            code = code or 2
+    print(json.dumps({"exit_code": code, "success": summary, "returns": rows}, indent=2, allow_nan=False))
+    sys.stdout.flush()
+    print(success_gate.terminal(summary), file=sys.stderr)
+    if rows is not None:
+        regressed = sum(r["regression"] for r in rows)
+        unscored = sum(not r["scored"] for r in rows)
+        print(
+            f"returns   {regressed} of {len(rows)} episode(s) dropped by more than {args.tolerance:g}"
+            + (f", {unscored} without rewards" if unscored else ""),
+            file=sys.stderr,
+        )
+    return code
+
+
 def pairs(items, separator, flag):
     out = {}
     for item in items:
@@ -475,10 +512,28 @@ def main():
             metavar="NAME:=VALUE",
             help="Argument for a .xacro model",
         )
-    check = cmd.add_parser("check", help="Exit 1 for paired reward regressions, 2 for unscored episodes")
+    check = cmd.add_parser(
+        "check",
+        help="Exit 1 for paired reward or success regressions, 2 for unscored or undecided results",
+    )
     check.add_argument("file", nargs="?", help="Paired recording to check")
     check.add_argument("--demo", action="store_true", help="Check the bundled Hopper demo")
-    check.add_argument("--tolerance", type=float, default=0)
+    check.add_argument(
+        "--tolerance", type=float,
+        help="Largest allowed drop in each episode's return (default 0, or no return check with --max-success-drop)",
+    )
+    check.add_argument(
+        "--max-success-drop", type=_fraction, metavar="DROP",
+        help="Gate on success rate instead: the largest acceptable drop, such as 0.1 or 10%%",
+    )
+    check.add_argument(
+        "--success-score", type=float,
+        help="With --max-success-drop, count a run as successful when its total reward reaches this value",
+    )
+    check.add_argument(
+        "--success-outcome", action="append", default=[], metavar="TEXT",
+        help="With --max-success-drop, count only runs with this exact outcome as successful (repeat for more)",
+    )
     sim = cmd.add_parser("evaluate", help="Run the two pinned Hopper actors")
     sim.add_argument("output")
     sim.add_argument("--seeds", nargs="+", type=int, default=[42, 7, 19, 23, 88, 101])
@@ -818,7 +873,11 @@ def main():
             if not args.demo and not (args.file or "").strip():
                 # Never gate the bundled demo when an unset variable leaves the path empty.
                 parser.error("check needs a recording; pass a file, or --demo for the bundled demo")
-            rows = report(args.file, args.tolerance)
+            if args.max_success_drop is not None:
+                return check_success(args)
+            if args.success_score is not None or args.success_outcome:
+                parser.error("--success-score and --success-outcome need --max-success-drop")
+            rows = report(args.file, 0 if args.tolerance is None else args.tolerance)
             print(json.dumps(rows, indent=2, allow_nan=False))
             unscored = [r for r in rows if not r["scored"]]
             if unscored:

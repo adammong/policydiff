@@ -40,6 +40,7 @@ from .adapters import (
 )
 from .artifacts import Issue, check, check_pair, validate
 from .import_report import ImportReport, Record
+from .labels import apply_labels, read_labels
 from .ros_commands import fallback_note, friendly_name, read_run
 from .policy_info import attach, load_policies
 from .recorder import FORMAT_VERSION, Run, _validate_dt, _write_json
@@ -2209,6 +2210,7 @@ def import_recordings(
     allow_warnings: list[str] | None = None,
     report: str | Path | None = None,
     details: bool = False,
+    outcomes: str | Path | None = None,
 ) -> int:
     """Import one paired/single recording or two single-run inputs into PolicyDiff JSON.
 
@@ -2229,6 +2231,7 @@ def import_recordings(
         raise ValueError("--policy-info adds details to the models given with --policies")
     # Read the models first, so a bad one stops the import before any questions are asked.
     described = load_policies(policies, policy_info) if policies else None
+    labels = read_labels(outcomes) if outcomes is not None else None
 
     loaded_map = load_import_mapping(mapping)
     saved_map = _clone_import_mapping(loaded_map)
@@ -2413,6 +2416,8 @@ def import_recordings(
                 print("Re-run with --yes to apply safe automatic fixes.", file=err)
             return 2
 
+        if labels:
+            apply_labels(episodes, labels, out)
         if not audit.finish(out, err):
             return 2
 
@@ -2655,6 +2660,8 @@ def import_recordings(
         results = [build_pair(episode_a, episode_b, prefix="", prompt=interactive_mode)]
 
     payload = [ep for ep, _ in results if ep is not None]
+    if labels and len(payload) == len(results):
+        apply_labels(payload, labels, out)
     allowed = audit.finish(out, err, failed=len(payload) < len(results))
     if len(payload) < len(results):
         if len(results) > 1:
@@ -2770,6 +2777,13 @@ def register(subparsers) -> None:
     )
     imp.add_argument("--task", help="Task name stored in the output recording")
     imp.add_argument(
+        "--outcomes",
+        type=Path,
+        metavar="CSV",
+        help="Say which runs succeeded: a CSV with columns run (A or B), episode, outcome (success or failure) "
+        "and optionally task, time (seconds) and note",
+    )
+    imp.add_argument(
         "--names",
         nargs="+",
         metavar="NAME",
@@ -2836,4 +2850,5 @@ def run(args) -> int:
         allow_warnings=args.allow_warning,
         report=args.report,
         details=args.details,
+        outcomes=args.outcomes,
     )
