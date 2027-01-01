@@ -190,6 +190,36 @@ class RecorderTests(unittest.TestCase):
         ])
         self.assertEqual(len(actions), 2)
 
+    def test_record_gym_takes_signal_names(self):
+        class FakeEnv:
+            resets = 0
+
+            def reset(self, seed):
+                FakeEnv.resets += 1
+                return [0.25, 0.5], {}
+
+            def step(self, action):
+                return [0.25, 0.5], 1.0, True, False, {}
+
+        def record(**names):
+            return recorder.record_gym(FakeEnv(), lambda obs: [1.0], "named", seed=0, **names)
+
+        run = record(state_names=("pos", "vel"), action_names=["torque"])
+        self.assertEqual(run.schema, [["pos", "vel"], ["torque"]])
+        self.assertEqual(run.outcome, "Terminated")
+        self.assertEqual(record(state_names=["pos", "vel"]).schema[1], ["Action 0"])
+        with self.assertRaisesRegex(ValueError, "Expected 1 state values, got 2"):
+            record(state_names=["pos"])
+        with self.assertRaisesRegex(ValueError, "Expected 2 action values, got 1"):
+            record(action_names=["a", "b"])
+        resets = FakeEnv.resets
+        for bad in ([], ["a", "a"], ["a", ""], ["a", 1]):
+            with self.assertRaisesRegex(ValueError, "State names must be unique non-empty strings"):
+                record(state_names=bad)
+        with self.assertRaisesRegex(ValueError, "Action names must be unique"):
+            record(action_names=[])
+        self.assertEqual(FakeEnv.resets, resets)
+
     def test_public_batched_exports(self):
         for symbol in ("BatchedRecorder", "record_vector_gym", "pair_runs"):
             self.assertIs(getattr(policydiff, symbol), getattr(recorder, symbol))
