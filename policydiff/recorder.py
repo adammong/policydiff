@@ -1160,16 +1160,21 @@ def save_episodes(path, episodes):
     _write_json(path, payload)
 
 
-def record_gym(env, predict, name, seed, steps=1000, *, attach_model=False):
+def record_gym(
+    env, predict, name, seed, steps=1000, *, attach_model=False, state_names=None, action_names=None
+):
     """Gymnasium with flat Box observations and actions, PolicyRunner or predict(obs).
 
     Sets ``run.outcome`` to how the episode ended. ``attach_model=True`` adds the robot's
-    geometry and pose for 3D replay, and needs a MuJoCo environment.
+    geometry and pose for 3D replay, and needs a MuJoCo environment. ``state_names`` and
+    ``action_names`` replace the default "Observation 0" and "Action 0" signal names.
     """
     from .runners import _rollout_gym
 
+    names = dict(state_names=state_names, action_names=action_names)
+
     if not attach_model:
-        run, outcome, _ = _rollout_gym(env, predict, name, seed, steps=steps)
+        run, outcome, _ = _rollout_gym(env, predict, name, seed, steps=steps, **names)
         run.outcome = outcome
         return run
     sim = env.unwrapped
@@ -1179,7 +1184,7 @@ def record_gym(env, predict, name, seed, steps=1000, *, attach_model=False):
 
     poses = []
     run, outcome, _ = _rollout_gym(
-        env, predict, name, seed, steps=steps, before_step=lambda: poses.append(sim.data.qpos.copy())
+        env, predict, name, seed, steps=steps, before_step=lambda: poses.append(sim.data.qpos.copy()), **names
     )
     run.outcome = outcome
     return geometry.attach_model(run, sim.model, poses)
