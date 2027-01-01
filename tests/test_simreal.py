@@ -108,14 +108,17 @@ class LagTests(unittest.TestCase):
             b = [[0.0, *(c[1][i] for c in columns.values()), 0.0] for i in range(80)]
             return {"signals": [list(columns), ["u"]], "dt": 0.1, "runs": [{"frames": a}, {"frames": b}]}
 
-        # "far" gains the most, but only at the search limit.
-        far = ([3 * i for i in range(80)], [3 * (i - 60) for i in range(80)])
-        got = _estimate_lag_between_runs(*[episode(far=far, near=(wave(), wave(3)))] * 2,
-                                         run_b=episode(far=far, near=(wave(), wave(3)))["runs"][1])
-        self.assertEqual((got["signal"], got["shift_samples"], got["reliable"]), ("near", 3, True))
-        ep = episode(far=far)
-        got = _estimate_lag_between_runs(ep, ep, run_b=ep["runs"][1])
-        self.assertFalse(got["reliable"])
+        def estimate(**columns):
+            ep = episode(**columns)
+            return _estimate_lag_between_runs(ep, ep, run_b=ep["runs"][1])
+
+        # "far" is best aligned at the search limit, so it is no evidence of a lag.
+        far = ([0.03 * i for i in range(80)], [0.03 * (i - 60) for i in range(80)])
+        near = (wave(), wave(3))
+        self.assertIsNone(estimate(far=far))
+        self.assertIsNone(estimate(far=far, near=near))  # one signal of two is not most of them
+        got = estimate(far=far, near=near, also=near)
+        self.assertEqual((got["signal"], got["shift_samples"], got["agreeing"]), ("near", 3, 2))
 
     def test_saved_runs_match_in_memory_runs(self):
         live = tracking(self.a, self.b, "q", 0.02, 5)
