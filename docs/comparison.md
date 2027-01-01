@@ -223,6 +223,32 @@ policydiff response runs/ --command "command vx (m/s)" --measured "vx (m/s)" --h
 
 Each run gives one point: the average measurement after its last command has been held for `--settle` seconds (default 1). A run responds when it reaches `--responds` of the command (default 0.25) in the right direction. A policy responds from the smallest command that at least half its runs respond to. Runs with a failed outcome, such as `Failed: fell at step 90`, are counted but left out of the averages. The [Microduck example](../examples/microduck/README.md) records a full sweep.
 
+## Gate a release on success rate
+
+By default `policydiff check` compares each episode's total reward. `--max-success-drop` asks a different question: does the candidate succeed less often than the baseline, by more than you can accept?
+
+```bash
+policydiff check pair.json --max-success-drop 0.1    # or 10%
+```
+
+The drop is in success rate, so `0.1` accepts a candidate that succeeds 10 points less often. Rewards aren't needed, only outcomes. For real robot trials, [label the runs at import](integrations.md#say-which-runs-succeeded).
+
+| Exit | Result | Meaning |
+| --- | --- | --- |
+| 0 | acceptable | The whole 95% range of the change is above the allowed drop |
+| 1 | worse | The whole range is below it |
+| 2 | not enough evidence | The range crosses it, or some runs don't say whether they succeeded |
+
+Standard output is JSON with `exit_code`, `success` (both rates with their ranges, the change, the episodes won and lost, and the verdict) and `returns`. The same result in words goes to standard error.
+
+- **Pairing.** Episode *i* of both policies must be the same trial: the same object, starting pose and conditions. The gate judges them pair by pair.
+- **Method.** The range of the change is Tango's score interval for paired success or failure. It stays honest when no episode differs. Counted over every possible result, a candidate that is worse by exactly the allowed drop passes about 2.5% of the time, and at most 5.4% (5 to 50 episodes, drops of 0.05 to 0.3).
+- **How many episodes.** Few episodes can't show that a policy is no worse. Even if the two never differ, a 10 point limit needs 35 pairs, and a 20 point limit 16. A large drop shows up much sooner. When the result is undecided, the output estimates how many more episodes would settle it if they looked like the ones so far. Treat that as a lower guess.
+- **Checking again.** Adding episodes until the gate passes raises the chance of a wrong pass. Choose the number of episodes before you look.
+- **Unknown outcomes.** A run with no label, such as `Recorded`, never counts as a success or a failure, and any such run rules out a pass. The result is still `worse` if it would be with every unknown run going the candidate's way. Rates and the range cover the episodes where both runs are known.
+- **Defining success.** The rules are those of [`rank`](#pick-the-best-of-many-policies), including `--success-score` and `--success-outcome`: once some runs are marked as successes, runs that only say `Time limit` or `Terminated` are failures.
+- **With `--tolerance`.** The success gate replaces the reward check, which at its default of 0 fails almost any equally good policy whose rewards vary. Pass `--tolerance` to run both: exit 1 if either fails, else 2 if the success result is undecided or an episode has no rewards, else 0.
+
 ## Behavioral tests
 
 ```bash

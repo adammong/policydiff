@@ -51,6 +51,31 @@ policydiff import run_a.csv run_b.parquet -o pair.json.gz --names Baseline Candi
 - **Saved mapping files**. At the end of an interactive session (or whenever `--save-map PATH` is supplied), choices are saved to `policydiff-map.yaml` (when PyYAML is installed) or `policydiff-map.json` (dependency-free fallback). Re-run with `--map PATH` to replay `state`/`action` selection, `renames`, `units`, `dt`, `reorder`, `lag_trim`, `task`, and `seed` deterministically with no prompts.
 - **Safety checks and CI**. Non-TTY stdin (and `--non-interactive`) never prompts. If unresolved issues remain (such as `dt_mismatch`, `irregular_timestamps`, `signal_order_mismatch`, `signal_name_mismatch`, or `unmatched_episode_key`), `policydiff import` prints each issue with its code, location, message, and fix suggestion and exits with code `2` without writing output. Pass `--yes` to apply safe automatic fixes only (resampling, which keeps each episode's return, unambiguous signal reordering and dropping `state.`/`action.` style prefixes, which `--save-map` records along with a resampling `dt`); ambiguous name mismatches, pairing mismatches, and unfixable errors still exit `2`.
 
+### Say which runs succeeded
+
+Real robot recordings often don't say whether a trial worked, so those runs are unknown to `scan`, `rank` and `check`. Write the results in a CSV file, by hand or in a spreadsheet, and pass it at import:
+
+```text
+run,episode,outcome,time,note
+A,0,success,12.4,
+A,1,failure,,dropped the cube
+B,0,success,,
+B,1,success,9.8,second grasp
+```
+
+```bash
+policydiff import baseline_data candidate_data -o pair.json.gz --outcomes trials.csv
+policydiff check pair.json.gz --max-success-drop 0.1
+```
+
+- `run` is `A` or `B`, the first or second input, or the run's name.
+- `episode` is the episode's number in the dataset, which the output stores as `seed`. If several tasks use the same number, add a `task` column.
+- `outcome` is `success` or `failure`.
+- `time` is optional: seconds from the start of the recording to the success. It becomes `Success at step N`.
+- `note` is optional and for your own use. It is not copied into the recording.
+
+A label replaces the outcome the recording had, and the import says when the two disagree. Runs without a row keep their outcome. A row that matches no run, a run listed twice or a value that can't be read stops the import, and nothing is written. With a single LeRobot folder, HDF5 file or table, import takes one episode at a time, so the CSV may only list that one. [Gate a release on success rate](comparison.md#gate-a-release-on-success-rate) explains the check.
+
 ## Compare the models
 
 ```bash
