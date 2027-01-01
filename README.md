@@ -77,6 +77,7 @@ policydiff policies model_a model_b                       # compare the models, 
 
 - `import` stops if the logs don't match. Add `--yes` to fix sampling rates and signal order.
 - `check` needs rewards, and exits 2 if they are missing. With `--max-success-drop` it needs outcomes instead: [label real robot trials](docs/integrations.md#say-which-runs-succeeded) with `import --outcomes`.
+- `check` only judges the episodes it is given. [Say how many to expect](docs/comparison.md#require-episodes-and-catch-early-stops) with `--expect-seeds` and `--min-episodes`.
 - `rank` needs every policy run on the same seeds. `--open` replays up to four of them together. See [how it decides](docs/comparison.md#pick-the-best-of-many-policies).
 - `video` needs a recording with a 3D model, and `python -m pip install '.[overlay]'`.
 - LeRobot, ROS, MCAP, HDF5 and Parquet need [extra packages](docs/integrations.md).

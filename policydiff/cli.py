@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from .artifacts import check, episode_has_rewards, read_json
+from . import coverage
 from .geometry import bind_recordings
 
 ROOT = Path(__file__).parent
@@ -328,8 +329,9 @@ def check_success(args):
 
     # The return check runs alongside only when asked for: at its default of 0 it fails equal policies.
     rows = None if args.tolerance is None else report(args.file, args.tolerance)
+    episodes = read(args.file)
     summary = success_gate.gate(
-        read(args.file), args.max_success_drop,
+        episodes, args.max_success_drop,
         success_score=args.success_score, success_outcomes=args.success_outcome,
     )
     code = summary.pop("exit_code")
@@ -338,7 +340,10 @@ def check_success(args):
             code = 1
         elif any(not r["scored"] for r in rows):
             code = code or 2
-    print(json.dumps({"exit_code": code, "success": summary, "returns": rows}, indent=2, allow_nan=False))
+    code, required = requirements(args, episodes, code, args.success_outcome)
+    extra = {"required": required} if required else {}
+    result = {"exit_code": code, "success": summary, "returns": rows, **extra}
+    print(json.dumps(result, indent=2, allow_nan=False))
     sys.stdout.flush()
     print(success_gate.terminal(summary), file=sys.stderr)
     if rows is not None:
@@ -349,7 +354,35 @@ def check_success(args):
             + (f", {unscored} without rewards" if unscored else ""),
             file=sys.stderr,
         )
+    print_requirements(args, episodes, required, args.success_outcome)
     return code
+
+
+def requirements(args, episodes, code, success_outcomes=()):
+    """Apply `check`'s opt-in requirements to its exit code. A failure (1) outranks a gap (2)."""
+    required = {}
+    if args.expect_seeds or args.min_episodes is not None:
+        required["missing"] = coverage.missing(episodes, args.expect_seeds or None, args.min_episodes)
+        if required["missing"]:
+            code = code or 2
+    if args.duration_drop is not None:
+        short = coverage.too_short(episodes, args.duration_drop, success_outcomes)
+        required["too_short"] = [{"task": ep.get("task"), "seed": ep["seed"]} for ep, *_ in short]
+        if short:
+            code = 1
+    return code, required
+
+
+def print_requirements(args, episodes, required, success_outcomes=()):
+    warning = coverage.early_warning(episodes, success_outcomes)
+    if warning:
+        tip = "" if args.duration_drop is not None else " Use --duration-drop SECONDS to fail on it."
+        print(warning + tip, file=sys.stderr)
+    if required.get("too_short"):
+        short = coverage.too_short(episodes, args.duration_drop, success_outcomes)
+        print(f"FAIL: {coverage.describe_short(short, args.duration_drop)}", file=sys.stderr)
+    for problem in required.get("missing", ()):
+        print(f"INCOMPLETE: {problem}", file=sys.stderr)
 
 
 def pairs(items, separator, flag):
@@ -533,6 +566,15 @@ def main():
     check.add_argument(
         "--success-outcome", action="append", default=[], metavar="TEXT",
         help="With --max-success-drop, count only runs with this exact outcome as successful (repeat for more)",
+    )
+    check.add_argument(
+        "--expect-seeds", action="append", metavar="SEEDS",
+        help="Exit 2 unless every task has these seeds, such as 0-9 or 1,4,7",
+    )
+    check.add_argument("--min-episodes", type=int, metavar="N", help="Exit 2 with fewer than N episodes")
+    check.add_argument(
+        "--duration-drop", type=float, metavar="SECONDS",
+        help="Exit 1 if a candidate run that did not succeed is shorter than the baseline by more than this",
     )
     sim = cmd.add_parser("evaluate", help="Run the two pinned Hopper actors")
     sim.add_argument("output")
@@ -725,6 +767,12 @@ def main():
             else:
                 serve(html, args.port, not args.no_browser)
             return 0
+        if args.command == "test" and args.demo != (args.trace not in (None, Path(""))):
+            from .artifacts import DEMO, paired
+
+            warning = coverage.early_warning(paired([DEMO if args.demo else args.trace]))
+            if warning:
+                print(f"{warning} Set duration_drop in the suite to fail on it.", file=sys.stderr)
         if args.command in ("diff", "doctor", "test"):
             return diff.run(args)
         if args.command == "policies":
@@ -878,7 +926,13 @@ def main():
             if args.success_score is not None or args.success_outcome:
                 parser.error("--success-score and --success-outcome need --max-success-drop")
             rows = report(args.file, 0 if args.tolerance is None else args.tolerance)
+            episodes = read(args.file)
+            code = int(any(r["regression"] for r in rows))
+            if not code and any(not r["scored"] for r in rows):
+                code = 2
+            code, required = requirements(args, episodes, code)
             print(json.dumps(rows, indent=2, allow_nan=False))
+            sys.stdout.flush()
             unscored = [r for r in rows if not r["scored"]]
             if unscored:
                 seeds = ", ".join(str(r["seed"]) for r in unscored)
@@ -887,8 +941,8 @@ def main():
                     "cannot run reward regression check. Record rewards with these runs, or use `policydiff diff`.",
                     file=sys.stderr,
                 )
-                return 1 if any(r["regression"] for r in rows) else 2
-            return int(any(r["regression"] for r in rows))
+            print_requirements(args, episodes, required)
+            return code
         if args.command == "vla":
             from .vla import compare
 
