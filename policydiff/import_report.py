@@ -82,6 +82,7 @@ class Record:
     picked_by_user: bool = False  # --episode reached this input
     field_names: dict[str, list[str]] = field(default_factory=dict)
     other_episodes: int = 0
+    took_dt: bool = False  # --dt supplied an interval the file doesn't store
     ros: dict[str, Any] = field(default_factory=dict)
     loaded: dict[str, Any] | None = None
 

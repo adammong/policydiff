@@ -161,6 +161,51 @@ class Native(Case):
         self.assertEqual(self.codes(swapped), {"columns_look_swapped", "start_mismatch"})
 
 
+class Messages(Case):
+    def failing(self, inputs, **options):
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed), contextlib.redirect_stderr(printed):
+            try:
+                code = import_recordings(inputs, self.out, stream=printed, non_interactive=True, **options)
+            except ValueError as exc:
+                return None, str(exc)
+        return code, printed.getvalue()
+
+    def test_a_bad_value_names_its_file(self):
+        good, bad = self.csv_pair()
+        bad.write_text(bad.read_text().replace("\n0.100000,", "\n0.100000,nan,", 1).replace("nan,0.", "nan,", 1))
+        _, message = self.failing([good, bad])
+        self.assertIn(str(bad), message)
+        self.assertNotIn(str(good), message)
+
+    def test_degrees_against_radians_suggests_converting_not_renaming(self):
+        a = write_csv(self.dir / "a.csv", columns=("elbow (rad)",))
+        b = write_csv(self.dir / "b.csv", columns=("elbow (deg)",), scale=180 / math.pi)
+        code, text = self.failing([a, b])
+        self.assertEqual(code, 2)
+        self.assertIn('units: {"state.elbow (deg)": 0.01745329252}', text)
+        renames = {f"{g}.elbow (deg)": f"{g}.elbow (rad)" for g in ("state", "action")}
+        units = dict.fromkeys(renames, math.pi / 180)
+        self.assertEqual(self.codes([a, b], mapping={"renames": renames, "units": units}), set())
+
+    @unittest.skipUnless(has("h5py"), "hdf5 extra")
+    def test_dt_is_the_interval_of_a_file_that_stores_none(self):
+        import h5py
+
+        inputs = [self.dir / "a.hdf5", self.dir / "b.hdf5"]
+        for path in inputs:
+            with h5py.File(path, "w") as f:
+                f["observations/qpos"] = [[wave(i, 0)] for i in range(50)]
+                f["action"] = [[wave(i, 0)] for i in range(50)]
+        _, message = self.failing(inputs)
+        self.assertIn("--dt", message)
+        saved = self.dir / "map.json"
+        self.assertEqual(self.failing(inputs, dt=0.04, save_map=saved)[0], 0)
+        episode = json.loads(self.out.read_text())[0]
+        self.assertEqual((episode["dt"], len(episode["runs"][0]["frames"])), (0.04, 50))
+        self.assertEqual(self.failing(inputs, mapping=saved)[0], 0)
+
+
 @unittest.skipUnless(has("mcap_ros2"), "logs extra")
 class Bags(Case):
     def bag(self, name, *, steps=60, topics=("/arm/trajectory",), array=False, points=1,

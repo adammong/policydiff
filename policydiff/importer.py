@@ -1179,6 +1179,16 @@ def _format_fix_hint(issue: Issue) -> str | None:
         src = fix.get("from")
         dst = fix.get("to")
         if src and dst:
+            base_src, unit_src = _split_unit(src)
+            base_dst, unit_dst = _split_unit(dst)
+            if unit_src and unit_dst and base_src == base_dst and unit_src.lower() != unit_dst.lower():
+                scale = _unit_conversion_scale(unit_src, unit_dst)
+                if scale is None:
+                    return f"convert {src!r} to {unit_dst} in the file; renaming it would leave the values as they are"
+                return (
+                    f"convert the values, not only the name: in a --map file set renames: {{{json.dumps(src)}: "
+                    f"{json.dumps(dst)}}} and units: {{{json.dumps(src)}: {scale:.10g}}}"
+                )
             return f"pass --map mapping.yaml to rename {src!r} -> {dst!r}"
         return "pass --map mapping.yaml to align signal names"
     if op == "align_lag":
@@ -1267,6 +1277,17 @@ def _plain_bag_errors(path: Path):
             raise
         fix = f". Try: mcap recover {path.name} -o recovered.mcap" if path.suffix == ".mcap" else ""
         raise ValueError(f"{path.name} is incomplete or damaged{fix}") from exc
+
+
+@contextmanager
+def _naming_the_file(path: Path):
+    """Put the file's path on a reader's error that doesn't say which input it is about."""
+    try:
+        yield
+    except ValueError as exc:
+        if str(path) in str(exc):
+            raise
+        raise ValueError(f"{path}: {exc}") from exc
 
 
 def _episode_refs(adapter, path: Path) -> list[EpisodeRef]:
@@ -1827,7 +1848,8 @@ def _load_one_side(
     path: Path, adapter, *, record: Record, **options: Any
 ) -> tuple[dict[str, Any], bool]:
     if adapter.name not in _ROS_ADAPTERS:
-        ep, native = _read_side(path, adapter, record=record, **options)
+        with _naming_the_file(path):
+            ep, native = _read_side(path, adapter, record=record, **options)
     else:
         with _plain_bag_errors(path):
             ep, native = _read_side(path, adapter, record=record, **options)
@@ -1987,7 +2009,20 @@ def _read_side(
                 False,
             )
     try:
-        loaded_run, loaded_dt = adapter.load(path, chosen_ref, mapping=mapping)
+        try:
+            loaded_run, loaded_dt = adapter.load(path, chosen_ref, mapping=mapping)
+        except ValueError as exc:
+            if adapter.name != "hdf5" or "Cannot determine timestep" not in str(exc):
+                raise
+            if dt is None:
+                raise ValueError(
+                    f"{path} stores no sampling interval. Pass --dt SEC with the interval it was recorded at"
+                ) from exc
+            # The file has no interval of its own, so --dt is what it was recorded at.
+            chosen_ref.meta["dt"] = dt
+            record.took_dt = True
+            print(f"  {chosen_ref.name}: the file stores no sampling interval; reading it as {dt:g} s", file=stream)
+            loaded_run, loaded_dt = adapter.load(path, chosen_ref, mapping=mapping)
         if ros:
             note(loaded_run)
         return (
@@ -2027,7 +2062,8 @@ def _episode_catalog(path: Path, adapter) -> list[tuple[Any, str | None, int]] |
         return [(ep, ep.get("task"), ep.get("seed")) for ep in payload]
     if adapter.name in _ROS_ADAPTERS:
         return None  # A bag lists the topics of a single run.
-    return [(ref, ref.task, ref.seed) for ref in adapter.episodes(path)]
+    with _naming_the_file(path):
+        return [(ref, ref.task, ref.seed) for ref in adapter.episodes(path)]
 
 
 def _match_episodes(
@@ -2367,8 +2403,8 @@ def import_recordings(
 
         as_read = episodes
         applied_fixes: list[str] = []
-        if effective_dt is not None and record.ros.get("specs"):
-            saved_map.dt = effective_dt  # the bag was sampled at it as it was read
+        if effective_dt is not None and (record.ros.get("specs") or record.took_dt):
+            saved_map.dt = effective_dt  # it was used while reading, so no resampling records it
         if effective_dt is not None:
             new_eps = []
             for idx, ep in enumerate(episodes):
@@ -2523,6 +2559,9 @@ def import_recordings(
 
         ep_a, native_a = load(0, effective_dt, out)
         ep_b, native_b = load(1, effective_dt, out)
+
+        if any(r.took_dt for r in records):
+            saved_map.dt = effective_dt
 
         # Two bags with commands are sampled from their messages at one interval, so neither
         # is resampled afterwards and no command is lost to the other run's rate.
