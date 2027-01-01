@@ -86,6 +86,14 @@ def mark_success(rows, success_score=None, success_outcomes=(), *, plain_endings
     return ended
 
 
+def endings_note(ended):
+    seen = ", ".join(f"'{text}'" for text in dict.fromkeys(r["outcome"] for r in ended))
+    return (
+        f"{len(ended)} run(s) ended with {seen} and count as failures, because other runs are marked as "
+        "successes. If those endings are successes too, use --success-outcome."
+    )
+
+
 def success_step(run):
     match = _STEP.search(run.get("outcome") or "")
     return int(match.group(1)) if match else None
@@ -163,7 +171,7 @@ def _grasps(ep):
     return [run_events[0]["seconds"] if run_events else None for run_events in result["events"]]
 
 
-def scan(inputs, *, group_by="suite", fraction=0.1, hold_seconds=0.2, success_score=None):
+def scan(inputs, *, group_by="suite", fraction=0.1, hold_seconds=0.2, success_score=None, success_outcomes=()):
     """Classify every paired episode and summarize flips per group."""
     from .cli import read
 
@@ -172,7 +180,7 @@ def scan(inputs, *, group_by="suite", fraction=0.1, hold_seconds=0.2, success_sc
     if hold_seconds < 0 or not math.isfinite(hold_seconds):
         raise ValueError("--hold must be finite and nonnegative")
     names = None
-    rows, flips = [], []
+    rows, flips, runs = [], [], []
     for path in discover(inputs):
         for index, ep in enumerate(read(path)):
             a, b = ep["runs"]
@@ -185,17 +193,24 @@ def scan(inputs, *, group_by="suite", fraction=0.1, hold_seconds=0.2, success_sc
                     f"{pair_names[1]}, not {names[0]} vs {names[1]}",
                     file=sys.stderr,
                 )
-            ok_a, ok_b = succeeded(a, success_score), succeeded(b, success_score)
-            result = classify(ok_a, ok_b)
+            pair = [
+                {
+                    "outcome": run.get("outcome"),
+                    "score": run["score"],
+                    "has_rewards": ep.get("has_rewards") is not False and run.get("has_rewards") is not False,
+                }
+                for run in (a, b)
+            ]
+            runs += pair
             row = {
                 "group": group_key(ep, path, group_by),
                 "task": ep.get("task"),
                 "seed": ep.get("seed"),
                 "file": str(path),
                 "index": index,
-                "result": result,
-                "a_success": ok_a,
-                "b_success": ok_b,
+                "result": None,
+                "a_success": None,
+                "b_success": None,
                 "a_outcome": a.get("outcome"),
                 "b_outcome": b.get("outcome"),
                 "a_success_seconds": None,
@@ -205,11 +220,11 @@ def scan(inputs, *, group_by="suite", fraction=0.1, hold_seconds=0.2, success_sc
                 "a_first_grasp_seconds": None,
                 "b_first_grasp_seconds": None,
             }
-            for side, run in (("a", a), ("b", b)):
-                step = success_step(run)
-                if step is not None:
-                    row[f"{side}_success_seconds"] = round((step - 1) * ep["dt"], 6)
-            if result in (WIN_A, WIN_B):
+            # A flip needs one success in the pair, and that alone settles how mark_success reads
+            # the other run. So flips are known here, while the episode is still in memory.
+            here = [dict(r) for r in pair]
+            mark_success(here, success_score, success_outcomes)
+            if {r["success"] for r in here} == {True, False}:
                 div = first_divergence(ep, fraction, hold_seconds)
                 if div:
                     row["divergence_signal"] = div["signal"]
@@ -218,7 +233,16 @@ def scan(inputs, *, group_by="suite", fraction=0.1, hold_seconds=0.2, success_sc
                 if grasps:
                     row["a_first_grasp_seconds"], row["b_first_grasp_seconds"] = grasps
                 flips.append((ep, path))
+            for side, run, mine in zip("ab", (a, b), here):
+                step = success_step(run)
+                if step is not None and mine["success"] and succeeded(run):
+                    row[f"{side}_success_seconds"] = round((step - 1) * ep["dt"], 6)
             rows.append(row)
+    # Judged over every run at once, as `rank` and `check` do.
+    ended = mark_success(runs, success_score, success_outcomes)
+    for row, a, b in zip(rows, runs[::2], runs[1::2]):
+        row["a_success"], row["b_success"] = a["success"], b["success"]
+        row["result"] = classify(a["success"], b["success"])
     groups = OrderedDict()
     for row in rows:
         g = groups.setdefault(
@@ -234,11 +258,15 @@ def scan(inputs, *, group_by="suite", fraction=0.1, hold_seconds=0.2, success_sc
         g["b_known"] += row["b_success"] is not None
         g[row["result"]] += 1
     names = names or ("A", "B")
-    return {"names": list(names), "groups": list(groups.values()), "episodes": rows}, flips
+    notes = [endings_note(ended)] if ended else []
+    return {"names": list(names), "groups": list(groups.values()), "episodes": rows, "notes": notes}, flips
 
 
-def _pct(n, total):
-    return f"{100 * n / total:5.1f}%" if total else "    –"
+def _rate(n, known, episodes):
+    """A success rate, saying how many runs it covers when that isn't all of them."""
+    if not known:
+        return "–"
+    return f"{100 * n / known:.1f}%" + (f" of {known}" if known < episodes else "")
 
 
 def _seconds(value):
@@ -249,28 +277,32 @@ def terminal(summary, *, limit=None):
     a, b = summary["names"]
     lines = [f"A = {a}", f"B = {b}", ""]
     width = max([5, *(len(g["group"]) for g in summary["groups"])])
-    lines.append(f"{'group':{width}}  {'n':>4}  {'A succ':>6}  {'B succ':>6}  {'A only':>6}  {'B only':>6}")
-    total = {"episodes": 0, "a_success": 0, "b_success": 0, "a_known": 0, "b_known": 0,
+    total = {"group": "all", "episodes": 0, "a_success": 0, "b_success": 0, "a_known": 0, "b_known": 0,
              WIN_A: 0, WIN_B: 0}
     for g in summary["groups"]:
         for key in total:
-            total[key] += g[key]
+            if key != "group":
+                total[key] += g[key]
+    shown_groups = [*summary["groups"], total] if len(summary["groups"]) > 1 else summary["groups"]
+    rates = [[_rate(g[f"{s}_success"], g[f"{s}_known"], g["episodes"]) for s in "ab"] for g in shown_groups]
+    wide = max([6, *(len(text) for pair in rates for text in pair)])
+    lines.append(
+        f"{'group':{width}}  {'n':>4}  {'A succ':>{wide}}  {'B succ':>{wide}}  {'A only':>6}  {'B only':>6}"
+    )
+    for g, (rate_a, rate_b) in zip(shown_groups, rates):
         lines.append(
-            f"{g['group']:{width}}  {g['episodes']:>4}  {_pct(g['a_success'], g['a_known']):>6}"
-            f"  {_pct(g['b_success'], g['b_known']):>6}  {g[WIN_A]:>6}  {g[WIN_B]:>6}"
-        )
-    if len(summary["groups"]) > 1:
-        lines.append(
-            f"{'all':{width}}  {total['episodes']:>4}  {_pct(total['a_success'], total['a_known']):>6}"
-            f"  {_pct(total['b_success'], total['b_known']):>6}  {total[WIN_A]:>6}  {total[WIN_B]:>6}"
+            f"{g['group']:{width}}  {g['episodes']:>4}  {rate_a:>{wide}}  {rate_b:>{wide}}"
+            f"  {g[WIN_A]:>6}  {g[WIN_B]:>6}"
         )
     flips = [r for r in summary["episodes"] if r["result"] in (WIN_A, WIN_B)]
     unknown = sum(r["result"] == UNKNOWN for r in summary["episodes"])
     if unknown:
         lines.append(
             f"\n{unknown} of {len(summary['episodes'])} episode(s) have a run with no clear success or "
-            "failure. Rates leave those runs out; pass --success-score to judge them by total reward."
+            "failure. Rates leave those runs out; name the outcomes that mean success with "
+            "--success-outcome, or pass --success-score to judge them by total reward."
         )
+    lines += [f"{chr(10) if i == 0 else ''}note: {note}" for i, note in enumerate(summary.get("notes", []))]
     if not flips:
         lines.append("\nNo success flips." if unknown < len(summary["episodes"])
                      else "\nCannot look for success flips.")
@@ -353,6 +385,11 @@ def register(cmd):
         help="Treat a run as successful when its total reward reaches this value "
         "(used when outcomes don't say Success/No success)",
     )
+    p.add_argument(
+        "--success-outcome", action="append", default=[], metavar="TEXT",
+        help="Count only runs with this exact outcome as successful (repeat for more). "
+        "With --success-score, a run needs both",
+    )
     p.add_argument("--limit", type=int, default=50, help="Flips listed in the terminal (default 50)")
     p.add_argument("--json", action="store_true", help="Machine-readable output")
     p.add_argument("--csv", type=Path, help="Write one row per episode")
@@ -369,6 +406,7 @@ def run(args):
         fraction=args.fraction,
         hold_seconds=args.hold,
         success_score=args.success_score,
+        success_outcomes=args.success_outcome,
     )
     if args.csv:
         write_csv(args.csv, summary["episodes"])

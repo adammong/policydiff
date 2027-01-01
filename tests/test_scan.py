@@ -195,6 +195,57 @@ class ScanFiles(unittest.TestCase):
         self.assertIn("does not exist", err)
 
 
+class Endings(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        # What the robosuite and ManiSkill adapters used to write: 18 of 20 against 4 of 20.
+        self.file = self.dir / "pair.json"
+        write(self.file, [
+            episode("Reach", seed, "Success" if seed < 18 else "Time limit", "Success" if seed < 4 else "Time limit")
+            for seed in range(20)
+        ])
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_endings_count_as_failures_once_a_run_succeeds(self):
+        summary, flips = scan([self.file])
+        group = summary["groups"][0]
+        self.assertEqual((group["a_success"], group["a_known"]), (18, 20))
+        self.assertEqual((group["b_success"], group["b_known"]), (4, 20))
+        self.assertEqual((group[WIN_A], group[NEITHER], group[UNKNOWN], len(flips)), (14, 2, 0, 14))
+        self.assertIn("18 run(s) ended with 'Time limit'", summary["notes"][0])
+        text = terminal(summary)
+        self.assertIn("90.0%", text)
+        self.assertIn("20.0%", text)
+        self.assertIn("--success-outcome", text)
+
+    def test_success_in_another_file_settles_the_endings(self):
+        write(self.dir / "failed.json", [episode("Push", 0, "Time limit", "Terminated")])
+        summary, _ = scan([self.file, self.dir / "failed.json"])
+        self.assertEqual(summary["episodes"][-1]["result"], NEITHER)
+
+    def test_success_outcome(self):
+        summary, flips = scan([self.file], success_outcomes=["time limit"])
+        self.assertEqual(summary["groups"][0]["b_success"], 16)
+        self.assertEqual(len(flips), 14)
+        self.assertEqual(summary["notes"], [])
+
+    def test_rates_say_how_many_runs_they_cover(self):
+        write(self.file, [episode("Reach", 0, "Success", "Success")] + [
+            episode("Reach", seed, "Recorded", "Recorded") for seed in range(1, 4)
+        ])
+        text = terminal(scan([self.file])[0])
+        self.assertIn("100.0% of 1", text)
+
+    def test_no_time_for_a_run_that_did_not_succeed(self):
+        write(self.file, [episode("Reach", 0, "Success at step 3", "Failed: fell at step 9")])
+        row = scan([self.file])[0]["episodes"][0]
+        self.assertAlmostEqual(row["a_success_seconds"], 2 * 0.05)
+        self.assertIsNone(row["b_success_seconds"])
+
+
 def _load_sweep():
     spec = importlib.util.spec_from_file_location("sweep", ROOT / "benchmarks" / "sweep.py")
     module = importlib.util.module_from_spec(spec)
