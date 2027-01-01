@@ -328,10 +328,14 @@ def _never_reached(segments: dict[str, list[_Segment]], last: int) -> tuple[int,
         for i, segment in enumerate(made):
             if not segment.times or len(segment.times) < 2:
                 continue
-            end = made[i + 1].arrive if i + 1 < len(made) else last
             times = segment.times
-            # A point is used if the one before it is passed with time to spare.
-            cut = sum(times[k - 1] >= end - 0.1 * (times[k] - times[k - 1]) for k in range(1, len(times)))
+            if i + 1 < len(made):
+                # A point is used if the one before it is passed with time to spare.
+                end = made[i + 1].arrive
+                cut = sum(times[k - 1] >= end - 0.1 * (times[k] - times[k - 1]) for k in range(1, len(times)))
+            else:
+                # A plan that runs a moment past the end of the recording is not worth a warning.
+                cut = sum(t > last + 500_000_000 for t in times[1:])
             seen = messages.get(segment.arrive, (0, 0))
             messages[segment.arrive] = (max(seen[0], len(times)), max(seen[1], cut))
     return (
@@ -479,9 +483,6 @@ def read_run(
     first_command = min(began[k] for k, t in owner.items() if t in arm)
     waits = [k for k, t in owner.items() if t in arm and k not in series]
     ready = max([first_command, *(began[k] for k in waits)])
-    k = bisect_left(state_stamps, ready)
-    at_state = k < len(state_stamps) and state_stamps[k] - ready <= 1.5e9 * state_dt
-    started = state_stamps[k] if at_state else max(ready, state_stamps[0])
     last = state_stamps[-1]
     last_command = max(sent[t][-1] for t in arm)
     if last_command - last > max(1e8, 3e9 * state_dt):
@@ -492,12 +493,22 @@ def read_run(
     finest = min(command_steps, default=state_dt)
     wanted = state_dt
     if finest < 0.9 * state_dt:
-        longest = max(0.0, (last - started) * 1e-9)
+        longest = max(0.0, (last - ready) * 1e-9)
         wanted = min(state_dt, max(finest, _FINEST_DT, longest / _MOST_SAMPLES))
     wanted = round(wanted, 6)
     chosen = dt if dt is not None else wanted
     if not 1e-5 <= chosen <= 60:
         chosen = 0.02
+    if chosen < 0.999 * state_dt:
+        # Commands set the interval, so the grid follows them: just after the first one.
+        started = max(ready + round(min(chosen / 10, 0.001) * 1e9), state_stamps[0])
+        slack = 0
+    else:
+        # Start at a joint state. One logged a moment before the first command is from the same tick.
+        slack = round(0.25 * state_dt * 1e9)
+        k = bisect_left(state_stamps, ready - slack)
+        at_state = k < len(state_stamps) and state_stamps[k] - ready <= 1.5e9 * state_dt
+        started = state_stamps[k] if at_state else max(ready, state_stamps[0])
     samples = _sample_times(started, last, chosen, state_stamps, state_dt) if last > started else []
     if len(samples) < 2:
         raise ValueError(f"The chosen command topics have no overlap with {', '.join(state_topics)!r} in {path}")
@@ -513,7 +524,9 @@ def read_run(
             while i + 1 < len(made) and made[i + 1].arrive <= at:
                 i += 1
             cursor[key] = i
-            if i >= 0:
+            if i < 0 and at == started and made[0].arrive - at <= slack:
+                action[key] = made[0].at(made[0].arrive)
+            elif i >= 0:
                 action[key] = made[i].at(at)
             else:
                 action[key] = state[key] if key in state else made[0].point(0)

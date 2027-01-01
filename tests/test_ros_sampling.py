@@ -126,6 +126,13 @@ class Grid(unittest.TestCase):
 
 
 class ArmFirst(unittest.TestCase):
+    def test_a_joint_state_logged_just_before_the_first_command_starts_the_run(self):
+        found = read({
+            "/joint_states": states(2, offset=0.008, a=0.0),  # 1 ms before the command at 19 ms
+            "/cmd": commands(TRAJECTORY, lambda t: trajectory([[t + 5]]), 2, begin=0.02),
+        })
+        self.assertEqual((found.action["a"][0], found.info["start_offset_s"]), (5.02, 0.01))
+
     def test_a_late_gripper_does_not_move_the_start(self):
         arm = lambda t: array(t, t, t, t, t, t)
         for at in (0.5, 1.1):
@@ -156,6 +163,12 @@ class Trajectories(unittest.TestCase):
         for t, command in zip(found.times, found.action["a"]):
             self.assertAlmostEqual(command, t + 0.001, delta=1e-6)
         self.assertEqual(found.info["points"]["/plan"]["unreached"], 0)
+
+    def test_a_plan_that_outlasts_the_recording_is_reported_only_if_by_much(self):
+        for seconds, unreached in ((2.2, 0), (4.0, 16)):
+            plan = trajectory([[0.0]] * (int(seconds * 10) + 1), [k * 0.1 for k in range(int(seconds * 10) + 1)])
+            found = read({"/joint_states": states(2, a=0.0), "/plan": (TRAJECTORY, [(ns(0), plan)])})
+            self.assertEqual(found.info["points"]["/plan"]["unreached"], unreached)
 
     def test_a_newer_chunk_replaces_the_rest_of_the_one_before(self):
         def chunk(t):
