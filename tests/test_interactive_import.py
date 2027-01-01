@@ -100,7 +100,7 @@ def _pulse_frames(n: int, shift: int = 0, *, reverse_signals: bool = False) -> l
     for i in range(n):
         idx = i - shift
         val = math.exp(-((idx - 8) ** 2) / 3.0) + 0.3 * math.sin(0.5 * max(idx, 0))
-        elbow = 0.2 + 0.05 * i
+        elbow = 0.2 + 0.05 * idx  # both signals lag, as with a late clock
         if reverse_signals:
             frames.append([1.0, elbow, val, -0.5, 0.5, None])
         else:
@@ -496,6 +496,21 @@ class InteractiveWizardTests(unittest.TestCase):
             self.assertEqual(rc2, 0)
             data2 = read_json(out2)
             self.assertAlmostEqual(data2[0]["runs"][1]["frames"][1][1], math.pi / 2, places=6)
+
+    def test_no_trim_is_offered_when_only_one_signal_lags(self):
+        with TemporaryDirectory() as tmp:
+            lagged = _pulse_frames(24, shift=2)
+            aligned = _pulse_frames(24)
+            only_one = [[row[0], late[1], *row[2:]] for row, late in zip(aligned, lagged)]
+            a = _write_native_single(Path(tmp) / "a.json", seed=0, frames=aligned)
+            b = _write_native_single(Path(tmp) / "b.json", seed=0, frames=only_one)
+            buf, asked = _FakeTTY(), []
+            with (
+                patch("sys.stdin", _FakeTTY()),
+                patch("builtins.input", side_effect=lambda prompt="": asked.append(prompt) or ""),
+            ):
+                import_recordings([a, b], Path(tmp) / "pair.json", stream=buf)
+            self.assertFalse([p for p in asked if "Trim" in p], buf.getvalue())
 
     def test_negative_lag_trims_side_a(self):
         with TemporaryDirectory() as tmp:

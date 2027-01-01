@@ -516,7 +516,11 @@ def _estimate_lag_between_runs(
     run_a: dict[str, Any] | None = None,
     run_b: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Estimate clock lag between two aligned episodes using simreal.tracking()."""
+    """A clock lag that most moving signals agree on, or None.
+
+    One signal that shifting happens to suit is usually the one that changed, so a lag counts
+    only when more than half of the moving signals show it and it brings each of them together.
+    """
     if "signals" not in ep_a or "signals" not in ep_b:
         return None
     if ep_a["signals"] != ep_b["signals"]:
@@ -530,27 +534,45 @@ def _estimate_lag_between_runs(
     max_shift = min(20, (min_len - 3) // 2)
     if max_shift < 1:
         return None
-    best: dict[str, Any] | None = None
-    best_gain = -1.0
-    for sig in ep_a["signals"][0]:
+    names = ep_a["signals"][0]
+    spreads = []
+    for i in range(len(names)):
+        values = [[row[1 + i] for row in run["frames"]] for run in (ra, rb)]
+        spreads.append(max(max(v) - min(v) for v in values))
+    moving = [n for n, spread in zip(names, spreads) if spread > 0.1 * max(spreads, default=0.0)]
+    aligned: list[dict[str, Any]] = []
+    for sig in moving:
         try:
             res = tracking(ra, rb, sig, dt_a, max_shift=max_shift, signals=ep_a["signals"])
         except ValueError:
             continue
-        gain = float(res["rmse"]) - float(res["aligned_rmse"])
-        shift_samples = int(round(res["lag_seconds"] / dt_a))
-        cand = {
-            "signal": sig,
-            "lag_seconds": float(res["lag_seconds"]),
-            "shift_samples": shift_samples,
-            "rmse": float(res["rmse"]),
-            "aligned_rmse": float(res["aligned_rmse"]),
-            "samples": int(res["samples"]),
-        }
-        if gain > best_gain:
-            best_gain = gain
-            best = cand
-    return best
+        if res.get("lag_seconds") is None:
+            continue
+        shift = int(round(res["lag_seconds"] / dt_a))
+        # A best shift at the edge of the search is not a lag that was found.
+        if not 0 < abs(shift) < max_shift or res["aligned_rmse"] >= 0.5 * res["rmse"]:
+            continue
+        aligned.append(
+            {
+                "signal": sig,
+                "lag_seconds": float(res["lag_seconds"]),
+                "shift_samples": shift,
+                "rmse": float(res["rmse"]),
+                "aligned_rmse": float(res["aligned_rmse"]),
+                "samples": int(res["samples"]),
+            }
+        )
+    best, support = None, 0
+    for c in aligned:
+        near = sum(
+            abs(o["shift_samples"] - c["shift_samples"]) <= 1 and o["shift_samples"] * c["shift_samples"] > 0
+            for o in aligned
+        )
+        if near > support:
+            best, support = c, near
+    if 2 * support <= len(moving):
+        return None
+    return {**best, "agreeing": support, "moving": len(moving)}
 
 
 def _find_unit_mismatches(
@@ -773,19 +795,17 @@ def _interactive_wizard_single(
             lag_info = _estimate_lag_between_runs(
                 ep, ep, run_a=ep["runs"][0], run_b=ep["runs"][1]
             )
-            has_lag = bool(origin_warnings) or (
-                lag_info is not None
-                and lag_info["shift_samples"] != 0
-                and lag_info["aligned_rmse"] < lag_info["rmse"] * 0.99
-            )
-            if not has_lag:
+            if not origin_warnings and lag_info is None:
                 continue
             print(f"\nClock lag check (episode {idx}):", file=out)
             for w in origin_warnings:
                 print(f"  {format_issue(w)}", file=out)
-            if lag_info is not None:
+            if lag_info is None:
+                print("  no lag that most signals agree on, so no trim is offered", file=out)
+            else:
                 print(
-                    f"  estimated via tracking({lag_info['signal']!r}): "
+                    f"  estimated via tracking({lag_info['signal']!r}), with {lag_info['agreeing']} of "
+                    f"{lag_info['moving']} moving signals agreeing: "
                     f"lag={lag_info['lag_seconds']:+.4g}s ({lag_info['shift_samples']:+d} sample(s)), "
                     f"rmse={lag_info['rmse']:.4g} -> aligned_rmse={lag_info['aligned_rmse']:.4g}",
                     file=out,
@@ -798,7 +818,7 @@ def _interactive_wizard_single(
                     if len(ep["runs"][run_idx]["frames"]) - trim_n >= 2:
                         if _ask_yes_no(
                             f"  Trim {trim_n} leading sample(s) from run {side.upper()}?",
-                            default=True,
+                            default=False,
                         ):
                             single_run_ep = dict(ep, runs=[ep["runs"][run_idx]])
                             trimmed = _trim_episode_leading(single_run_ep, trim_n)
@@ -1064,18 +1084,16 @@ def _interactive_wizard_pair(
             i for i in check_pair(cur_a, cur_b) if i.code == "time_origin_mismatch"
         ]
         lag_info = _estimate_lag_between_runs(cur_a, cur_b)
-        has_lag = bool(origin_warnings) or (
-            lag_info is not None
-            and lag_info["shift_samples"] != 0
-            and lag_info["aligned_rmse"] < lag_info["rmse"] * 0.99
-        )
-        if has_lag:
+        if origin_warnings or lag_info is not None:
             print("\nClock lag check:", file=out)
             for w in origin_warnings:
                 print(f"  {format_issue(w)}", file=out)
-            if lag_info is not None:
+            if lag_info is None:
+                print("  no lag that most signals agree on, so no trim is offered", file=out)
+            else:
                 print(
-                    f"  estimated via tracking({lag_info['signal']!r}): "
+                    f"  estimated via tracking({lag_info['signal']!r}), with {lag_info['agreeing']} of "
+                    f"{lag_info['moving']} moving signals agreeing: "
                     f"lag={lag_info['lag_seconds']:+.4g}s ({lag_info['shift_samples']:+d} sample(s)), "
                     f"rmse={lag_info['rmse']:.4g} -> aligned_rmse={lag_info['aligned_rmse']:.4g}",
                     file=out,
@@ -1088,7 +1106,7 @@ def _interactive_wizard_pair(
                     if len(target_ep["runs"][0]["frames"]) - trim_n >= 2:
                         if _ask_yes_no(
                             f"  Trim {trim_n} leading sample(s) from {side.upper()}?",
-                            default=True,
+                            default=False,
                         ):
                             trimmed = _trim_episode_leading(target_ep, trim_n)
                             if side == "b":
@@ -2600,13 +2618,7 @@ def import_recordings(
 
         lag_detected = False
         if prompt and not has_map and not errors:
-            lag_info = _estimate_lag_between_runs(ep_a, ep_b)
-            if (
-                lag_info is not None
-                and lag_info["shift_samples"] != 0
-                and lag_info["aligned_rmse"] < lag_info["rmse"] * 0.99
-            ):
-                lag_detected = True
+            lag_detected = _estimate_lag_between_runs(ep_a, ep_b) is not None
 
         should_wizard = prompt and (
             bool(errors)
