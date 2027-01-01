@@ -6,7 +6,7 @@ import math
 from statistics import NormalDist
 
 from .rank import CONFIDENCE, wilson
-from .scan import mark_success
+from .scan import endings_note, mark_success
 
 EXIT = {"acceptable": 0, "worse": 1, "inconclusive": 2}
 _Z = NormalDist().inv_cdf(0.5 + CONFIDENCE / 2)
@@ -97,11 +97,7 @@ def gate(episodes, max_drop, *, success_score=None, success_outcomes=()):
     ended = mark_success(rows, success_score, success_outcomes)
     notes = []
     if ended:
-        seen = ", ".join(f"'{text}'" for text in dict.fromkeys(r["outcome"] for r in ended))
-        notes.append(
-            f"{len(ended)} run(s) ended with {seen} and count as failures, because other runs are marked as "
-            "successes. If those endings are successes too, use --success-outcome."
-        )
+        notes.append(endings_note(ended))
 
     won, lost, unknown, unclear, pairs = [], [], [], [], []
     for index, ep in enumerate(episodes):

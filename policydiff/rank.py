@@ -56,8 +56,9 @@ def _measure(ep, run, columns):
     result = {
         "dt": dt,
         "seconds": n * dt,
-        "success_seconds": None if step is None else step * dt,
-        "ended_early": str(run.get("outcome") or "").lower().startswith("terminated"),
+        # "Success at step N" is the Nth frame, which is N - 1 timesteps after the start.
+        "success_seconds": None if step is None else (step - 1) * dt,
+        "ended_early": str(run.get("outcome") or "").lower().startswith(("terminated", "failed: terminated")),
         "size": {},
         "change": {},
         "custom": {},

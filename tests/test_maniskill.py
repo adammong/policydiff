@@ -467,15 +467,25 @@ class ManiSkillTests(unittest.TestCase):
         run_t, _ = record_maniskill(
             env_term, lambda obs: [0.2, 0.0, 0.0], "Term", seed=5, steps=10
         )
-        self.assertEqual(run_t.outcome, "Terminated")
+        self.assertEqual(run_t.outcome, "Failed: terminated at step 3")
         self.assertEqual(len(run_t.frames), 3)
 
         env_limit = FakeManiSkillEnv(max_steps=10, legacy_step=True)
         run_l, _ = record_maniskill(
             env_limit, lambda obs: [0.1, 0.0, 0.0], "Limit", seed=5, steps=5
         )
-        self.assertEqual(run_l.outcome, "Time limit")
+        self.assertEqual(run_l.outcome, "No success in 5 steps")
         self.assertEqual(len(run_l.frames), 5)
+
+    def test_env_without_a_success_signal_keeps_how_it_ended(self):
+        class NoSuccess(FakeManiSkillEnv):
+            def step(self, action):
+                *result, _ = super().step(action)
+                return (*result, {})
+
+        env = NoSuccess(early_stop={0: (3, "terminated")}, max_steps=10)
+        run, _ = record_maniskill(env, lambda obs: [0.2, 0.0, 0.0], "Term", seed=5, steps=10)
+        self.assertEqual(run.outcome, "Terminated")
 
     @unittest.skipUnless(HAS_PIL_NUMPY, "requires Pillow and numpy")
     def test_record_maniskill_renders_jpeg_frames(self):
@@ -530,9 +540,9 @@ class ManiSkillTests(unittest.TestCase):
         self.assertEqual(runs[10].name, "env_a")
         self.assertEqual(runs[11].name, "env_b")
         self.assertEqual(runs[12].name, "env_c")
-        self.assertEqual(runs[10].outcome, "Terminated")
+        self.assertEqual(runs[10].outcome, "Failed: terminated at step 2")
         self.assertEqual(runs[11].outcome, "Success")
-        self.assertEqual(runs[12].outcome, "Time limit")
+        self.assertEqual(runs[12].outcome, "No success in 6 steps")
         self.assertEqual(len(runs[10].frames), 2)
         self.assertEqual(len(runs[11].frames), 4)
         self.assertEqual(len(runs[12].frames), 6)

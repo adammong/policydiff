@@ -406,7 +406,7 @@ class TieBreakers(Case):
             self.motion("steady", seed, outcome="Success at step 30")
             self.motion("easy-only", seed, outcome="Success at step 10" if seed < 2 else "No success")
         _, columns, values = self.columns()
-        self.assertEqual({k: round(v["time"], 6) for k, v in values.items()}, {"steady": 3.0, "easy-only": 1.0})
+        self.assertEqual({k: round(v["time"], 6) for k, v in values.items()}, {"steady": 2.9, "easy-only": 0.9})
         self.assertIn("the 2 scenes", columns["time"]["note"])
 
     def test_best_needs_more_than_luck(self):

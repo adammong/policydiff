@@ -17,6 +17,7 @@ from typing import Any
 
 from .geometry import attach_model
 from .recorder import Run, _tolist, _validate_dt
+from .scan import unmet_outcome
 
 DEFAULT_CONTROL_FREQ = 20.0
 _ROBOT_PREFIX_RE = re.compile(r"^robot(\d+)_")
@@ -456,9 +457,10 @@ def record_robosuite(
 
     Derives ``dt = 1.0 / env.control_freq`` (defaulting to 20 Hz when absent),
     handles both classic dict resets/4-tuple steps and Gymnasium 2-tuple
-    resets/5-tuple steps, sets ``run.outcome`` to ``"Success"``,
-    ``"Terminated"``, or ``"Time limit"``, and optionally attaches 3D MuJoCo
-    geometry via :func:`robosuite_attach_model`.
+    resets/5-tuple steps, and optionally attaches 3D MuJoCo geometry via
+    :func:`robosuite_attach_model`. ``run.outcome`` is ``"Success"``; else, when
+    the env checks for success, ``"No success in N steps"`` or
+    ``"Failed: terminated at step N"``; else ``"Time limit"`` or ``"Terminated"``.
     """
     if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
         raise ValueError(f"steps must be a non-negative integer, got {steps!r}")
@@ -468,6 +470,7 @@ def record_robosuite(
     run = Run(name, source)
     qpos_rows: list[list[float]] = []
     outcome = "Time limit"
+    checked = False
 
     for _ in range(steps):
         if attach_model:
@@ -489,9 +492,11 @@ def record_robosuite(
         )
 
         is_success = bool(info.get("success")) if isinstance(info, Mapping) else False
+        checked = checked or (isinstance(info, Mapping) and "success" in info)
         if not is_success:
             check_success = getattr(env, "_check_success", None)
             if callable(check_success):
+                checked = True
                 is_success = bool(check_success())
         if is_success:
             outcome = "Success"
@@ -504,6 +509,8 @@ def record_robosuite(
             break
         obs = next_obs
 
+    if checked and outcome != "Success":
+        outcome = unmet_outcome(outcome, len(run.frames))
     run.outcome = outcome
     if attach_model:
         robosuite_attach_model(run, env, qpos_rows)

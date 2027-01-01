@@ -3,11 +3,13 @@
 from math import isfinite
 
 from .artifacts import DEMO, config, episode_has_rewards, paired
+from .coverage import check_limit, missing, too_short
 from .diff import score_delta, signal_stats
 
 EPISODE_METRICS = ("return_delta", "return", "duration")
 SIGNAL_GROUPS = ("actions", "observations", "same_input")
 SIGNAL_MEASURES = ("mae", "peak", "rmse")
+SUITE_KEYS = ("tests", "expect_seeds", "min_episodes", "duration_drop")
 
 
 def _validate_tests(checks):
@@ -45,12 +47,23 @@ def _validate_tests(checks):
 
 def test_suite(spec, path=None):
     suite = config(spec)
+    unknown = sorted(str(key) for key in suite if key not in SUITE_KEYS)
+    if unknown:
+        raise ValueError(
+            f"Unknown suite key(s): {', '.join(unknown)}. A suite takes {', '.join(SUITE_KEYS)}"
+        )
+    limit = check_limit(suite["duration_drop"]) if "duration_drop" in suite else None
     checks = suite.get("tests")
     if not isinstance(checks, list) or not checks:
         raise ValueError("Expected a nonempty tests list")
     _validate_tests(checks)
     rows = []
-    for ep in paired([path or DEMO]):
+    episodes = paired([path or DEMO])
+    # An error rather than failed rows, so a caller can't read a pass from the rows alone.
+    problems = missing(episodes, suite.get("expect_seeds"), suite.get("min_episodes"))
+    if problems:
+        raise ValueError(f"The recording lacks what the suite requires: {'; '.join(problems)}")
+    for ep in episodes:
         a, b = ep["runs"]
         scored = episode_has_rewards(ep)
         metrics = {
@@ -106,4 +119,16 @@ def test_suite(spec, path=None):
                     "passed": passed,
                 }
             )
+    if limit is not None:
+        short = {id(row[0]) for row in too_short(episodes, limit)}
+        rows += [
+            {
+                "seed": ep["seed"],
+                "task": ep.get("task", "Hopper"),
+                "test": {"metric": "duration_drop", "max": limit},
+                "value": round((len(ep["runs"][0]["frames"]) - len(ep["runs"][1]["frames"])) * ep["dt"], 8),
+                "passed": id(ep) not in short,
+            }
+            for ep in episodes
+        ]
     return rows

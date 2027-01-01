@@ -147,7 +147,7 @@ policydiff rank runs/
 One recording file per policy works too, and so does listing paths: `policydiff rank a.json b.json c/`. Files that hold two policies, such as those from `benchmarks/sweep.py`, are split by the run name inside them. A baseline that appears in several of those files counts as one policy.
 
 - **Score.** Policies are ranked by success rate when the recordings say whether they succeeded, using the same outcome rules as [`scan`](#find-success-flips-across-a-benchmark), and by average total reward otherwise. `save_run(..., outcome="Success at step 84")` records a success.
-- **Defining success.** When some runs are marked `Success at step 84`, runs that only say `Time limit` or `Terminated` count as failures, and a note says how many. `--success-score 2000` counts a run as successful at that total reward. `--success-outcome "Time limit"` counts only runs with that outcome, which is what a walking robot needs: finishing means it never fell. Pass both for a walker, because a robot that stands still also finishes. With `--success-score` alone, a robot that scores enough and then falls still counts as a success, and a note says how many did.
+- **Defining success.** When some runs are marked `Success at step 84`, runs that only say `Time limit` or `Terminated` count as failures, and a note says how many. The `N` in `Success at step 84` counts frames from 1, so that success is 83 timesteps after the start. `--success-score 2000` counts a run as successful at that total reward. `--success-outcome "Time limit"` counts only runs with that outcome, which is what a walking robot needs: finishing means it never fell. Pass both for a walker, because a robot that stands still also finishes. With `--success-score` alone, a robot that scores enough and then falls still counts as a success, and a note says how many did.
 - **The line.** Policies below `clearly worse than` lost to the leader by more than luck explains, judged scene by scene. If scenes are a fair sample, the truly best policy stays above the line at least 95% of the time, however many policies you compare. Everything above the line is still in the running, so spend further episodes there.
 - **95% range** covers one policy's score on its own. Two ranges can overlap even when one policy clearly beats the other on the same scenes, so go by the line.
 - **Crashes and gaps.** Only scenes with a result from every policy count. If a policy crashed on the hard scenes, that hides its failures, so a note says which policies lack results. Pass `--missing fail` to count those scenes as failures, or `--min-scenes` to drop unfinished policies.
@@ -210,7 +210,7 @@ policydiff scan runs/ --extract flips.json --csv episodes.csv
 policydiff compare flips.json
 ```
 
-Success comes from the run outcome (`Success at step N` and `No success in N steps`, as written by `policydiff vla`). `Time limit` and `Terminated` only say how an episode ended, so those runs are unknown and left out of the rates. Pass `--success-score` to count them as successful when their total reward reaches that value. A divergence is a gap of more than `--fraction` (default 0.1) of the signal's range that lasts `--hold` seconds (default 0.2). `--extract` writes only the flip episodes, as one paired file for the viewer. See [benchmarks/](../benchmarks/README.md) for a LIBERO sweep that produces these files.
+Success comes from the run outcome (`Success at step N` and `No success in N steps`, as written by `policydiff vla`). `Time limit` and `Terminated` only say how an episode ended. As in `rank` and `check`, once any run in the scan is marked a success those runs count as failures, and a note says how many. `--success-outcome` and `--success-score` work as they do there. Runs that still have no clear result are left out of the rates, and a rate that doesn't cover every episode says how many it does, such as `100.0% of 4`. A divergence is a gap of more than `--fraction` (default 0.1) of the signal's range that lasts `--hold` seconds (default 0.2). `--extract` writes only the flip episodes, as one paired file for the viewer. See [benchmarks/](../benchmarks/README.md) for a LIBERO sweep that produces these files.
 
 ## Find commands a policy ignores
 
@@ -249,6 +249,34 @@ Standard output is JSON with `exit_code`, `success` (both rates with their range
 - **Defining success.** The rules are those of [`rank`](#pick-the-best-of-many-policies), including `--success-score` and `--success-outcome`: once some runs are marked as successes, runs that only say `Time limit` or `Terminated` are failures.
 - **With `--tolerance`.** The success gate replaces the reward check, which at its default of 0 fails almost any equally good policy whose rewards vary. Pass `--tolerance` to run both: exit 1 if either fails, else 2 if the success result is undecided or an episode has no rewards, else 0.
 
+## Require episodes, and catch early stops
+
+A gate only judges the episodes it is given. Say what it should have been given, and `check` exits 2 and names what is missing:
+
+```bash
+policydiff check pair.json --expect-seeds 0-9 --min-episodes 30
+```
+
+- `--expect-seeds` takes seeds and ranges, such as `0-9` or `1,4,7`. Every task in the recording needs all of them. A task that is absent altogether is only caught by `--min-episodes`.
+- `--min-episodes` counts different task and seed pairs, so a repeated one counts once.
+- A failed check still exits 1 when episodes are missing too.
+
+A candidate that stops early can pass: with cost rewards, fewer steps means a higher return, and signal metrics only compare the steps both runs have. `check` and `test` warn on standard error when a candidate run that did not succeed is less than half as long as the baseline's. The warning changes no exit code. To fail, set a limit in seconds:
+
+```bash
+policydiff check pair.json --duration-drop 1
+```
+
+Exit 1 when such a run is more than 1 s shorter than the baseline's. A run whose outcome says it succeeded, such as `Success at step 84`, ended because it was done and is never counted. With `--success-outcome`, only those outcomes count as success here too. This differs from `track report --duration-drop`, which compares every run.
+
+In a test suite, the same three settings are top-level keys next to `tests`:
+
+```json
+{"tests": [{"metric": "return_delta", "min": -5}], "expect_seeds": "0-9", "min_episodes": 30, "duration_drop": 1}
+```
+
+`expect_seeds` can also be a list of integers. When episodes are missing, `test` stops with an error that names them and exits 2, without running the checks.
+
 ## Behavioral tests
 
 ```bash
@@ -256,7 +284,7 @@ policydiff test examples/suite.json --demo
 policydiff test examples/suite.json pair.json --json
 ```
 
-Pass a recording, or `--demo` for the bundled data. `test` and `check` exit 2 without one, so an unset path in CI cannot pass. The sample suite intentionally fails five of 18 checks on the demo. The example 0.5 m height threshold is exceeded on five seeds. Define a JSON or YAML tests list with inclusive min and/or max bounds. Episode metrics include B's return, duration in seconds and return_delta (B minus A). Signal metrics combine actions, observations or same_input with mae, rmse or peak using a dot, plus a signal name. Use the exact names shown by diff. Exit codes are 0 for pass, 1 for failed checks and 2 for invalid suites or inputs. Return and return_delta checks on episodes recorded without rewards are reported as UNSCORED rather than passing, and exit 2 when nothing else failed.
+Pass a recording, or `--demo` for the bundled data. `test` and `check` exit 2 without one, so an unset path in CI cannot pass. The sample suite intentionally fails five of 18 checks on the demo. The example 0.5 m height threshold is exceeded on five seeds. Define a JSON or YAML tests list with inclusive min and/or max bounds. Unknown top-level keys are rejected. Episode metrics include B's return, duration in seconds and return_delta (B minus A). Signal metrics combine actions, observations or same_input with mae, rmse or peak using a dot, plus a signal name. Use the exact names shown by diff. Exit codes are 0 for pass, 1 for failed checks and 2 for invalid suites or inputs. Return and return_delta checks on episodes recorded without rewards are reported as UNSCORED rather than passing, and exit 2 when nothing else failed.
 
 ## Track regressions across revisions
 
@@ -273,7 +301,7 @@ policydiff track report --store history.json --return-drop 5 --json --fail-on-br
 - **Matched coverage**: Episodes are matched by `(task, seed)` chronologically against the earliest revision (or `--baseline ID`). Dropped baseline episodes are flagged as `missing_seeds` with per-revision coverage ratios, and new episodes introduced later are listed under `added_seeds`.
 - **First observed breach**: Threshold checks (`--return-drop`, `--duration-drop`, `--signal-gap`, optionally narrowed with `--signals`) report the *first* revision that breaches each `(task, seed)` episode rather than only the latest. Recordings marked with `has_rewards: false` are shown as unscored and never trigger fake zero-return breaches.
 - **Replays**: Each breach includes a runnable `policydiff compare ...` command. When `--html` is set, standalone Compare HTML replays are generated in `--replay-dir` (or `<report_stem>_replays/`) and linked directly from `timeline.html`.
-- **Exit codes**: `0` on success, `1` when `--fail-on-breach` sees a breach or `--fail-on-missing` sees missing coverage, and `2` on invalid inputs or duplicate revision IDs.
+- **Exit codes**: `0` on success, `1` when `--fail-on-breach` sees a breach or `--fail-on-missing` sees missing coverage, and `2` on invalid inputs or duplicate revision IDs. `--fail-on-breach` also exits `2` when nothing was checked: no threshold was given, there is no revision besides the baseline, or a threshold had no episode to judge in some revision. `--return-drop` needs rewards on both sides. `--duration-drop` and `--signal-gap` don't, so they still judge unscored runs.
 
 In Python, use `RevisionTracker` and `compare_revisions`:
 
