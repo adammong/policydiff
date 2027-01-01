@@ -85,6 +85,8 @@ jobs:
         run: python tests/browser/test_sync_browser.py
       - name: Diverging signals match the command line
         run: python tests/browser/test_divergence_browser.py
+      - name: Failure flags, keyboard and chart axis
+        run: python tests/browser/test_failures_browser.py
       - name: Ranking page
         run: python tests/browser/test_rank_browser.py
       - name: Viewer and 3D demos

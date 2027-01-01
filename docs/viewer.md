@@ -71,7 +71,15 @@ When both recordings have camera frames, switch from **Split** to **Wipe** and d
 
 Select a paired gripper event below the chart to compare the original times. **Align this event** shifts the two runs by a constant offset and plays their shared interval at the same speed. **Restore original timing** returns to the baseline event. To align a sequence of events instead, choose **Milestones** in the alignment menu.
 
-The first run is the baseline. The failure navigator prioritizes suspicious episodes by default. Choose **Return change** to sort by candidate return minus baseline return, lowest first. Two input files must each contain single-run recordings with matching task and seed. The viewer replays saved data locally and does not execute policies. Generic recordings show camera frames or signal values. Recordings with robot models or skeletons open in the existing viewer, which also remains available via `policydiff serve`.
+Each view shows its run's outcome. The failure navigator flags a run, baseline or candidate, that ended before the other one or whose outcome reports a failure: words such as fell, terminated, collision or no success. Falls and collisions are not ranked against each other. A run that ended early says when its recording ended. Otherwise a failure has a time only if the outcome states one, such as "Failed: fell at step 90", counting steps from 1. Without one the viewer says the time is not recorded and the flag opens the episode at the start. It does not guess falls from signals.
+
+**Gap > 40%** flags the signal whose gap, averaged over the shared samples, is the largest share of that signal's own range across both runs. Change the percentage in **Avg gap %**. A signal that barely moves can be flagged for a small steady offset, because the offset is large next to its range. The reward is left out.
+
+The chart labels the top, middle and bottom of the selected signal's range. Left and Right step one frame, including after you click a button or a chart. Space plays and pauses, unless a button, link or heading has focus, where it activates that control. Text fields, menus and other sliders keep their own keys.
+
+**Motion start** trims the idle time before each run leaves its starting pose. Both runs are held to the same distance threshold, so runs that start the same way are not shifted apart.
+
+The first run is the baseline. The failure navigator prioritizes suspicious episodes by default: a candidate-only failure comes before one both runs share, then baseline-only ones, and large gaps and lower returns add to the order. Choose **Return change** to sort by candidate return minus baseline return, lowest first. Two input files must each contain single-run recordings with matching task and seed. The viewer replays saved data locally and does not execute policies. Generic recordings show camera frames or signal values. Recordings with robot models or skeletons open in the existing viewer, which also remains available via `policydiff serve`.
 
 ### SAC vs TD3 in MuJoCo Hopper
 

@@ -44,7 +44,8 @@ export type EpisodeFlag = {
   kind: FlagKind;
   badge: string;
   reason: string;
-  frame: number;
+  frame: number | null; // null: the recording does not say when it happened
+  run?: number; // the run whose rows `frame` counts; the baseline if absent
   signalIndex: number;
   severity: number;
 };
@@ -53,7 +54,8 @@ export type EpisodeAnalysis = {
   suspiciousScore: number;
   flags: EpisodeFlag[];
 };
-export const DEFAULT_VIOLATION_THRESHOLD = 0.5;
+// A signal's average gap, as a fraction of its own range over both runs.
+export const DEFAULT_VIOLATION_THRESHOLD = 0.4;
 export const change = (ep: Episode) => ep.runs[1].score - ep.runs[0].score;
 export const colors = ["#8cbfff", "#ffaa79"];
 export const format = (n: number, precision = 3) =>
@@ -168,7 +170,24 @@ export function series(
     gap,
     end,
     sharedEnd,
+    low,
+    high,
+    ticks: ticks(low, high).map((value) => ({ value, y: y(value) })),
   };
+}
+
+// Top, middle and bottom of the plotted range; one label for a flat signal.
+function ticks(low: number, high: number) {
+  if (!Number.isFinite(high - low)) return [];
+  return high === low ? [low] : [high, (low + high) / 2, low];
+}
+
+export function tickLabel(value: number, span: number) {
+  const size = Math.abs(value);
+  if (size >= 1e5 || (span > 0 && span < 1e-3))
+    return value.toExponential(1).replace(/-/g, "−");
+  const digits = Math.ceil(-Math.log10((span || size || 1) / 2)) + 1;
+  return format(value, Math.min(4, Math.max(0, digits)));
 }
 
 // Samples represent one dt each, including the last shared sample.
@@ -562,7 +581,11 @@ export function bookmarkFragment(b: Bookmark): string {
   return "#" + params.toString();
 }
 
-const FAILURE_OUTCOME = /fail|terminat|crash|fall|fell|drop|abort|error|collision/i;
+const FAILURE_OUTCOME =
+  /fail|terminat|crash|fall|fell|drop|abort|error|colli(sion|ded)|no success/i;
+const NEGATED_FAILURE =
+  /\b(no|without) (collisions?|falls?|errors?|failures?)\b/gi;
+const SUCCESS_OUTCOME = /^\s*success(ful)?(\s+at step \d+)?[\s.!]*$/i;
 const MILESTONE_DELAY_SECONDS = 0.5;
 
 export function isScored(ep: Episode): boolean {
@@ -586,6 +609,42 @@ export function isScored(ep: Episode): boolean {
   return true;
 }
 
+export type RunStatus = {
+  label: string; // the outcome text
+  failed: boolean; // the outcome text reports a failure
+  early: boolean; // ended before the other run, without reporting success
+  row: number | null; // sample to jump to, if the recording says when
+  when: string;
+};
+
+export function runStatus(ep: Episode, i: number): RunStatus {
+  const { outcome, frames } = ep.runs[i];
+  const length = frames.length;
+  const failed = FAILURE_OUTCOME.test(outcome.replace(NEGATED_FAILURE, ""));
+  const early =
+    length < ep.runs[1 - i].frames.length && !SUCCESS_OUTCOME.test(outcome);
+  // "at step N" counts from 1, as in scan.py and adapters.py: sample N - 1.
+  const step = Number(/\bstep (\d+)\b/i.exec(outcome)?.[1]);
+  const stated = failed && step >= 1 && step <= length ? step - 1 : null;
+  const row = stated ?? (early ? length - 1 : null);
+  const at = row === null ? "" : format(row * ep.dt, 2) + " s";
+  return {
+    label:
+      !outcome || outcome === "Recorded" ? "Outcome not recorded" : outcome,
+    failed,
+    early,
+    row,
+    when:
+      stated !== null
+        ? "at " + at
+        : early
+          ? "recording ended at " + at
+          : failed && !/no success/i.test(outcome)
+            ? "time not recorded"
+            : "",
+  };
+}
+
 export function analyzeEpisode(
   ep: Episode,
   threshold: number | null = DEFAULT_VIOLATION_THRESHOLD,
@@ -599,25 +658,32 @@ export function analyzeEpisode(
   const flags: EpisodeFlag[] = [];
   let suspiciousScore = 0;
 
-  // Early stop: candidate ended shorter than baseline or hit a failure outcome when baseline did not.
-  const candidateShorter = bLen < aLen;
-  const candidateFailed =
-    FAILURE_OUTCOME.test(b.outcome) && !FAILURE_OUTCOME.test(a.outcome);
-  if (candidateShorter || candidateFailed) {
-    const ratio = aLen > 0 ? Math.max(0, aLen - bLen) / aLen : 0;
-    const severity = candidateShorter ? 100 + ratio * 50 : 100;
-    const reason = candidateShorter
-      ? `Stopped early (${bLen} vs ${aLen} frames, ${format(end * ep.dt, 2)} s)`
-      : `${b.name} ${b.outcome.toLowerCase()} at ${format(end * ep.dt, 2)} s`;
+  // A run that failed or ended early, on either side. Outcomes are not ranked
+  // against each other; a candidate-only failure sorts above a shared one,
+  // and that above a baseline-only one.
+  const status = [runStatus(ep, 0), runStatus(ep, 1)];
+  const bad = status.map((s) => s.failed || s.early);
+  status.forEach((s, i) => {
+    if (!bad[i]) return;
+    const run = ep.runs[i];
+    const who = i ? "Candidate" : "Baseline";
+    const frames = s.early
+      ? ` (${run.frames.length} vs ${ep.runs[1 - i].frames.length} frames)`
+      : "";
     flags.push({
       kind: "early-stop",
-      badge: "Early stop",
-      reason,
-      frame: end,
+      badge: `${who}: ${s.failed ? run.outcome : "ended early"}`,
+      reason: `${who} ${run.name}: ${s.label}${s.when && " · " + s.when}${frames}`,
+      frame: s.row,
+      run: i,
       signalIndex: 0,
-      severity,
+      severity: i ? 100 : 99,
     });
-    suspiciousScore += severity;
+  });
+  if (bad[0] || bad[1]) {
+    const short = Math.abs(aLen - bLen) / Math.max(aLen, bLen, 1);
+    suspiciousScore +=
+      (bad[1] ? (bad[0] ? 80 : 100) : 60) + (status[1].early ? short * 50 : 0);
   }
 
   // Missed or delayed milestones (based on baseline gripper events).
@@ -665,58 +731,57 @@ export function analyzeEpisode(
     }
   }
 
-  // Signal threshold violation across shared frames and non-reward signals.
+  // The signal whose gap, averaged over the shared frames, is the largest share
+  // of its own range. A peak alone reaches the full range in most comparisons.
+  const shared = Math.min(aLen, bLen);
   if (
     threshold !== null &&
     Number.isFinite(threshold) &&
     threshold >= 0 &&
-    Math.min(aLen, bLen) > 0
+    shared > 0
   ) {
-    let worst: {
-      name: string;
-      signalIndex: number;
-      firstFrame: number;
-      peakGap: number;
-    } | null = null;
+    let worst: { signalIndex: number; mean: number; first: number } | null =
+      null;
     for (let signalIndex = 0; signalIndex < fields.length; signalIndex++) {
-      const field = fields[signalIndex];
-      if (field.name === "Reward") continue;
-      let firstFrame = -1;
-      let peakGap = -1;
-      const sharedCount = Math.min(aLen, bLen);
-      for (let i = 0; i < sharedCount; i++) {
-        const av = a.frames[i][field.col];
-        const bv = b.frames[i][field.col];
-        if (
-          typeof av !== "number" ||
-          typeof bv !== "number" ||
-          !Number.isFinite(av) ||
-          !Number.isFinite(bv)
-        ) {
-          continue;
-        }
-        const diff = Math.abs(bv - av);
-        if (diff > threshold) {
-          if (firstFrame < 0) firstFrame = i;
-          if (diff > peakGap) peakGap = diff;
-        }
+      const { name, col } = fields[signalIndex];
+      if (name === "Reward") continue;
+      let low = Infinity,
+        high = -Infinity,
+        sum = 0;
+      for (let i = 0; i < shared; i++) {
+        const x = a.frames[i][col],
+          y = b.frames[i][col];
+        low = Math.min(low, x, y);
+        high = Math.max(high, x, y);
+        sum += Math.abs(y - x);
       }
-      if (firstFrame >= 0 && (!worst || peakGap > worst.peakGap)) {
-        worst = { name: field.name, signalIndex, firstFrame, peakGap };
-      }
+      const span = high - low;
+      const size = Math.max(1, Math.abs(low), Math.abs(high));
+      if (!Number.isFinite(span) || span <= DIVERGENCE_NOISE * size) continue;
+      const mean = sum / shared / span;
+      if (mean <= threshold || (worst && mean <= worst.mean)) continue;
+      let first = 0;
+      while (
+        Math.abs(b.frames[first][col] - a.frames[first][col]) <=
+        threshold * span
+      )
+        first++;
+      worst = { signalIndex, mean, first };
     }
     if (worst) {
+      const name = fields[worst.signalIndex].name;
+      const limit = format(100 * threshold, 0);
       const severity =
         50 +
         Math.min(
           40,
-          ((worst.peakGap - threshold) / Math.max(threshold, 1e-6)) * 10,
+          ((worst.mean - threshold) / Math.max(threshold, 1e-6)) * 40,
         );
       flags.push({
         kind: "threshold",
-        badge: `Gap > ${format(threshold, 2)} on ${worst.name}`,
-        reason: `Gap ${format(worst.peakGap)} > ${format(threshold)} on ${worst.name} at ${format(worst.firstFrame * ep.dt, 2)} s`,
-        frame: worst.firstFrame,
+        badge: `Gap > ${limit}% on ${name}`,
+        reason: `${name} gap averages ${format(100 * worst.mean, 0)}% of its range (over ${limit}%), first above it at ${format(worst.first * ep.dt, 2)} s`,
+        frame: worst.first,
         signalIndex: worst.signalIndex,
         severity,
       });

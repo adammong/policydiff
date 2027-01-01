@@ -175,14 +175,16 @@ def motion_onsets(ep, fraction=ONSET_FRACTION, hold_seconds=HOLD_SECONDS):
     if not stats:
         return [0 for _ in runs]
     hold = max(1, _round_half_up(hold_seconds / ep["dt"]))
-    onsets = []
+    distances = []
     for run in runs:
-        if not run:
-            onsets.append(0)
-            continue
         z = [[(r[j] - m) / sd for j, m, sd in stats] for r in run]
-        dist = [math.dist(v, z[0]) for v in z]
-        limit = fraction * max(dist)
+        distances.append([math.dist(v, z[0]) for v in z])
+    # One threshold for both runs, so runs that start alike get the same onset. It comes
+    # from the run that moves least, so that a crash in one cannot hide the other's motion.
+    peaks = [max(d) for d in distances if d and max(d) > 0]
+    limit = fraction * min(peaks) if peaks else 0
+    onsets = []
+    for dist in distances:
         streak, found = 0, 0
         for i, d in enumerate(dist):
             streak = streak + 1 if d > limit else 0

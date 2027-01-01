@@ -174,14 +174,14 @@ function stateFeatures(){
  }
  return out.length?runs.map(r=>r.frames.map(f=>Float64Array.from(out,([j,m,sd])=>(f[j]-m)/sd))):null
 }
-function onset(feat,fraction=.2,holdSeconds=.3){
- // first sample where the distance from the starting pose stays above a fraction of the run's
- // largest displacement for holdSeconds; relative so small twitches don't count as starting
- if(!feat.length)return 0
- const d=feat.map(v=>Math.hypot(...v.map((x,q)=>x-feat[0][q]))),limit=fraction*Math.max(...d)
+function onsets(feats,fraction=.2,holdSeconds=.3){
+ // first sample where each run's distance from its starting pose stays above one threshold for holdSeconds.
+ // Both runs share it, so runs that start alike get the same onset; it is a fraction of the smaller of
+ // their largest displacements, so that a crash in one cannot hide the other's motion
+ const dist=feats.map(feat=>feat.map(v=>Math.hypot(...v.map((x,q)=>x-feat[0][q]))))
+ const peaks=dist.map(d=>d.reduce((a,b)=>Math.max(a,b),0)).filter(p=>p>0),limit=peaks.length?fraction*Math.min(...peaks):0
  const hold=Math.max(1,Math.floor(holdSeconds/ep.dt+.5))
- for(let i=0,run=0;i<d.length;i++){run=d[i]>limit?run+1:0;if(run>=hold)return i-hold+1}
- return 0
+ return dist.map(d=>{for(let i=0,run=0;i<d.length;i++){run=d[i]>limit?run+1:0;if(run>=hold)return i-hold+1}return 0})
 }
 function syncWarp(kind){
  const key=kind+':'+(kind==='milestone'?msSignal:'')+':'+runs.map(r=>r.frames.length).join(',')
@@ -192,7 +192,7 @@ function syncWarp(kind){
  if(kind==='milestone')w=milestoneWarp()
  if(feat&&kind==='start'){
   // skip the leading idle of whichever run starts moving later
-  const on=feat.map(f=>onset(f)),lead=Math.min(...on),off=on.map(o=>o-lead)
+  const on=onsets(feat),lead=Math.min(...on),off=on.map(o=>o-lead)
   const len=Math.max(...runs.map((r,k)=>r.frames.length-off[k]))
   w=off.map(o=>Int32Array.from({length:len},(_,i)=>i+o))
   w.off=off;w.onset=on
@@ -260,7 +260,7 @@ function milestoneInfo(){
  const key='ms:'+msSignal
  if(key in cache)return cache[key]
  const events=detectEvents(msSignal),pairs=pairEvents(events),feat=stateFeatures()
- const starts=feat?feat.map(f=>onset(f)):[0,0]
+ const starts=feat?onsets(feat):[0,0]
  return cache[key]={events,pairs,starts}
 }
 function milestoneWarp(){
@@ -549,7 +549,7 @@ function scene(k){
  }
  const hud=el.nextElementSibling
  hud.innerHTML=overlay?'Δx '+(frame(0)&&frame(1)?Math.abs(frame(0)[0]-frame(1)[0]).toFixed(2)+' m':'—'):'<span>x</span> '+at(k)[0].toFixed(2)+' m <span>v</span> '+at(k)[6].toFixed(2)+' m/s'
- el.parentElement.previousElementSibling.querySelector('.status').textContent=overlay?'Synchronized':!frame(k)?'Ended · last pose':runs[k].outcome+' · '+sec(runs[k].frames.length)+' s'
+ el.parentElement.previousElementSibling.querySelector('.status').textContent=overlay?'Synchronized':!frame(k)?'Ended · last pose':runs[k].outcome+' · recording '+sec(runs[k].frames.length)+' s'
 }
 function limit(){return full?last:mode==='replay'?runs[0].frames.length-1:common}
 function analyze(){

@@ -38,6 +38,8 @@ import {
   series,
   playbackEnd,
   signed,
+  runStatus,
+  tickLabel,
   type Bookmark,
   type Episode,
   type EpisodeFlag,
@@ -157,7 +159,7 @@ function Chart({
   label: string;
   highlight?: [number, number];
 }) {
-  const { end, sharedEnd, lines, area } = data;
+  const { end, sharedEnd, lines, area, low, high, ticks } = data;
   const [hover, setHover] = useState<number | null>(null);
   const pct = (i: number) => (end > 0 ? (i / end) * 100 : 0) + "%";
   const loopBand =
@@ -169,13 +171,20 @@ function Chart({
       : null;
   return (
     <div className="relative chart">
+      <div className="y-axis" aria-hidden="true">
+        {ticks.map(({ value, y }) => (
+          <span key={y} style={{ top: (y / 90) * 100 + "%" }}>
+            {tickLabel(value, high - low)}
+          </span>
+        ))}
+      </div>
       <svg
         className="size-full"
         viewBox="0 0 1000 90"
         preserveAspectRatio="none"
         aria-label="Signal comparison"
       >
-        <path d="M0 10H1000M0 45H1000M0 80H1000" stroke="#34383e" />
+        <path d="M0 8H1000M0 45H1000M0 82H1000" stroke="#34383e" />
         <polygon fill="#42362f" points={area} />
         {sharedEnd < end && (
           <line
@@ -403,10 +412,7 @@ function DivergenceList({
       className="divergence-list"
       onToggle={(e) => setOpen(e.currentTarget.open)}
     >
-      {/* Space would otherwise reach the window's play shortcut. */}
-      <summary onKeyDown={(e) => e.key === " " && e.stopPropagation()}>
-        All diverging signals
-      </summary>
+      <summary>All diverging signals</summary>
       {open && (
         <>
           <small>
@@ -599,6 +605,12 @@ function Bookmarks({
   );
 }
 
+const flagTitle = (flag: EpisodeFlag, dt: number) =>
+  flag.reason +
+  (flag.frame === null
+    ? " — opens at the start"
+    : ` — jump to ${format(flag.frame * dt, 2)} s`);
+
 type SortMode = "suspicious" | "return";
 type FilterMode = "all" | "early-stop" | "missed-milestone" | "threshold";
 
@@ -610,13 +622,13 @@ function App() {
   const [sortMode, setSortMode] = useState<SortMode>("suspicious");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
   const [thresholdText, setThresholdText] = useState(
-    String(DEFAULT_VIOLATION_THRESHOLD),
+    String(100 * DEFAULT_VIOLATION_THRESHOLD),
   );
   const parsedThreshold =
     thresholdText !== "" &&
     Number.isFinite(+thresholdText) &&
     +thresholdText >= 0
-      ? +thresholdText
+      ? +thresholdText / 100
       : null;
   const analyses = useMemo(
     () => episodes.map((e) => analyzeEpisode(e, parsedThreshold)),
@@ -869,7 +881,12 @@ function App() {
     setIndex(i);
     setSync(nextSync);
     setSignal(sigIdx);
-    setPosition(timelineIndex(target, nextSync, 0, flag.frame));
+    // Without a recorded time, start at the beginning rather than guess one.
+    setPosition(
+      flag.frame === null
+        ? 0
+        : timelineIndex(target, nextSync, flag.run ?? 0, flag.frame),
+    );
     play(false);
     resetReview();
   }
@@ -1044,13 +1061,19 @@ function App() {
   }, [playing, speed, ep, end, loopStart, loopEnd]);
   useEffect(() => {
     function press(event: KeyboardEvent) {
-      if (view === "recordings") return;
-      if (
-        event.target instanceof HTMLElement &&
-        event.target.closest("input,button,select")
-      )
-        return;
-      if (event.key === " ") toggle();
+      if (view === "recordings" || event.defaultPrevented) return;
+      // Leave browser shortcuts such as Alt+Left alone.
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      const target = event.target instanceof Element ? event.target : null;
+      // Text fields, selects and other sliders keep their keys. A chart's
+      // slider is the timeline itself.
+      const field = target?.closest("input,select,textarea,[contenteditable]");
+      if (field && !field.closest(".chart")) return;
+      if (event.key === " ") {
+        // Space activates a focused control.
+        if (target?.closest("button,a,summary,[role=button]")) return;
+        toggle();
+      }
       else if (event.key === "ArrowLeft") seek(frame - 1);
       else if (event.key === "ArrowRight") seek(frame + 1);
       else return;
@@ -1110,15 +1133,16 @@ function App() {
                   onChange={(e) => setFilterMode(e.target.value as FilterMode)}
                 >
                   <option value="all">All</option>
-                  <option value="early-stop">Early stops</option>
+                  <option value="early-stop">Failures and early stops</option>
                   <option value="missed-milestone">Missed milestones</option>
-                  <option value="threshold">Threshold violations</option>
+                  <option value="threshold">Large average gaps</option>
                 </select>
               </label>
               <label className="nav-control">
-                <span>Threshold</span>
+                <span>Avg gap %</span>
                 <input
                   aria-label="Violation threshold"
+                  title="Flags a signal whose average gap exceeds this share of its own range"
                   type="number"
                   min="0"
                   step="any"
@@ -1166,7 +1190,7 @@ function App() {
                           role="button"
                           tabIndex={0}
                           className={`flag-chip flag-${flag.kind}`}
-                          title={`${flag.reason} — jump to ${format(flag.frame * e.dt, 2)} s`}
+                          title={flagTitle(flag, e.dt)}
                           onClick={(ev) => {
                             ev.preventDefault();
                             jumpToFlag(i, flag);
@@ -1410,17 +1434,18 @@ function App() {
                       }
                     >
                       <option value="all">All</option>
-                      <option value="early-stop">Early stops</option>
+                      <option value="early-stop">Failures and early stops</option>
                       <option value="missed-milestone">
                         Missed milestones
                       </option>
-                      <option value="threshold">Threshold violations</option>
+                      <option value="threshold">Large average gaps</option>
                     </select>
                   </label>
                   <label className="nav-control">
-                    <span>Threshold</span>
+                    <span>Avg gap %</span>
                     <input
                       aria-label="Mobile violation threshold"
+                      title="Flags a signal whose average gap exceeds this share of its own range"
                       type="number"
                       min="0"
                       step="any"
@@ -1437,6 +1462,7 @@ function App() {
                         role="button"
                         tabIndex={0}
                         className={`flag-chip flag-${flag.kind}`}
+                        title={flagTitle(flag, ep.dt)}
                         onClick={(ev) => {
                           ev.preventDefault();
                           jumpToFlag(index, flag);
@@ -1496,6 +1522,7 @@ function App() {
                   const endedAt = format((r.frames.length - 1) * ep.dt, 2);
                   const image: unknown = row ? row.at(-1) : undefined;
                   const waitLabel = warp?.wait?.[i][frame];
+                  const status = runStatus(ep, i);
                   return (
                     <figure
                       key={i}
@@ -1531,6 +1558,15 @@ function App() {
                             {i ? "Candidate" : "Baseline"}
                           </small>
                         )}
+                        <span
+                          className={
+                            "run-outcome" +
+                            (status.failed || status.early ? " failed" : "")
+                          }
+                        >
+                          {status.label}
+                          {status.when && " · " + status.when}
+                        </span>
                       </figcaption>
                       {ep.signals &&
                         !ep.model &&
