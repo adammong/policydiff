@@ -102,6 +102,8 @@ Layers are lined up block by block. A changed block lists the layers that change
 
 If a file holds weights that can't be read, no parameter count is shown and a `Not counted` row says why. Layers aren't counted side by side then either, because one that seems to be missing may only be unread. Optimizer state is never counted. A training-only copy of a network, such as `target_encoder` beside `encoder`, is listed apart from the parameters.
 
+**Normalisation statistics** are compared too, for states and actions, because a policy run with the wrong ones gives wrong actions though its weights match. A difference is reported first, with each mode and the dimensions that differ; `--json` lists every dimension, under `normalization`. Keep the files beside the weights: LeRobot's `policy_preprocessor*` and `policy_postprocessor*` files, or MolmoAct2's `norm_stats.json`. Older LeRobot checkpoints keep them inside the weights, which is read from safetensors files only. Actions use the postprocessor's statistics and states the preprocessor's. A statistic the mode doesn't read, such as `q99` under mean and standard deviation, is mentioned but doesn't count as a difference. Image statistics, and the normalizers of other libraries' checkpoints, aren't compared.
+
 Counts are for the file you give. An export often leaves out parts used only in training, such as the critic. "Same" means the same shape, not the same weights; use `policydiff diff --weights` for those.
 
 The Python adapter APIs below remain available for custom pipelines.

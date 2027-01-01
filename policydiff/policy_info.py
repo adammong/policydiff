@@ -26,7 +26,7 @@ from itertools import zip_longest
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple
 
-from . import policy_config, policy_roles
+from . import normalization, policy_config, policy_roles
 
 MAX_INDEX = 100_000_000  # bytes of index to read before giving up, the same limit safetensors uses
 # Training counters that common libraries save next to the weights, and what each one counts.
@@ -1995,6 +1995,9 @@ def _describe(path: Path) -> dict[str, Any]:
         facts["training_steps"] = fact(steps[0], unit=steps[1])
     for key, stated in policy_config.read(path).items():
         facts.setdefault(key, stated)  # what the weights say is never replaced by a config
+    # PyTorch pickles give shapes, not values, so only safetensors buffers can be read.
+    stored = [t for f in files if f.suffix.lower() == ".safetensors" for t in _safetensors(f)]
+    normalized = normalization.read(path, stored)
     described = {
         # Its own name, not that of a file it links to: the Hugging Face cache links to files named by hash.
         "file": path.name if path.name not in ("", "..") else path.resolve().name,
@@ -2002,6 +2005,7 @@ def _describe(path: Path) -> dict[str, Any]:
         "facts": facts,
         "parts": [{"id": p.id, **({"inputs": p.inputs} if p.inputs else {}), "layers": p.layers} for p in parts],
         **({"output": output} if output else {}),
+        **({"normalization": normalized} if normalized else {}),
     }
     return policy_roles.add(described, tensors)
 
@@ -2091,6 +2095,8 @@ def policy_problem(policy: Any) -> str | None:
         if not good or fact.get("from") not in ("file", "config", "you") or not isinstance(fact.get("unit", ""), str):
             return f"the fact {key!r} is not valid"
     if problem := policy_roles.roles_problem(policy):
+        return problem
+    if "normalization" in policy and (problem := normalization.problem(policy["normalization"])):
         return problem
     ids = [p.get("id") if isinstance(p, dict) else None for p in policy["parts"]]
     if not all(isinstance(i, str) for i in ids) or len(set(ids)) != len(ids):
@@ -2581,7 +2587,9 @@ def compare(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     regrouped = _regrouped(a, b, rows, quiet)
     if regrouped:
         notes.append("Both files hold the same layers, grouped or ordered differently, so the parts don’t line up one to one.")
-    return {"facts": facts, "parts": rows, "notes": list(dict.fromkeys(notes)), "regrouped": regrouped, "partial": partial}
+    normalized = normalization.compare(a.get("normalization"), b.get("normalization"))
+    return {"facts": facts, "parts": rows, "notes": list(dict.fromkeys(notes)), "regrouped": regrouped, "partial": partial,
+            **({"normalization": normalized} if normalized else {})}
 
 
 def _bag(layers: list[dict], quiet: bool, times: int, out: Counter) -> None:
@@ -3146,7 +3154,9 @@ def as_text(a: dict[str, Any], b: dict[str, Any], paths: list[Any] = [], columns
         table = "\n\n".join([*head[:first], counts, *head[first:]])
     said = [textwrap.fill(line, min(100, max(40, columns)), break_long_words=False, break_on_hyphens=False) for line in [*summary(a, b, names), *result["notes"]]]
     notes = len(result["notes"])
-    return _printable("\n\n".join([*said[: len(said) - notes], table, *said[len(said) - notes :]]))
+    # Above everything else: a model run with the wrong statistics fails, whatever the layers say.
+    first = ["\n".join(found)] if (found := normalization.lines(result.get("normalization"), names)) else []
+    return _printable("\n\n".join([*first, *said[: len(said) - notes], table, *said[len(said) - notes :]]))
 
 
 # --- commands ---------------------------------------------------------------------------------------------------------
