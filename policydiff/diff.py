@@ -9,6 +9,7 @@ from statistics import fmean
 
 from .milestones import analyze as analyze_milestones, format_lines as format_milestones
 from .simreal import format_lag, lag as lag_rows
+from .divergence import FRACTION, HOLD_SECONDS, divergences
 from .artifacts import (
     DEMO,
     Issue,
@@ -265,7 +266,12 @@ def compare(args):
         or args.frequency
         or milestones
         or lag
+        or args.divergence
     )
+    if not args.divergence and (args.fraction is not None or args.hold is not None):
+        raise ValueError("--fraction and --hold need --divergence")
+    fraction = FRACTION if args.fraction is None else args.fraction
+    hold = HOLD_SECONDS if args.hold is None else args.hold
     if explicit or args.failures_only:
         selected.add("trace")
     sources = args.inputs or [DEMO]
@@ -351,6 +357,8 @@ def compare(args):
                     row["milestones"] = analyze_milestones(ep, args.milestone_signal)
                 if lag:
                     row["lag"] = lag_rows(ep, args.lag_signal, args.max_shift)
+                if args.divergence:
+                    row["divergence"] = divergences(ep, fraction, hold)
             details.append(row)
         scored_deltas = [r["delta"] for r in details if r["scored"]]
         out["summary"] = {
@@ -361,6 +369,8 @@ def compare(args):
             "mean_delta": _safe_mean(scored_deltas) if scored_deltas else None,
         }
         out["episodes"] = details
+        if args.divergence and not args.stat:
+            out["divergence_rule"] = {"fraction": fraction, "hold_seconds": hold}
     if args.stat:
         for k in ("weights", "config", "interface"):
             if k in out:
@@ -743,6 +753,31 @@ def fmt(v):
     return "—" if v is None else f"{v:.7g}" if isinstance(v, float) else str(v)
 
 
+def _divergence_lines(record, rule):
+    hold = rule["hold_seconds"]
+    lines = [
+        f"  diverging signals, earliest first (gap over {fmt(100 * rule['fraction'])}% of the "
+        f"signal's range for {fmt(hold)} s, raw time)"
+    ]
+    entries = record["divergence"]
+    if entries:
+        lines.append(f"  {'Time(s)':>9}  {'Kind':6}  {'Signal':24} {'Gap':>12}  % range")
+        for item in entries:
+            gap = f"{item['gap']:.4g} {item['unit']}".rstrip()
+            lines.append(
+                f"  {item['seconds']:>9.3f}  {item['kind']:6}  {item['signal']:24} {gap:>12}"
+                f"  {100 * item['relative']:6.0f}%"
+            )
+    else:
+        lines.append("  No signal holds a gap that large.")
+    if record["a_steps"] != record["b_steps"]:
+        lines.append(
+            f"  The runs differ in length. Only shared samples count, so a gap that starts less "
+            f"than {fmt(hold)} s before the shorter run ends is not listed."
+        )
+    return lines
+
+
 def terminal(data):
     lines = ["PolicyDiff"]
     for section in ("interface", "config", "weights"):
@@ -819,6 +854,12 @@ def terminal(data):
             lines.extend(format_milestones(r["milestones"], (r["a"], r["b"])))
         if "lag" in r:
             lines.extend(format_lag(r["lag"]))
+        if "divergence" in r:
+            lines.extend(_divergence_lines(r, data["divergence_rule"]))
+    if "divergence_rule" in data:
+        lines.append(
+            "Healthy runs drift apart too, and the earliest gap is not necessarily the cause."
+        )
     return "\n".join(lines)
 
 
@@ -840,6 +881,7 @@ def register(cmd):
         "failures_only": "Only show lower candidate returns and unscored episodes",
         "milestones": "Gripper grasp/release events and per-segment timings",
         "lag": "Estimate B's delay behind A on each state signal (sim-to-real)",
+        "divergence": "List every state and action signal that diverges, earliest first",
         "json": "Machine-readable output",
         "visual": "Launch browser report",
         "no_browser": "Disable browser launch",
@@ -864,6 +906,16 @@ def register(cmd):
         default=20,
         metavar="N",
         help="Largest shift in samples searched by --lag (default 20)",
+    )
+    d.add_argument(
+        "--fraction",
+        type=float,
+        help="With --divergence: gap threshold as a fraction of each signal's range (default 0.1)",
+    )
+    d.add_argument(
+        "--hold",
+        type=float,
+        help="With --divergence: seconds a gap must persist (default 0.2)",
     )
     d.add_argument("--html", type=Path, help="Save self-contained HTML")
     d.add_argument("--port", type=int, default=8765)

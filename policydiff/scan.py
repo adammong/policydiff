@@ -94,36 +94,17 @@ def group_key(ep, path, by):
 def first_divergence(ep, fraction=0.1, hold_seconds=0.2):
     """Earliest sustained gap between A and B on any state signal.
 
-    A signal diverges once |B - A| exceeds `fraction` of that signal's range over both
-    runs for `hold_seconds`, matching the viewer's First divergence rule with a per-signal
-    threshold. Returns {"signal", "seconds", "step"} or None.
+    The first state entry of `divergences`, without its noise floor.
+    Returns {"signal", "seconds", "step"} or None.
     """
-    states = ep.get("signals", [[], []])[0]
-    a, b = (run["frames"] for run in ep["runs"])
-    length = min(len(a), len(b))
-    if not states or length < 2:
+    from .divergence import divergences
+
+    if not ep.get("signals", [[], []])[0]:
         return None
-    dt = ep["dt"]
-    required = max(1, math.ceil(hold_seconds / dt - 1e-9))
-    best = None
-    for i, name in enumerate(states):
-        col = 1 + i
-        xs = [a[k][col] for k in range(length)]
-        ys = [b[k][col] for k in range(length)]
-        span = max(max(xs), max(ys)) - min(min(xs), min(ys))
-        if not span or not math.isfinite(span):
-            continue
-        threshold = fraction * span
-        count = 0
-        stop = length if best is None else min(length, best["step"] + required)
-        for k in range(stop):
-            count = count + 1 if abs(ys[k] - xs[k]) > threshold else 0
-            if count == required:
-                step = k + 1 - count
-                if best is None or step < best["step"]:
-                    best = {"signal": name, "step": step, "seconds": round(step * dt, 6)}
-                break
-    return best
+    for item in divergences(ep, fraction, hold_seconds, noise=0):
+        if item["kind"] == "state":
+            return {key: item[key] for key in ("signal", "step", "seconds")}
+    return None
 
 
 def _grasps(ep):

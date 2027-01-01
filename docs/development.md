@@ -12,6 +12,7 @@ Browser tests require Playwright and Chromium. Run these after installing the pa
 python tests/browser/test_compare_browser.py
 python tests/browser/test_report_browser.py
 python tests/browser/test_sync_browser.py
+python tests/browser/test_divergence_browser.py
 ```
 
 With the default demo running on port 8765, run `python tests/browser/test_browser.py` and `python tests/browser/test_mesh_browser.py`.

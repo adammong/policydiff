@@ -61,6 +61,10 @@ Use **Add signal** to stack independently scaled charts. Scrub any chart to move
 
 **First divergence** finds the earliest stretch where the primary signal’s absolute gap exceeds the threshold continuously for the chosen duration. The default is 0.1 in the signal’s units for 100 ms. Each shared sample counts for one recording interval. Set duration to zero to include isolated spikes. On Hopper seed 42, the default settings jump to 1.464 s, before the height gap peaks at 2.416 s.
 
+**All diverging signals** answers the same question for every state and action signal at once, so you don't have to guess which one to look at. It lists the signals whose gap exceeds 10% of their own range for 0.2 s, earliest first, with the largest gap during that first stretch in the signal's units and as a share of the range. Click an entry to select the signal and jump to that time. The list follows the alignment menu and says so. In **Raw time** it matches [`policydiff diff --divergence`](comparison.md#find-which-signal-diverged-first). The threshold and duration of **First divergence** do not change it.
+
+Read it as a place to start looking. Healthy runs drift apart too, and the earliest signal is not necessarily the cause.
+
 On recordings with detected gripper events, the viewer starts at the first close in the baseline, or the candidate if only it closes. Choose **Gripper events** to jump to a threshold crossing. A close indicates a signal drop and cannot confirm contact. Other recordings start at the peak gap in the first signal.
 
 When both recordings have camera frames, switch from **Split** to **Wipe** and drag the divider. A missing frame or the end of a run temporarily restores the split view. The timeline still spans the longer recording.

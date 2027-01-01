@@ -194,6 +194,80 @@ export function firstDivergence(
   return null;
 }
 
+// Same rule and numbers as divergences() in policydiff/divergence.py, which the CLI uses.
+export const DIVERGENCE_FRACTION = 0.1;
+export const DIVERGENCE_HOLD_SECONDS = 0.2;
+const DIVERGENCE_NOISE = 1e-6;
+
+export type Divergent = {
+  signal: number; // index into channels(ep)
+  kind: "state" | "action";
+  name: string;
+  unit: string;
+  step: number;
+  gap: number;
+  relative: number;
+};
+
+// Every state and action signal with a sustained gap, earliest first.
+export function divergences(
+  ep: Episode,
+  warp?: [number[], number[]] | null,
+): Divergent[] {
+  const [a, b] = ep.runs.map((run) => run.frames);
+  const len = warp
+    ? Math.min(warp[0].length, warp[1].length)
+    : Math.min(a.length, b.length);
+  if (len < 2) return [];
+  const required = Math.max(
+    1,
+    Math.ceil(DIVERGENCE_HOLD_SECONDS / ep.dt - 1e-9),
+  );
+  const states = ep.signals ? ep.signals[0].length : 12;
+  const found: Divergent[] = [];
+  // The last channel is the reward.
+  channels(ep)
+    .slice(0, -1)
+    .forEach(({ name, col, unit }, signal) => {
+      const xs = new Float64Array(len),
+        ys = new Float64Array(len);
+      let low = Infinity,
+        high = -Infinity;
+      for (let i = 0; i < len; i++) {
+        xs[i] = a[warp ? warp[0][i] : i][col];
+        ys[i] = b[warp ? warp[1][i] : i][col];
+        low = Math.min(low, xs[i], ys[i]);
+        high = Math.max(high, xs[i], ys[i]);
+      }
+      const span = high - low;
+      const size = Math.max(1, Math.abs(low), Math.abs(high));
+      if (!Number.isFinite(span) || span <= DIVERGENCE_NOISE * size) return;
+      let count = 0,
+        gap = 0,
+        step = -1;
+      for (let i = 0; i < len; i++) {
+        const diff = Math.abs(ys[i] - xs[i]);
+        if (diff > DIVERGENCE_FRACTION * span) {
+          count++;
+          gap = Math.max(gap, diff);
+          if (count >= required) step = i + 1 - count;
+        } else if (step >= 0) break;
+        else count = gap = 0;
+      }
+      if (step < 0) return;
+      found.push({
+        signal,
+        kind: signal < states ? "state" : "action",
+        name,
+        unit,
+        step,
+        gap,
+        relative: gap / span,
+      });
+    });
+  return found.sort((x, y) => x.step - y.step);
+}
+
 export type Bookmark = {
   id: string;
   task?: string;

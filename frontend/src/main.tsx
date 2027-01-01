@@ -30,6 +30,9 @@ import {
   findSignalIndex,
   format,
   firstDivergence,
+  divergences,
+  DIVERGENCE_FRACTION,
+  DIVERGENCE_HOLD_SECONDS,
   parseFragment,
   serializeFragment,
   series,
@@ -368,6 +371,87 @@ function Divergence({
           </button>
         )}
       </div>
+    </details>
+  );
+}
+
+function DivergenceList({
+  ep,
+  signal,
+  warp,
+  jump,
+}: {
+  ep: Episode;
+  signal: number;
+  warp: Warp | null;
+  jump: (signal: number, frame: number) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const entries = useMemo(
+    () => (open ? divergences(ep, warp?.rows ?? null) : []),
+    [open, ep, warp],
+  );
+  const unequal =
+    !warp && ep.runs[0].frames.length !== ep.runs[1].frames.length;
+  const hold = format(DIVERGENCE_HOLD_SECONDS, 1);
+  const at = (step: number) =>
+    warp
+      ? `A ${format(warp.rows[0][step] * ep.dt, 2)} · B ${format(warp.rows[1][step] * ep.dt, 2)} s`
+      : `${format(step * ep.dt)} s`;
+  return (
+    <details
+      className="divergence-list"
+      onToggle={(e) => setOpen(e.currentTarget.open)}
+    >
+      {/* Space would otherwise reach the window's play shortcut. */}
+      <summary onKeyDown={(e) => e.key === " " && e.stopPropagation()}>
+        All diverging signals
+      </summary>
+      {open && (
+        <>
+          <small>
+            Earliest first: gap over {DIVERGENCE_FRACTION * 100}% of the
+            signal’s range for {hold} s,{" "}
+            {warp ? `on the aligned timeline (${warp.label})` : "in raw time"}.
+            Healthy runs drift apart too, and the earliest gap is not
+            necessarily the cause.
+          </small>
+          {entries.length ? (
+            <ol aria-label="Diverging signals">
+              {entries.map((d) => (
+                <li key={d.signal}>
+                  <button
+                    type="button"
+                    aria-current={d.signal === signal || undefined}
+                    data-kind={d.kind}
+                    data-signal={d.signal}
+                    data-step={d.step}
+                    data-gap={d.gap}
+                    data-relative={d.relative}
+                    onClick={() => jump(d.signal, d.step)}
+                  >
+                    <code>{at(d.step)}</code>
+                    <b>{d.name}</b>
+                    <small>
+                      {d.kind} · gap {Number(d.gap.toPrecision(3))}
+                      {d.unit && " " + d.unit} · {format(100 * d.relative, 0)}%
+                      of range
+                    </small>
+                  </button>
+                </li>
+              ))}
+            </ol>
+          ) : (
+            <small role="status">No signal holds a gap that large.</small>
+          )}
+          {unequal && (
+            <small>
+              The runs differ in length. A gap that starts less than {hold} s
+              before the shorter run ends is not listed.
+            </small>
+          )}
+        </>
+      )}
     </details>
   );
 }
@@ -1768,6 +1852,15 @@ function App() {
                     field={fields[signal]}
                     warp={warp}
                     seek={seek}
+                  />
+                  <DivergenceList
+                    ep={ep}
+                    signal={signal}
+                    warp={warp}
+                    jump={(i, n) => {
+                      selectSignal(i);
+                      seek(n);
+                    }}
                   />
                 </div>
               </section>
