@@ -390,6 +390,16 @@ class RobosuiteAdapterTests(unittest.TestCase):
         self.assertEqual(run_t.outcome, "Terminated")
         self.assertEqual(len(run_t.frames), 4)
 
+        # 4) The env checks for success and never sees it
+        class _FailEnv(_TermEnv):
+            def _check_success(self):
+                return False
+
+        run_f, _ = record_robosuite(_FailEnv(), lambda o: [0.0], "Fail", steps=10)
+        self.assertEqual(run_f.outcome, "Failed: terminated at step 4")
+        run_n, _ = record_robosuite(_FailEnv(), lambda o: [0.0], "Fail", steps=2)
+        self.assertEqual(run_n.outcome, "No success in 2 steps")
+
     @unittest.skipUnless(HAS_NUMPY and HAS_PILLOW, "requires numpy and pillow")
     def test_camera_flip_and_jpeg_downscale(self):
         import numpy as np

@@ -86,6 +86,11 @@ def mark_success(rows, success_score=None, success_outcomes=(), *, plain_endings
     return ended
 
 
+def unmet_outcome(ending, steps):
+    """The outcome of a run that ended without the success its environment checks for."""
+    return f"Failed: terminated at step {steps}" if ending == "Terminated" else f"No success in {steps} steps"
+
+
 def endings_note(ended):
     seen = ", ".join(f"'{text}'" for text in dict.fromkeys(r["outcome"] for r in ended))
     return (

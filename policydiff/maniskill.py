@@ -24,6 +24,7 @@ from .recorder import (
     _validate_seed,
     _validate_seeds,
 )
+from .scan import unmet_outcome
 
 _TCP_FIELDS = ("tcp_x", "tcp_y", "tcp_z", "tcp_qw", "tcp_qx", "tcp_qy", "tcp_qz")
 
@@ -495,6 +496,7 @@ def record_maniskill(
     run = Run(name, source)
     qpos_rows: list[list[float]] = []
     outcome = "Time limit"
+    checked = False
 
     for _ in range(steps):
         state, qpos = _extract_state_and_qpos(
@@ -513,6 +515,7 @@ def record_maniskill(
         qpos_rows.append(qpos)
 
         is_success = _info_success(info, env_index=idx)
+        checked = checked or "success" in info
         is_term = _as_bool_scalar(terminated, env_index=idx)
         is_trunc = _as_bool_scalar(truncated, env_index=idx) if truncated is not None else False
         if is_success:
@@ -526,6 +529,8 @@ def record_maniskill(
             break
         obs = nxt_obs
 
+    if checked and outcome != "Success":
+        outcome = unmet_outcome(outcome, len(run.frames))
     run.outcome = outcome
     if attach_model:
         maniskill_attach_model(run, env, qpos_rows)
@@ -546,8 +551,8 @@ def record_maniskill_batch(
 ) -> tuple[dict[int, Run], float]:
     """Record vectorized ManiSkill environments via ``BatchedRecorder``.
 
-    Returns ``(runs_by_seed, dt)`` where each ``Run`` carries its ``outcome``
-    (``"Success"``, ``"Terminated"``, or ``"Time limit"``).
+    Returns ``(runs_by_seed, dt)`` where each ``Run`` carries its ``outcome``,
+    written as :func:`record_maniskill` writes it.
     """
     validated_seeds = _validate_seeds(seeds)
     num_envs = len(validated_seeds)
@@ -572,6 +577,7 @@ def record_maniskill_batch(
         recorder.runs[seed].name = run_name
 
     qpos_buffers: list[list[list[float]]] = [[] for _ in range(num_envs)]
+    checked = False
 
     for _ in range(steps):
         if recorder.all_done:
@@ -599,6 +605,7 @@ def record_maniskill_batch(
             else [False] * num_envs
         )
 
+        checked = checked or "success" in info
         was_done = recorder.done
         for i in range(num_envs):
             if not was_done[i]:
@@ -632,6 +639,10 @@ def record_maniskill_batch(
         if recorder.outcomes[seed] == "Recorded":
             recorder.outcomes[seed] = "Time limit"
             recorder.runs[seed].outcome = "Time limit"
+        ending = recorder.outcomes[seed]
+        if checked and ending != "Success":
+            run = recorder.runs[seed]
+            recorder.outcomes[seed] = run.outcome = unmet_outcome(ending, len(run.frames))
 
     if attach_model:
         for i, seed in enumerate(validated_seeds):
