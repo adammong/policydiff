@@ -161,11 +161,13 @@ def read_run(
     name: str,
     source: str,
     actions: Sequence[str] | None = None,
+    info: dict[str, Any] | None = None,
 ) -> tuple[Run, list[float], list[str]] | None:
     """Read joint positions with the policy's commands, sampled at each joint-state message.
 
     ``actions`` are explicit ``topic`` or ``topic:field`` choices. Without them the command
     topics are detected. Returns None when there are none, so the caller can fall back.
+    ``info``, when given, is filled with what was read, for the import report.
     """
     path = Path(path)
     topics, read = _open_topics(path, adapter)
@@ -214,6 +216,7 @@ def read_run(
     latest: dict[str, dict[str, float]] = {t: {} for t in by_topic}
     began: dict[str, dict[str, int]] = {t: {} for t in by_topic}  # when each signal is first commanded
     sent: dict[str, list[int]] = {}
+    points: dict[str, list[int]] = {}  # trajectories seen, those with several points, the most
     rows: list[tuple[int, dict[str, float], dict[str, dict[str, float]]]] = []
     state_spec = TopicSpec(state_topic, "position")
     for stamp, topic, msg in read([state_topic, *(t for t in by_topic if t != state_topic)]):
@@ -225,6 +228,10 @@ def read_run(
             for key in values:
                 began[topic].setdefault(key, stamp)
             sent.setdefault(topic, []).append(stamp)
+            if kinds[topic] == TRAJECTORY:
+                seen = points.setdefault(topic, [0, 0, 0])
+                size = len(msg.points)
+                seen[:] = seen[0] + 1, seen[1] + (size > 1), max(seen[2], size)
         if topic == state_topic:
             rows.append((stamp, extract_spec(msg, JOINT_STATE, state_spec), dict(latest)))
     owner: dict[str, str] = {}
@@ -276,6 +283,24 @@ def read_run(
         count = "a pause" if len(gaps) == 1 else f"{len(gaps)} pauses"
         notes.append(f"has {count} of up to {max(gaps):.1f} s, so it may hold several episodes; the pauses are filled in")
     notes.insert(0, "commands from " + ", ".join(by_topic) + f" ({len(run.schema[1])} signal{'s' if len(run.schema[1]) != 1 else ''})")
+    if info is not None:
+        late = {
+            t: (len(joined), (max(joined) - started) * 1e-9)
+            for t, keys in began.items()
+            if (joined := [at for k, at in keys.items() if k in joints and at - started > 5e7])
+        }
+        state_steps = sorted(b[0] - a[0] for a, b in zip(rows, rows[1:]))
+        info.update(
+            specs=specs,
+            joints=joints,
+            sent=sent,
+            points=points,
+            late=late,
+            first_state=rows[0][0],
+            last_state=rows[-1][0],
+            state_dt=state_steps[len(state_steps) // 2] * 1e-9,
+            start_offset_s=(started - rows[0][0]) * 1e-9,
+        )
     run.has_rewards = False
     return run, [(t - times[0]) * 1e-9 for t in times], notes
 
