@@ -684,16 +684,6 @@ class ImportReport:
         times = [_times(ep_a, run_a), _times(ep_b, run_b)]
         lengths = [t[-1] - t[0] if t else 0.0 for t in times]
         diff = abs(lengths[0] - lengths[1])
-        shorter = (run_a, run_b)[lengths[1] < lengths[0]]
-        # A run that the task or simulator ended is meant to be shorter.
-        outcome = str(shorter.get("outcome", ""))
-        ended = outcome.startswith("Success") or outcome == "Terminated"
-        if diff > max(0.5, 0.2 * max(lengths)) and not ended:
-            self.warn(
-                "duration_mismatch",
-                f"A is {lengths[0]:.2f} s and B is {lengths[1]:.2f} s",
-                "check that neither recording was cut short and that both cover the same attempt",
-            )
         columns = [_columns(ep_a, run_a), _columns(ep_b, run_b)]
         if not self._units(columns):  # degrees against radians would also look like a different pose
             self._start(columns, [float(ep_a["dt"]), float(ep_b["dt"])])
@@ -803,6 +793,27 @@ class ImportReport:
                     f"{name} signals seem to be in a different order: {shown}",
                     "check the joint order of both logs and put them in the same order before importing",
                     key=name,
+                )
+
+    def check_lengths(self, episodes: list[dict[str, Any]]) -> None:
+        """Compare the two runs' lengths, after any --outcomes labels are on them."""
+        for ep in episodes:
+            if len(ep["runs"]) != 2:
+                continue
+            self._episode = f"seed {ep.get('seed')}"
+            lengths = []
+            for run in ep["runs"]:
+                times = _times(ep, run)
+                lengths.append(times[-1] - times[0] if times else 0.0)
+            shorter = ep["runs"][lengths[1] < lengths[0]]
+            # A run that succeeded, or that the task or simulator ended, is meant to be shorter.
+            outcome = str(shorter.get("outcome", ""))
+            ended = outcome.startswith("Success") or outcome == "Terminated"
+            if abs(lengths[0] - lengths[1]) > max(0.5, 0.2 * max(lengths)) and not ended:
+                self.warn(
+                    "duration_mismatch",
+                    f"A is {lengths[0]:.2f} s and B is {lengths[1]:.2f} s",
+                    "check that neither recording was cut short and that both cover the same attempt",
                 )
 
     # --- output ---------------------------------------------------------------

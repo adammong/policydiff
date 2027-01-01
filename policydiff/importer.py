@@ -2487,6 +2487,7 @@ def import_recordings(
                 )
 
         if errors:
+            audit.check_lengths(episodes)
             audit.finish(out, err, failed=True)
             for issue in errors:
                 print(format_issue(issue), file=err)
@@ -2496,6 +2497,7 @@ def import_recordings(
 
         if labels:
             apply_labels(episodes, labels, out)
+        audit.check_lengths(episodes)
         if not audit.finish(out, err):
             return 2
 
@@ -2747,6 +2749,7 @@ def import_recordings(
     payload = [ep for ep, _ in results if ep is not None]
     if labels and len(payload) == len(results):
         apply_labels(payload, labels, out)
+    audit.check_lengths(payload)
     allowed = audit.finish(out, err, failed=len(payload) < len(results))
     if len(payload) < len(results):
         if len(results) > 1:

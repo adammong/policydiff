@@ -161,6 +161,17 @@ class Native(Case):
         self.assertEqual(self.codes(swapped), {"columns_look_swapped", "start_mismatch"})
 
 
+class Labelled(Case):
+    def test_a_run_labelled_a_success_may_be_shorter(self):
+        inputs = self.csv_pair(b={"steps": 80})
+        self.assertEqual(self.codes(inputs), {"duration_mismatch"})
+        labels = self.dir / "outcomes.csv"
+        labels.write_text("run,episode,outcome\nA,0,success\nB,0,success\n")
+        self.assertEqual(self.codes(inputs, outcomes=labels), set())
+        labels.write_text("run,episode,outcome\nA,0,success\nB,0,failure\n")
+        self.assertEqual(self.codes(inputs, outcomes=labels), {"duration_mismatch"})
+
+
 class Messages(Case):
     def failing(self, inputs, **options):
         printed = io.StringIO()
