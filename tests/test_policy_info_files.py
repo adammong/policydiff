@@ -19,7 +19,7 @@ from tests.test_policy_info import Temp, has, mlp, safetensors
 
 def write(path, tensors, metadata=None):
     """A safetensors file from {name: (type, shape)} or {name: (type, shape, data)}."""
-    width = {"F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I8": 1, "U8": 1, "F8_E4M3": 1}
+    width = {"F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I8": 1, "U8": 1, "F8_E4M3": 1, "F8_E5M2": 1}
     index, body = {"__metadata__": metadata} if metadata else {}, b""
     for name, (dtype, shape, *data) in tensors.items():
         n = width[dtype]

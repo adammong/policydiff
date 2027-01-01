@@ -13,6 +13,9 @@ from collections.abc import Mapping
 
 GRIP = re.compile(r"grip|claw|finger", re.I)
 UNITS = ("rad", "deg", "lerobot")
+# A shift has to lower the RMSE by this share to count as a lag. In simulated Hopper runs with no
+# delay it fell by up to 2.7%, and with a 16 ms action delay from 3.0 s by 3.7%.
+MIN_IMPROVEMENT = 0.03
 
 
 # Lag estimation ---------------------------------------------------------------------------
@@ -22,7 +25,10 @@ def estimate_lag(x, y, dt, max_shift=20):
     """Estimate how far y trails x by minimizing RMSE over a fixed central window.
 
     Returns lag_seconds (positive when y is late), rmse at zero shift, aligned_rmse at
-    the best shift, and the number of compared samples.
+    the best shift, and the number of compared samples. ``reliable`` is False when
+    lag_seconds shouldn't be taken as a lag, and ``reason`` then says why: "limit" (the
+    best shift is the largest one searched, so the search range chose it), "weak"
+    (shifting barely improves the match) or "flat" (every shift matches about as well).
     """
     if not (isinstance(dt, (int, float)) and math.isfinite(dt) and dt > 0):
         raise ValueError("dt must be a positive finite number of seconds")
@@ -41,9 +47,17 @@ def estimate_lag(x, y, dt, max_shift=20):
         )
         return math.sqrt(total / length)
 
-    best = min(range(-max_shift, max_shift + 1), key=lambda s: (rmse(s), abs(s)))
+    errors = {s: rmse(s) for s in range(-max_shift, max_shift + 1)}
+    best = min(errors, key=lambda s: (errors[s], abs(s)))
+    if best and abs(best) == max_shift:
+        reason = "limit"
+    elif best:
+        reason = "weak" if errors[best] > (1 - MIN_IMPROVEMENT) * errors[0] else None
+    else:  # no delay, if some other shift would have been clearly worse
+        reason = None if errors[0] < (1 - MIN_IMPROVEMENT) * max(errors.values()) else "flat"
     return dict(
-        lag_seconds=best * dt, rmse=rmse(0), aligned_rmse=rmse(best), samples=length
+        lag_seconds=best * dt, rmse=errors[0], aligned_rmse=errors[best], samples=length,
+        reliable=reason is None, reason=reason,
     )
 
 
@@ -108,12 +122,26 @@ def lag(episode, signal=None, max_shift=20):
     return rows
 
 
+_UNRELIABLE = {
+    "limit": "best shift is at the search limit",
+    "weak": "shifting barely helps",
+    "flat": "every shift matches about as well",
+}
+
+
 def format_lag(rows):
     lines = [f"  {'lag (B behind A)':20} {'Lag(s)':>8} {'RMSE':>9} {'Aligned RMSE':>13}"]
     for r in rows:
-        lines.append(
-            f"  {r['signal']:20} {r['lag_seconds']:>8.3f} {r['rmse']:>9.4g} {r['aligned_rmse']:>13.4g}"
-        )
+        if r.get("reliable", True):
+            lines.append(
+                f"  {r['signal']:20} {r['lag_seconds']:>8.3f} {r['rmse']:>9.4g} {r['aligned_rmse']:>13.4g}"
+            )
+        else:
+            lines.append(
+                f"  {r['signal']:20} {'none':>8} {r['rmse']:>9.4g} {'-':>13}  {_UNRELIABLE[r['reason']]}"
+            )
+    if not all(r.get("reliable", True) for r in rows):
+        lines.append("  none: no reliable lag was found, so no value is given")
     return lines
 
 

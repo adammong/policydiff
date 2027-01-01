@@ -114,7 +114,7 @@ episodes = evaluate_runners(
 alt_actions = same_input_actions(runner_b, recorded_observations, seed=0)
 ```
 
-`record_gym(env, policy, name, seed)` accepts either a `PolicyRunner` (calling `reset` at episode start) or a plain callable. With `same_input=True`, `evaluate_runners` also records B's counterfactual predictions on A's observations so `policydiff diff pair.json --same-input` works on generic recordings. `HopperActorRunner("sac")` wraps the bundled Hopper actors behind the same protocol.
+`record_gym(env, policy, name, seed)` accepts either a `PolicyRunner` (calling `reset` at episode start) or a plain callable. Pass `state_names` and `action_names`, one per value, to name the signals instead of `Observation 0` and `Action 0`, as `record_vector_gym` allows. With `same_input=True`, `evaluate_runners` also records B's counterfactual predictions on A's observations so `policydiff diff pair.json --same-input` works on generic recordings. `HopperActorRunner("sac")` wraps the bundled Hopper actors behind the same protocol.
 
 ## CSV and Parquet logs
 

@@ -513,7 +513,10 @@ def _estimate_lag_between_runs(
     run_a: dict[str, Any] | None = None,
     run_b: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Estimate clock lag between two aligned episodes using simreal.tracking()."""
+    """Estimate clock lag between two aligned episodes using simreal.tracking().
+
+    Returns the signal whose reliable lag helps most. With none, ``reliable`` is False.
+    """
     if "signals" not in ep_a or "signals" not in ep_b:
         return None
     if ep_a["signals"] != ep_b["signals"]:
@@ -528,7 +531,7 @@ def _estimate_lag_between_runs(
     if max_shift < 1:
         return None
     best: dict[str, Any] | None = None
-    best_gain = -1.0
+    best_rank = (False, -1.0)
     for sig in ep_a["signals"][0]:
         try:
             res = tracking(ra, rb, sig, dt_a, max_shift=max_shift, signals=ep_a["signals"])
@@ -536,7 +539,9 @@ def _estimate_lag_between_runs(
             continue
         gain = float(res["rmse"]) - float(res["aligned_rmse"])
         shift_samples = int(round(res["lag_seconds"] / dt_a))
+        rank = (res["reliable"], gain)
         cand = {
+            "reliable": res["reliable"],
             "signal": sig,
             "lag_seconds": float(res["lag_seconds"]),
             "shift_samples": shift_samples,
@@ -544,8 +549,8 @@ def _estimate_lag_between_runs(
             "aligned_rmse": float(res["aligned_rmse"]),
             "samples": int(res["samples"]),
         }
-        if gain > best_gain:
-            best_gain = gain
+        if rank > best_rank:
+            best_rank = rank
             best = cand
     return best
 
@@ -771,16 +776,16 @@ def _interactive_wizard_single(
                 ep, ep, run_a=ep["runs"][0], run_b=ep["runs"][1]
             )
             has_lag = bool(origin_warnings) or (
-                lag_info is not None
-                and lag_info["shift_samples"] != 0
-                and lag_info["aligned_rmse"] < lag_info["rmse"] * 0.99
+                lag_info is not None and lag_info["reliable"] and lag_info["shift_samples"] != 0
             )
             if not has_lag:
                 continue
             print(f"\nClock lag check (episode {idx}):", file=out)
             for w in origin_warnings:
                 print(f"  {format_issue(w)}", file=out)
-            if lag_info is not None:
+            if lag_info is not None and not lag_info["reliable"]:
+                print("  tracking() found no reliable lag, so no trim is suggested", file=out)
+            elif lag_info is not None:
                 print(
                     f"  estimated via tracking({lag_info['signal']!r}): "
                     f"lag={lag_info['lag_seconds']:+.4g}s ({lag_info['shift_samples']:+d} sample(s)), "
@@ -1062,15 +1067,15 @@ def _interactive_wizard_pair(
         ]
         lag_info = _estimate_lag_between_runs(cur_a, cur_b)
         has_lag = bool(origin_warnings) or (
-            lag_info is not None
-            and lag_info["shift_samples"] != 0
-            and lag_info["aligned_rmse"] < lag_info["rmse"] * 0.99
+            lag_info is not None and lag_info["reliable"] and lag_info["shift_samples"] != 0
         )
         if has_lag:
             print("\nClock lag check:", file=out)
             for w in origin_warnings:
                 print(f"  {format_issue(w)}", file=out)
-            if lag_info is not None:
+            if lag_info is not None and not lag_info["reliable"]:
+                print("  tracking() found no reliable lag, so no trim is suggested", file=out)
+            elif lag_info is not None:
                 print(
                     f"  estimated via tracking({lag_info['signal']!r}): "
                     f"lag={lag_info['lag_seconds']:+.4g}s ({lag_info['shift_samples']:+d} sample(s)), "
@@ -2512,11 +2517,7 @@ def import_recordings(
         lag_detected = False
         if prompt and not has_map and not errors:
             lag_info = _estimate_lag_between_runs(ep_a, ep_b)
-            if (
-                lag_info is not None
-                and lag_info["shift_samples"] != 0
-                and lag_info["aligned_rmse"] < lag_info["rmse"] * 0.99
-            ):
+            if lag_info is not None and lag_info["reliable"] and lag_info["shift_samples"] != 0:
                 lag_detected = True
 
         should_wizard = prompt and (

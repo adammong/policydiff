@@ -8,7 +8,7 @@ import os
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any, Protocol, runtime_checkable
 
-from .recorder import Run, episode, save_episodes
+from .recorder import Run, _validate_names, episode, save_episodes
 
 __all__ = [
     "PolicyRunner",
@@ -293,7 +293,19 @@ def _rollout_gym(
     *,
     capture_obs: bool = False,
     before_step: Any = None,
+    state_names: Iterable[str] | None = None,
+    action_names: Iterable[str] | None = None,
 ) -> tuple[Run, str, list[Any]]:
+    state_names = None if state_names is None else _validate_names(state_names, "State")
+    action_names = None if action_names is None else _validate_names(action_names, "Action")
+
+    def named(values: list[float], given: list[str] | None, label: str, kind: str) -> dict[str, float]:
+        if given is None:
+            return {f"{label} {i}": x for i, x in enumerate(values)}
+        if len(values) != len(given):
+            raise ValueError(f"Expected {len(given)} {kind} values, got {len(values)}")
+        return dict(zip(given, values))
+
     runner = as_runner(policy)
     run = Run(name)
     recorded_obs: list[Any] = []
@@ -310,8 +322,8 @@ def _rollout_gym(
             before_step()
         nxt, reward, done, truncated, _ = env.step(action)
         run.log(
-            {f"Observation {i}": x for i, x in enumerate(obs_vals)},
-            {f"Action {i}": x for i, x in enumerate(act_vals)},
+            named(obs_vals, state_names, "Observation", "state"),
+            named(act_vals, action_names, "Action", "action"),
             reward,
         )
         if done or truncated:
