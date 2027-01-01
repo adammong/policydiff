@@ -239,7 +239,8 @@ class Bags(Case):
 
     def test_gaps_and_commands_faster_than_the_joint_states(self):
         self.assertEqual(self.codes([self.bag("a", steps=200), self.bag("b", steps=200, pause=30)]), {"gaps_filled"})
-        self.assertEqual(self.codes(self.pair(every=4)), {"command_samples_dropped"})
+        self.assertEqual(self.codes(self.pair(every=4)), set())  # sampled at the command rate
+        self.assertEqual(self.codes(self.pair(every=4), dt=0.05), {"command_samples_dropped"})
 
 
 if __name__ == "__main__":

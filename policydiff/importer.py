@@ -7,6 +7,7 @@ import copy
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import difflib
+import io
 import json
 import math
 from pathlib import Path
@@ -1827,6 +1828,7 @@ def _read_side(
     task_override: str | None,
     stream: TextIO,
     actions: list[str] | None = None,
+    dt: float | None = None,
     record: Record,
 ) -> tuple[dict[str, Any], bool]:
     """Load one episode. ``episode_arg`` may be an entry already picked from _episode_catalog()."""
@@ -1923,7 +1925,9 @@ def _read_side(
         record.topic = topic
     if ros and (actions or detect):
         record.ros = {}
-        found = read_run(path, adapter.name, topic, chosen_ref.name, chosen_ref.source, actions, record.ros)
+        found = read_run(
+            path, adapter.name, topic, chosen_ref.name, chosen_ref.source, actions, record.ros, dt=dt
+        )
         if found is not None and not actions and mapping is not None:
             # "velocity" and the like select JointState fields, which a command recording lacks.
             states, commands = map(set, found[0].schema)
@@ -2319,6 +2323,7 @@ def import_recordings(
                 task_override=effective_task,
                 stream=out,
                 actions=actions,
+                dt=effective_dt,
                 record=record,
             )
             if effective_seed is not None:
@@ -2327,6 +2332,8 @@ def import_recordings(
 
         as_read = episodes
         applied_fixes: list[str] = []
+        if effective_dt is not None and record.ros.get("specs"):
+            saved_map.dt = effective_dt  # the bag was sampled at it as it was read
         if effective_dt is not None:
             new_eps = []
             for idx, ep in enumerate(episodes):
@@ -2461,30 +2468,39 @@ def import_recordings(
         Returns the episode and the fixes applied, or None and advice for the user.
         """
         records = [Record(paths[0], adp_a.name), Record(paths[1], adp_b.name)]
-        ep_a, native_a = _load_one_side(
-            paths[0],
-            adp_a,
-            mapping=field_mapping,
-            episode_arg=pick_a,
-            run_name=name_a,
-            source=source,
-            task_override=effective_task,
-            stream=out,
-            actions=actions,
-            record=records[0],
-        )
-        ep_b, native_b = _load_one_side(
-            paths[1],
-            adp_b,
-            mapping=field_mapping,
-            episode_arg=pick_b,
-            run_name=name_b,
-            source=source,
-            task_override=effective_task,
-            stream=out,
-            actions=actions,
-            record=records[1],
-        )
+
+        def load(side: int, dt: float | None, stream: TextIO):
+            records[side] = Record(paths[side], (adp_a, adp_b)[side].name)
+            return _load_one_side(
+                paths[side],
+                (adp_a, adp_b)[side],
+                mapping=field_mapping,
+                episode_arg=(pick_a, pick_b)[side],
+                run_name=(name_a, name_b)[side],
+                source=source,
+                task_override=effective_task,
+                stream=stream,
+                actions=actions,
+                dt=dt,
+                record=records[side],
+            )
+
+        ep_a, native_a = load(0, effective_dt, out)
+        ep_b, native_b = load(1, effective_dt, out)
+
+        # Two bags with commands are sampled from their messages at one interval, so neither
+        # is resampled afterwards and no command is lost to the other run's rate.
+        read = [r.ros for r in records]
+        if all(r.get("specs") for r in read):
+            if effective_dt is not None:
+                saved_map.dt = effective_dt
+            else:
+                needed = [r["wanted_dt"] for r in read if r["wanted_dt"] < 0.9 * r["state_dt"]]
+                shared = min([max(float(ep_a["dt"]), float(ep_b["dt"])), *needed])
+                if float(ep_a["dt"]) != shared or float(ep_b["dt"]) != shared:
+                    if not _is_close_dt(float(ep_a["dt"]), float(ep_b["dt"])):
+                        print(f"  {prefix}sampling both runs every {shared:g} s", file=out)
+                    ep_a, ep_b = (load(side, shared, io.StringIO())[0] for side in (0, 1))
 
         for side, chosen, ep, other in (("A", pick_a, ep_a, ep_b), ("B", pick_b, ep_b, ep_a)):
             if numbered and chosen is None:

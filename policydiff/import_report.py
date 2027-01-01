@@ -21,8 +21,8 @@ CODES = {
     "several_state_sources": "more than one topic could be the measured joints",
     "episode_not_chosen": "only the first of several episodes was imported",
     "measured_actions": "no command topic, so the actions are measurements",
-    "trajectory_points_ignored": "trajectories hold several points and only one is read",
-    "command_samples_dropped": "commands arrive faster than they are sampled",
+    "trajectory_points_ignored": "some trajectory points cannot show up in the comparison",
+    "command_samples_dropped": "some commands fall between two samples",
     "unnamed_command_array": "a command array is matched to joints by position",
     "columns_look_swapped": "unnamed signals look like they are in a different order",
     "gaps_filled": "a stretch with no data was filled",
@@ -204,6 +204,10 @@ class ImportReport:
         ep, run = final
         raw_times = _times(raw_ep, raw_run)
         times = _times(ep, run)
+        # A bag with commands arrives here already sampled, so its own joint states are what was read.
+        series = record.ros.get("state_series") or [(None, raw_times)]
+        read_count = record.ros.get("state_messages") or len(raw_run["frames"])
+        raw_times = max(series, key=lambda s: len(s[1]))[1]
         steps = [s for s in _steps(raw_times) if s > 0]
         step = median(steps) if steps else float(raw_ep["dt"])
         duration = times[-1] - times[0] if times else 0.0
@@ -217,15 +221,15 @@ class ImportReport:
             "action": {"source": None, "signals": list(action)},
             "ignored": [],
             "samples": {
-                "read": len(raw_run["frames"]),
+                "read": read_count,
                 "written": len(run["frames"]),
                 "read_rate_hz": round(1 / step, 4) if step > 0 else None,
                 "written_dt_s": ep["dt"],
                 "duration_s": round(duration, 6),
                 "resampled": not math.isclose(step, float(ep["dt"]), rel_tol=1e-3)
-                or len(raw_run["frames"]) != len(run["frames"]),
-                "added": max(0, len(run["frames"]) - len(raw_run["frames"])),
-                "dropped": max(0, len(raw_run["frames"]) - len(run["frames"])),
+                or read_count != len(run["frames"]),
+                "added": max(0, len(run["frames"]) - read_count),
+                "dropped": max(0, read_count - len(run["frames"])),
             },
             "start_offset_s": None,
             "gaps": [],
@@ -258,7 +262,18 @@ class ImportReport:
                 "or use `policydiff tabular --time-unit ms`",
                 label,
             )
-        self._gaps(label, info, raw_times, step, float(ep["dt"]))
+        for topic, stamps in series:
+            own = [s for s in _steps(stamps) if s > 0]
+            self._gaps(label, info, stamps, median(own) if own else step, float(ep["dt"]), topic)
+        tail = record.ros.get("state_tail") or 0.0
+        if tail > 0:
+            self.warn(
+                "gaps_filled",
+                f"joint states stop {tail:.2f} s before the commands do; the last positions are held",
+                "record that stretch again",
+                label,
+                "state tail",
+            )
 
         inspect = {
             "ros2_mcap": self._ros,
@@ -282,25 +297,28 @@ class ImportReport:
             )
         return info
 
-    def _gaps(self, label: str, info: dict, times: list[float], step: float, out_dt: float) -> None:
+    def _gaps(
+        self, label: str, info: dict, times: list[float], step: float, out_dt: float, topic: str | None = None
+    ) -> None:
         limit = max(5 * step, 0.2)
         gaps = [(a - times[0], b - a) for a, b in zip(times, times[1:]) if b - a > limit]
         if not gaps:
             return
         how = "state interpolated, last command held"
-        info["gaps"] = [
+        info["gaps"] += [
             {"at_s": round(at, 4), "length_s": round(length, 4), "filled": how,
              "frames_filled": max(0, round(length / out_dt) - 1) if out_dt > 0 else 0}
             for at, length in gaps
         ]
         worst = max(gaps, key=lambda g: g[1])
+        on = f" on {topic}" if topic else ""
         self.warn(
             "gaps_filled",
-            f"{len(gaps)} gap(s) with no samples, the longest {worst[1]:.2f} s at {worst[0]:.2f} s "
+            f"{len(gaps)} gap(s) with no samples{on}, the longest {worst[1]:.2f} s at {worst[0]:.2f} s "
             f"(usual spacing {step:.4g} s); {how}",
             "record that stretch again, or import each part as its own episode",
             label,
-            "state",
+            f"state {topic}",
         )
 
     # --- per format ---------------------------------------------------------
@@ -423,16 +441,28 @@ class ImportReport:
             )
 
         for spec in specs:
-            total, several, most = seen.get("points", {}).get(spec.topic, (0, 0, 0))
-            if several and not _POINT.search(spec.field or ""):
+            points = seen.get("points", {}).get(spec.topic) or {}
+            if points.get("untimed") and not _POINT.search(spec.field or ""):
                 self.warn(
                     "trajectory_points_ignored",
-                    f"{several} of {total} trajectories on {spec.topic} hold more than one point "
-                    f"(up to {most}); only point 0 of each is read",
+                    f"{points['untimed']} of {points['messages']} trajectories on {spec.topic} hold several "
+                    f"points (up to {points['most']}) without increasing time_from_start, so only point 0 "
+                    "of each is read",
                     f"pass --action {spec.topic}:points[0].positions if point 0 is the command "
                     "(or another index); the other points are never read",
                     label,
                     spec.topic,
+                )
+            if points.get("unreached"):
+                self.warn(
+                    "trajectory_points_ignored",
+                    f"{points['unreached']} of {points['points']} points on {spec.topic} are never reached: a newer "
+                    f"trajectory replaces them, or the recording ends first ({points['cut_messages']} of "
+                    f"{points['messages']} trajectories). A difference in those points does not show up",
+                    f"accept this if only what the controller was sent matters, or compare one predicted point "
+                    f"with --action {spec.topic}:points[N].positions",
+                    label,
+                    spec.topic + " unreached",
                 )
             prefix = spec.topic.strip("/") + "["
             unnamed = [n for n in info["action"]["signals"] if n.startswith(prefix)]
@@ -450,40 +480,6 @@ class ImportReport:
 
     def _command_timing(self, label: str, seen: dict, topic: str, info: dict, out_dt: float) -> None:
         sent = seen.get("sent", {}).get(topic) or []
-        if len(sent) < 20:
-            return
-        steps = _steps([t * 1e-9 for t in sent])
-        step = median(steps)
-        state_dt = seen.get("state_dt") or out_dt
-        sample = max(state_dt, out_dt)
-        if step > 0 and sample > 1.5 * step:
-            self.warn(
-                "command_samples_dropped",
-                f"{topic} publishes at {_rate(step)} but is sampled at {_rate(sample)}, "
-                f"so about {1 - step / sample:.0%} of commands are never read",
-                "record joint states at the command rate (and do not pass a larger --dt)",
-                label,
-                topic,
-            )
-        limit = max(10 * step, 0.5)
-        origin = seen["first_state"]
-        worst = max(
-            ((steps[i], (sent[i] - origin) * 1e-9, "no commands") for i in range(len(steps))),
-            default=(0, 0, ""),
-        )
-        tail = (seen["last_state"] - sent[-1]) * 1e-9
-        if tail > worst[0]:
-            worst = (tail, (sent[-1] - origin) * 1e-9, "no more commands")
-        if worst[0] > limit:
-            info["gaps"].append({"topic": topic, "at_s": round(worst[1], 4),
-                                 "length_s": round(worst[0], 4), "filled": "last command held"})
-            self.warn(
-                "gaps_filled",
-                f"{topic} has {worst[2]} for {worst[0]:.2f} s after {worst[1]:.2f} s; the last one is held",
-                "check that the policy kept publishing, or record the run again",
-                label,
-                topic,
-            )
         late = seen.get("late", {}).get(topic)
         if late:
             self.warn(
@@ -493,6 +489,54 @@ class ImportReport:
                 "start recording after the controller is publishing",
                 label,
                 topic + " late",
+            )
+        borrowed = seen.get("borrowed", {}).get(topic)
+        if borrowed is not None:
+            self.warn(
+                "gaps_filled",
+                f"{topic} sends its first command {borrowed:.2f} s in; that value is also used before then, "
+                "so a difference in when it was first sent does not show up",
+                "start recording after every controller is publishing",
+                label,
+                topic + " borrowed",
+            )
+        lost = seen.get("lost", {}).get(topic) or 0
+        steps = _steps([t * 1e-9 for t in sent])
+        step = median(steps) if steps else 0.0
+        faster = len(sent) >= 20 and step > 0 and out_dt > 1.5 * step
+        if faster or lost:
+            share = f"so about {1 - step / out_dt:.0%} of commands are never read" if faster else "some are never read"
+            if lost:
+                share += f"; {lost} of them asked for something the comparison does not show"
+            self.warn(
+                "command_samples_dropped",
+                f"{topic} publishes at {_rate(step)} but is sampled at {_rate(out_dt)}, {share}",
+                f"pass a smaller --dt, such as --dt {max(step / 2, 1e-5):.4g}",
+                label,
+                topic,
+            )
+        if len(sent) < 20:
+            return
+        limit = max(10 * step, 0.5)
+        origin = seen["first_state"]
+        # Stretches that no message covers. A trajectory covers the time up to its last point.
+        covered = seen.get("covered", {}).get(topic) or [(s, s) for s in sent]
+        starts = [arrive for arrive, _end in covered[1:]] + [seen["last_state"]]
+        worst = (0.0, 0.0, "")
+        for i, ((_arrive, end), following) in enumerate(zip(covered, starts)):
+            quiet = (following - end) * 1e-9
+            if quiet > worst[0]:
+                what = "no more commands" if i == len(covered) - 1 else "no commands"
+                worst = (quiet, (end - origin) * 1e-9, what)
+        if worst[0] > limit:
+            info["gaps"].append({"topic": topic, "at_s": round(worst[1], 4),
+                                 "length_s": round(worst[0], 4), "filled": "last command held"})
+            self.warn(
+                "gaps_filled",
+                f"{topic} has {worst[2]} for {worst[0]:.2f} s after {worst[1]:.2f} s; the last one is held",
+                "check that the policy kept publishing, or record the run again",
+                label,
+                topic,
             )
 
     def _tabular(self, label: str, record: Record, info: dict, out_dt: float) -> None:
