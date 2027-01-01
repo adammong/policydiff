@@ -273,7 +273,7 @@ policydiff track report --store history.json --return-drop 5 --json --fail-on-br
 - **Matched coverage**: Episodes are matched by `(task, seed)` chronologically against the earliest revision (or `--baseline ID`). Dropped baseline episodes are flagged as `missing_seeds` with per-revision coverage ratios, and new episodes introduced later are listed under `added_seeds`.
 - **First observed breach**: Threshold checks (`--return-drop`, `--duration-drop`, `--signal-gap`, optionally narrowed with `--signals`) report the *first* revision that breaches each `(task, seed)` episode rather than only the latest. Recordings marked with `has_rewards: false` are shown as unscored and never trigger fake zero-return breaches.
 - **Replays**: Each breach includes a runnable `policydiff compare ...` command. When `--html` is set, standalone Compare HTML replays are generated in `--replay-dir` (or `<report_stem>_replays/`) and linked directly from `timeline.html`.
-- **Exit codes**: `0` on success, `1` when `--fail-on-breach` sees a breach or `--fail-on-missing` sees missing coverage, and `2` on invalid inputs or duplicate revision IDs.
+- **Exit codes**: `0` on success, `1` when `--fail-on-breach` sees a breach or `--fail-on-missing` sees missing coverage, and `2` on invalid inputs or duplicate revision IDs. `--fail-on-breach` also exits `2` when nothing was checked: no threshold was given, there is no revision besides the baseline, or a threshold had no episode to judge in some revision. `--return-drop` needs rewards on both sides. `--duration-drop` and `--signal-gap` don't, so they still judge unscored runs.
 
 In Python, use `RevisionTracker` and `compare_revisions`:
 

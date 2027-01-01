@@ -91,6 +91,53 @@ def _run_cli(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess
     )
 
 
+class NothingJudged(unittest.TestCase):
+    def _report(self, candidate: dict, *flags: str) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = _write_json(root / "base.json", [_make_episode(task="Reach", seed=1, name="base")])
+            cand = _write_json(root / "cand.json", [candidate])
+            tracker = RevisionTracker(root / "history.json")
+            tracker.add(base, "base")
+            tracker.add(cand, "cand")
+            return _run_cli("track", "report", "--store", str(tracker.store_path), *flags)
+
+    def _unscored(self, steps: int = 10) -> dict:
+        return _make_episode(task="Reach", seed=1, name="cand", steps=steps, has_rewards=False)
+
+    def test_unscored_runs_cannot_pass_a_return_threshold(self):
+        done = self._report(self._unscored(), "--return-drop", "5", "--fail-on-breach", "--fail-on-missing")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("--return-drop judged no episode of revision cand", done.stderr)
+
+    def test_no_threshold_cannot_pass(self):
+        done = self._report(_make_episode(task="Reach", seed=1, name="cand"), "--fail-on-breach")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("no threshold", done.stderr)
+
+    def test_thresholds_without_rewards_still_judge_unscored_runs(self):
+        done = self._report(self._unscored(), "--duration-drop", "0.5", "--fail-on-breach")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        done = self._report(self._unscored(steps=2), "--duration-drop", "0.5", "--fail-on-breach")
+        self.assertEqual(done.returncode, 1, done.stderr)
+
+    def test_a_breach_outranks_a_threshold_that_judged_nothing(self):
+        done = self._report(
+            self._unscored(steps=2), "--return-drop", "5", "--duration-drop", "0.5", "--fail-on-breach"
+        )
+        self.assertEqual(done.returncode, 1, done.stderr)
+
+    def test_one_of_two_thresholds_judging_nothing_is_not_a_pass(self):
+        done = self._report(
+            self._unscored(), "--return-drop", "5", "--duration-drop", "0.5", "--fail-on-breach"
+        )
+        self.assertEqual(done.returncode, 2, done.stderr)
+
+    def test_without_fail_on_breach_the_report_still_exits_zero(self):
+        done = self._report(self._unscored(), "--return-drop", "5", "--fail-on-missing")
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+
 class RevisionTrackingTests(unittest.TestCase):
     def _build_four_revisions(self, root: Path) -> tuple[Path, list[Path]]:
         store = root / "history.json"

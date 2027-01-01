@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import sys
 import tempfile
 from urllib.parse import quote
 
@@ -866,6 +867,26 @@ def compare_revisions(
     }
 
 
+def _unjudged(report: dict) -> list[str]:
+    """Why a breach check can't pass: thresholds that had no value to judge."""
+    names = [n for n in ("return_drop", "duration_drop", "signal_gap") if report["thresholds"][n] is not None]
+    if not names:
+        return ["no threshold was given. Add --return-drop, --duration-drop or --signal-gap"]
+    later = [r for r in report["revisions"] if not r["is_baseline"]]
+    if not later:
+        return ["there is no revision to compare with the baseline"]
+    problems = []
+    for rev in later:
+        for name in names:
+            cells = rev["episodes"].values()
+            if not any(c["present"] and not c["added"] and c[name] is not None for c in cells):
+                why = " (returns need rewards on both sides)" if name == "return_drop" else ""
+                problems.append(
+                    f"--{name.replace('_', '-')} judged no episode of revision {rev['revision']}{why}"
+                )
+    return problems
+
+
 def _compatible_shared_episodes(base_path: str | Path, rev_path: str | Path) -> tuple[list[dict], list[dict]]:
     base_eps, base_count = _load_recording(base_path)
     rev_eps, rev_count = _load_recording(rev_path)
@@ -1659,7 +1680,7 @@ def register(cmd):
     rep.add_argument(
         "--fail-on-breach",
         action="store_true",
-        help="Exit 1 if any threshold breach is observed",
+        help="Exit 1 if any threshold breach is observed, 2 if a threshold had nothing to judge",
     )
     rep.add_argument(
         "--fail-on-missing",
@@ -1721,5 +1742,10 @@ def run(args) -> int:
     failed = (args.fail_on_breach and s["has_breach"]) or (
         args.fail_on_missing and s["has_missing_coverage"]
     )
-    return 1 if failed else 0
+    if failed:
+        return 1
+    problems = _unjudged(result) if args.fail_on_breach else []
+    for problem in problems:
+        print(f"error: nothing was checked: {problem}", file=sys.stderr)
+    return 2 if problems else 0
 
