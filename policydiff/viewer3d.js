@@ -642,7 +642,7 @@ const modelView = (() => {
         : warp?.wait?.[k][idx]
           ? 'Waiting at ' + warp.wait[k][idx]
           : runs[k].outcome +
-            ' · ' +
+            ' · recording ' +
             (ep.dt * runs[k].frames.length).toFixed(3) +
             ' s';
     return true;

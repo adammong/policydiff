@@ -95,6 +95,20 @@ class DetectTest(unittest.TestCase):
         self.assertEqual(b - a, 20)
         self.assertTrue(5 < a <= 15, a)
 
+    def test_motion_onset_matches_for_runs_that_start_alike(self):
+        # Identical for 60 samples, then B moves far further than A.
+        def run(name, crash):
+            r = Run(name, "Hardware")
+            for k in range(120):
+                x = float(max(0, k - 10)) + (20.0 * max(0, k - 60) if crash else 0.0)
+                r.log({"x": x}, {"cmd": x})
+            return r
+
+        ep = episode(run("A", False), run("B", True), dt=DT)
+        on_a, on_b = motion_onsets(ep)
+        self.assertEqual(on_a, on_b)
+        self.assertTrue(10 < on_a < 60, on_a)
+
 
 class AnalyzeTest(unittest.TestCase):
     def ep(self):
@@ -262,7 +276,7 @@ class JsParityTest(unittest.TestCase):
             self._extract_js(app, name)
             for name in (
                 "stateFeatures",
-                "onset",
+                "onsets",
                 "detectEvents",
                 "pairEvents",
                 "milestoneInfo",

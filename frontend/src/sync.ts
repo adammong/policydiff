@@ -189,34 +189,38 @@ export function stateFeatures(ep: Episode): [number[][], number[][]] | null {
   return [normalize(0), normalize(1)];
 }
 
-export function onset(
-  feat: number[][],
+// First sample where each run leaves its starting pose. Both runs use one
+// distance threshold, so runs that start alike get the same onset. It comes from
+// the run that moves least, so that a crash in one cannot hide the other's motion.
+export function onsets(
+  feats: [number[][], number[][]],
   dt: number,
   fraction = ONSET_FRACTION,
   holdSeconds = HOLD_SECONDS,
-): number {
-  if (!feat.length) return 0;
-  const origin = feat[0];
-  const d = new Array<number>(feat.length);
-  let maxD = 0;
-  for (let i = 0; i < feat.length; i++) {
-    let sq = 0;
-    const v = feat[i];
-    for (let q = 0; q < v.length; q++) {
-      const diff = v[q] - origin[q];
-      sq += diff * diff;
-    }
-    const dist = Math.sqrt(sq);
-    d[i] = dist;
-    if (dist > maxD) maxD = dist;
-  }
-  const limit = fraction * maxD;
+): [number, number] {
+  const distances = feats.map((feat) =>
+    feat.map((v) => {
+      let sq = 0;
+      for (let q = 0; q < v.length; q++) {
+        const diff = v[q] - feat[0][q];
+        sq += diff * diff;
+      }
+      return Math.sqrt(sq);
+    }),
+  );
+  const peaks = distances
+    .map((d) => d.reduce((a, b) => Math.max(a, b), 0))
+    .filter((peak) => peak > 0);
+  const limit = peaks.length ? fraction * Math.min(...peaks) : 0;
   const hold = Math.max(1, roundHalfUp(holdSeconds / dt));
-  for (let i = 0, run = 0; i < d.length; i++) {
-    run = d[i] > limit ? run + 1 : 0;
-    if (run >= hold) return i - hold + 1;
-  }
-  return 0;
+  const first = (d: number[]) => {
+    for (let i = 0, run = 0; i < d.length; i++) {
+      run = d[i] > limit ? run + 1 : 0;
+      if (run >= hold) return i - hold + 1;
+    }
+    return 0;
+  };
+  return [first(distances[0]), first(distances[1])];
 }
 
 export function dtw(A: number[][], B: number[][]): [number[], number[]] {
@@ -307,9 +311,7 @@ export function milestonePairs(ep: Episode): MilestoneInfo {
   if (cached) return cached;
   const col = resolveMilestoneSignal(ep);
   const feat = stateFeatures(ep);
-  const starts: [number, number] = feat
-    ? [onset(feat[0], ep.dt), onset(feat[1], ep.dt)]
-    : [0, 0];
+  const starts: [number, number] = feat ? onsets(feat, ep.dt) : [0, 0];
   const info: MilestoneInfo =
     col === null
       ? {
@@ -354,10 +356,7 @@ export function syncWarp(ep: Episode, mode: SyncMode): Warp | null {
   if (mode === "start") {
     const feat = stateFeatures(ep);
     if (!feat) return null;
-    const on: [number, number] = [
-      onset(feat[0], ep.dt),
-      onset(feat[1], ep.dt),
-    ];
+    const on = onsets(feat, ep.dt);
     const lead = Math.min(on[0], on[1]);
     const off: [number, number] = [on[0] - lead, on[1] - lead];
     const len = Math.min(lenA - off[0], lenB - off[1]);

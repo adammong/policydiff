@@ -271,6 +271,18 @@ figcaption i {
 figcaption small {
   color: #bdc5ce;
 }
+figcaption {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.run-outcome {
+  flex-basis: 100%;
+  font-size: 11px;
+  color: #bdc5ce;
+}
+.run-outcome.failed {
+  color: #ffb19f;
+}
 .ended-badge {
   background: #42362f;
   color: #ffaa79;
@@ -365,6 +377,26 @@ figure:has(img) small {
 }
 .chart {
   height: clamp(76px, 8cqw, 108px);
+  margin-left: var(--axis);
+}
+.y-axis {
+  position: absolute;
+  inset: 0 100% 0 auto;
+  width: var(--axis);
+  color: var(--muted);
+  font:
+    10px ui-monospace,
+    monospace;
+  pointer-events: none;
+}
+.y-axis span {
+  position: absolute;
+  right: 5px;
+  transform: translateY(-50%);
+  white-space: nowrap;
+}
+.ticks {
+  margin-left: var(--axis);
 }
 .chart:focus-within {
   outline: 1px solid #94bfff;
@@ -698,6 +730,7 @@ section:has(.chart ~ .chart) .chart {
 /* Comparison workspace */
 .viewer {
   --gutter: clamp(12px, 2cqw, 24px);
+  --axis: 44px;
 
   letter-spacing: -0.01em;
 }

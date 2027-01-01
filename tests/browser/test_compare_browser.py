@@ -382,7 +382,7 @@ def main():
                         "outcome": "Time limit",
                         "score": 10.5,
                         "has_rewards": True,
-                        "frames": [[0.525, 1.0, 0.15, 0.0, None] for _ in range(20)],
+                        "frames": [[0.525, 1.0, 0.1, 0.0, None] for _ in range(20)],
                     },
                 ],
             },
@@ -479,25 +479,25 @@ def main():
         expect(ep_buttons.nth(2)).to_contain_text("Seed 3")
         expect(ep_buttons.nth(3)).to_contain_text("Seed 4")
         expect(page.locator("aside")).to_contain_text("Missed Close 1")
-        expect(page.locator("aside")).to_contain_text("Early stop")
-        expect(page.locator("aside")).to_contain_text("Gap > 0.50 on Position")
+        expect(page.locator("aside")).to_contain_text("Candidate: Terminated")
+        expect(page.locator("aside")).to_contain_text("Gap > 40% on Position")
 
         # Filters narrow the list accurately.
         filter_select = page.get_by_label("Filter episodes", exact=True)
-        filter_select.select_option(label="Early stops")
+        filter_select.select_option(label="Failures and early stops")
         expect(ep_buttons).to_have_count(1)
         expect(ep_buttons.nth(0)).to_contain_text("Seed 2")
         filter_select.select_option(label="Missed milestones")
         expect(ep_buttons).to_have_count(1)
         expect(ep_buttons.nth(0)).to_contain_text("Seed 1")
-        filter_select.select_option(label="Threshold violations")
+        filter_select.select_option(label="Large average gaps")
         expect(ep_buttons).to_have_count(2)
         # Raising threshold dynamically removes violations.
         threshold_input = page.get_by_label("Violation threshold", exact=True)
-        threshold_input.fill("1.5")
+        threshold_input.fill("150")
         expect(ep_buttons).to_have_count(0)
         expect(page.locator("aside")).to_contain_text("No matching episodes")
-        threshold_input.fill("0.5")
+        threshold_input.fill("40")
         expect(ep_buttons).to_have_count(2)
         filter_select.select_option(label="All")
         expect(ep_buttons).to_have_count(4)
@@ -510,10 +510,10 @@ def main():
         expect(ep_buttons.nth(0)).to_contain_text("Seed 1")
 
         # Clicking flagged reasons / episodes jumps straight to the relevant frame and signal.
-        page.locator("aside .flag-chip", has_text="Gap > 0.50 on Position").click()
+        page.locator("aside .flag-chip", has_text="Gap > 40% on Position").click()
         expect(slider).to_have_value("10")
         expect(page.get_by_label("Signal", exact=True)).to_have_value("1")
-        page.locator("aside .flag-chip", has_text="Early stop").click()
+        page.locator("aside .flag-chip", has_text="Candidate: Terminated").click()
         expect(slider).to_have_value("7")
         page.locator("aside .flag-chip", has_text="Missed Close 1").click()
         expect(slider).to_have_value("5")
