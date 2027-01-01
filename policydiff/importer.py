@@ -39,6 +39,7 @@ from .adapters import (
     get_adapter,
 )
 from .artifacts import Issue, check, check_pair, validate
+from .import_report import ImportReport, Record
 from .labels import apply_labels, read_labels
 from .ros_commands import fallback_note, friendly_name, read_run
 from .policy_info import attach, load_policies
@@ -1803,11 +1804,16 @@ def _has_irregular_issue(ep: dict[str, Any]) -> bool:
     return any(i.code == "irregular_timestamps" for i in check(ep))
 
 
-def _load_one_side(path: Path, adapter, **options: Any) -> tuple[dict[str, Any], bool]:
+def _load_one_side(
+    path: Path, adapter, *, record: Record, **options: Any
+) -> tuple[dict[str, Any], bool]:
     if adapter.name not in _ROS_ADAPTERS:
-        return _read_side(path, adapter, **options)
-    with _plain_bag_errors(path):
-        return _read_side(path, adapter, **options)
+        ep, native = _read_side(path, adapter, record=record, **options)
+    else:
+        with _plain_bag_errors(path):
+            ep, native = _read_side(path, adapter, record=record, **options)
+    record.loaded = ep
+    return ep, native
 
 
 def _read_side(
@@ -1821,6 +1827,7 @@ def _read_side(
     task_override: str | None,
     stream: TextIO,
     actions: list[str] | None = None,
+    record: Record,
 ) -> tuple[dict[str, Any], bool]:
     """Load one episode. ``episode_arg`` may be an entry already picked from _episode_catalog()."""
     picked = isinstance(episode_arg, (EpisodeRef, dict))
@@ -1852,6 +1859,7 @@ def _read_side(
                 ep["runs"] = [runs[run_idx]]
         else:
             if len(raw_eps) > 1:
+                record.first_of(len(raw_eps))
                 print(
                     f"  selected episode 0 from {len(raw_eps)} episodes in {path} "
                     "(use --episode N to choose another)",
@@ -1873,7 +1881,10 @@ def _read_side(
         chosen_ref = episode_arg
     else:
         chosen_ref, _ = _select_episode_ref(refs, episode_arg, path)
+    record.field_names = {k: [v] for k, v in chosen_ref.meta.items() if k in ("demo", "episode_index")}
     if not picked and len(refs) > 1 and episode_arg is None:
+        if adapter.name not in _ROS_ADAPTERS:  # a bag lists topics, not episodes
+            record.first_of(len(refs))
         avail = ", ".join(_episode_label(r) for r in refs[:8])
         more = f", ..." if len(refs) > 8 else ""
         choice = "/topic" if adapter.name in _ROS_ADAPTERS else "N"
@@ -1895,6 +1906,7 @@ def _read_side(
     if task_override is None and ep_task == path.stem:
         ep_task = friendly_name(path)
     ros = adapter.name in _ROS_ADAPTERS
+    record.picked_by_user = episode_arg is not None and not picked
     # An action such as "effort" asks for a measurement. A joint name asks for its command.
     detect = mapping is None or mapping.action is None or not all(
         re.match(r"(position|velocity|effort)(\.|$)", k) for k in mapping.action
@@ -1907,8 +1919,11 @@ def _read_side(
             print(f"  {run.name}: {missed or fallback_note(run, topic)}", file=stream)
 
     topic = chosen_ref.meta.get("topic") or str(chosen_ref.id)
+    if ros:
+        record.topic = topic
     if ros and (actions or detect):
-        found = read_run(path, adapter.name, topic, chosen_ref.name, chosen_ref.source, actions)
+        record.ros = {}
+        found = read_run(path, adapter.name, topic, chosen_ref.name, chosen_ref.source, actions, record.ros)
         if found is not None and not actions and mapping is not None:
             # "velocity" and the like select JointState fields, which a command recording lacks.
             states, commands = map(set, found[0].schema)
@@ -1920,6 +1935,7 @@ def _read_side(
                     "so the actions are measurements (use --action TOPIC to choose a command topic)"
                 )
                 found = None
+                record.ros = {"joints": record.ros.get("joints")}
         if found is not None:
             ros_run, ros_times, notes = found
             print(f"  {ros_run.name}: {'; '.join(notes)}", file=stream)
@@ -2190,6 +2206,10 @@ def import_recordings(
     stream: TextIO | None = None,
     policies: list[str | Path] | None = None,
     policy_info: list[str | Path] | None = None,
+    strict: bool = False,
+    allow_warnings: list[str] | None = None,
+    report: str | Path | None = None,
+    details: bool = False,
     outcomes: str | Path | None = None,
 ) -> int:
     """Import one paired/single recording or two single-run inputs into PolicyDiff JSON.
@@ -2233,6 +2253,17 @@ def import_recordings(
 
     paths = [Path(p) for p in inputs]
     out_path = Path(output)
+    if report is not None and Path(report).resolve() in {p.resolve() for p in paths}:
+        raise ValueError("--report must not be one of the input files")
+    audit = ImportReport(
+        mapping=loaded_map,
+        actions=actions,
+        output=out_path,
+        strict=strict,
+        allow=allow_warnings,
+        report_path=Path(report) if report is not None else None,
+        details=details,
+    )
 
     resolved: list[tuple[Any, bool]] = []
     for idx, p in enumerate(paths):
@@ -2248,6 +2279,7 @@ def import_recordings(
     if len(paths) == 1:
         p = paths[0]
         adp, _ = resolved[0]
+        record = Record(p, adp.name)
         if adp.name == "native":
             raw_eps = _read_native_payload(p)
             if episode is not None:
@@ -2287,11 +2319,13 @@ def import_recordings(
                 task_override=effective_task,
                 stream=out,
                 actions=actions,
+                record=record,
             )
             if effective_seed is not None:
                 ep["seed"] = effective_seed
             episodes = [ep]
 
+        as_read = episodes
         applied_fixes: list[str] = []
         if effective_dt is not None:
             new_eps = []
@@ -2365,7 +2399,17 @@ def import_recordings(
         for w in warnings:
             print(format_issue(w), file=err)
 
+        for loaded, final in zip(as_read, episodes):
+            if loaded["runs"] and final["runs"]:
+                audit.add(
+                    [record],
+                    [(loaded, r) for r in loaded["runs"][:2]],
+                    [(final, r) for r in final["runs"][:2]],
+                    applied=applied_fixes,
+                )
+
         if errors:
+            audit.finish(out, err, failed=True)
             for issue in errors:
                 print(format_issue(issue), file=err)
             if not yes and any(i.fix and i.fix.get("op") in ("resample", "reorder") for i in errors):
@@ -2374,6 +2418,9 @@ def import_recordings(
 
         if labels:
             apply_labels(episodes, labels, out)
+        if not audit.finish(out, err):
+            return 2
+
         if save_map_path is not None:
             written = save_import_mapping(saved_map, save_map_path)
             print(f"Saved mapping to {written}", file=out)
@@ -2413,6 +2460,7 @@ def import_recordings(
 
         Returns the episode and the fixes applied, or None and advice for the user.
         """
+        records = [Record(paths[0], adp_a.name), Record(paths[1], adp_b.name)]
         ep_a, native_a = _load_one_side(
             paths[0],
             adp_a,
@@ -2423,6 +2471,7 @@ def import_recordings(
             task_override=effective_task,
             stream=out,
             actions=actions,
+            record=records[0],
         )
         ep_b, native_b = _load_one_side(
             paths[1],
@@ -2434,6 +2483,7 @@ def import_recordings(
             task_override=effective_task,
             stream=out,
             actions=actions,
+            record=records[1],
         )
 
         for side, chosen, ep, other in (("A", pick_a, ep_a, ep_b), ("B", pick_b, ep_b, ep_a)):
@@ -2560,6 +2610,13 @@ def import_recordings(
         for w in warnings:
             print(prefix + format_issue(w), file=err)
 
+        audit.add(
+            records,
+            [(r.loaded, r.loaded["runs"][0]) for r in records],
+            [(ep_a, ep_a["runs"][0]), (ep_b, ep_b["runs"][0])],
+            applied=applied_fixes,
+        )
+
         if errors:
             for issue in errors:
                 print(prefix + format_issue(issue), file=err)
@@ -2603,6 +2660,9 @@ def import_recordings(
         results = [build_pair(episode_a, episode_b, prefix="", prompt=interactive_mode)]
 
     payload = [ep for ep, _ in results if ep is not None]
+    if labels and len(payload) == len(results):
+        apply_labels(payload, labels, out)
+    allowed = audit.finish(out, err, failed=len(payload) < len(results))
     if len(payload) < len(results):
         if len(results) > 1:
             print(
@@ -2616,13 +2676,13 @@ def import_recordings(
             print("Pass --episode N --save-map PATH to fix one pair interactively, "
                   "then --map PATH for the rest.", file=err)
         return 2
+    if not allowed:
+        return 2
 
     if effective_dt is None and len({ep["dt"] for ep in payload}) > 1 and saved_map.dt is not None:
         saved_map.dt = None
         if save_map_path is not None:
             print("  the episodes have different intervals, so the saved map leaves dt out", file=out)
-    if labels:
-        apply_labels(payload, labels, out)
     if save_map_path is not None:
         written = save_import_mapping(saved_map, save_map_path)
         print(f"Saved mapping to {written}", file=out)
@@ -2748,6 +2808,23 @@ def register(subparsers) -> None:
         metavar="FILE",
         help="YAML or JSON file with each model's training details (- for none)",
     )
+    imp.add_argument(
+        "--details",
+        action="store_true",
+        help="Print the full report: topics and columns used and ignored, names, timing, gaps and ranges",
+    )
+    imp.add_argument("--report", type=Path, metavar="PATH", help="Also save the report as JSON")
+    imp.add_argument(
+        "--strict",
+        action="store_true",
+        help="Exit 2 and write no recording if anything may make the pair wrong",
+    )
+    imp.add_argument(
+        "--allow-warning",
+        action="append",
+        metavar="CODE",
+        help="With --strict, accept this warning code (repeatable)",
+    )
 
 
 def run(args) -> int:
@@ -2769,5 +2846,9 @@ def run(args) -> int:
         non_interactive=args.non_interactive,
         policies=args.policies,
         policy_info=args.policy_info,
+        strict=args.strict,
+        allow_warnings=args.allow_warning,
+        report=args.report,
+        details=args.details,
         outcomes=args.outcomes,
     )

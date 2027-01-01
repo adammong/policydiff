@@ -51,6 +51,41 @@ policydiff import run_a.csv run_b.parquet -o pair.json.gz --names Baseline Candi
 - **Saved mapping files**. At the end of an interactive session (or whenever `--save-map PATH` is supplied), choices are saved to `policydiff-map.yaml` (when PyYAML is installed) or `policydiff-map.json` (dependency-free fallback). Re-run with `--map PATH` to replay `state`/`action` selection, `renames`, `units`, `dt`, `reorder`, `lag_trim`, `task`, and `seed` deterministically with no prompts.
 - **Safety checks and CI**. Non-TTY stdin (and `--non-interactive`) never prompts. If unresolved issues remain (such as `dt_mismatch`, `irregular_timestamps`, `signal_order_mismatch`, `signal_name_mismatch`, or `unmatched_episode_key`), `policydiff import` prints each issue with its code, location, message, and fix suggestion and exits with code `2` without writing output. Pass `--yes` to apply safe automatic fixes only (resampling, which keeps each episode's return, unambiguous signal reordering and dropping `state.`/`action.` style prefixes, which `--save-map` records along with a resampling `dt`); ambiguous name mismatches, pairing mismatches, and unfixable errors still exit `2`.
 
+### What the import did, and `--strict`
+
+Every import prints one summary line, plus a warning for anything that may make the pair wrong. Each warning has a code, what was seen in numbers, and what to do next.
+
+```bash
+policydiff import a.mcap b.mcap -o pair.json.gz --details              # full report in the terminal
+policydiff import a.mcap b.mcap -o pair.json.gz --report import.json   # full report as JSON
+policydiff import a.mcap b.mcap -o pair.json.gz --yes --strict         # for CI
+policydiff import a.mcap b.mcap -o pair.json.gz --yes --strict --allow-warning gaps_filled
+```
+
+The report lists each file and its format, the topics or columns used for state and action, other topics or columns that could be commands or states and were ignored, joint names, renames and reordering, sample rates, durations, start offsets, gaps and how they were filled, frames added or dropped, and the range of each signal. It says what is unavailable, such as joint names in HDF5, gaps in files without timestamps, or source topics in a native file.
+
+`--strict` exits `2` and writes no recording (and no `--save-map` file) when there is a warning that `--allow-warning CODE` does not accept. It still writes `--report`. Without `--strict`, warnings change neither the exit code nor the recording. An input that cannot be read at all stops the import with its own error and no report.
+
+| Code | Meaning | How to settle it |
+| --- | --- | --- |
+| `several_command_sources` | Another topic or column could be the commands | `--action TOPIC`, or `action:` in a `--map` file for columns |
+| `several_state_sources` | Another topic could be the measured joints | `--episode /topic` |
+| `episode_not_chosen` | Only the first of several episodes was read | `--episode N` |
+| `measured_actions` | No command topic, so the actions are measured effort or velocity | `--action TOPIC` |
+| `trajectory_points_ignored` | Trajectories hold several points and one is read | `--action TOPIC:points[0].positions`, naming the point |
+| `command_samples_dropped` | Commands arrive faster than the joint states that sample them | Record joint states at the command rate |
+| `unnamed_command_array` | A number array is matched to joints by position | Name each element under `renames:` in a `--map` file |
+| `columns_look_swapped` | Unnamed signals look reordered between the runs | Put both logs in the same joint order |
+| `gaps_filled` | A stretch without data was interpolated or held | Record again |
+| `duration_mismatch` | One run is more than 20% (and 0.5 s) shorter, and was not ended by success or the simulator | Check neither was cut short |
+| `start_mismatch` | The runs start from different values, or motion begins over 1 s apart | Start alike, or `lag_trim:` in a `--map` file |
+| `unit_mismatch` | Signals differ by about 57.3, as degrees and radians do | Convert the file, or label `(deg)` and set `units:` |
+| `implausible_dt` | Samples are over 1 s or under 0.2 ms apart | Check the time unit |
+| `truncated_file` | A file ends mid-row, without its end marker, or with fewer rows than its metadata says | Copy or record it again |
+| `report_incomplete` | A file could not be checked | Check it by hand |
+
+These checks are heuristics. Passing them does not prove the pair is right: for example, two columns swapped between joints that move alike cannot be told apart.
+
 ### Say which runs succeeded
 
 Real robot recordings often don't say whether a trial worked, so those runs are unknown to `scan`, `rank` and `check`. Write the results in a CSV file, by hand or in a spreadsheet, and pass it at import:
