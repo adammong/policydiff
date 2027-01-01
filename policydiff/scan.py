@@ -23,6 +23,7 @@ WIN_A, WIN_B, BOTH, NEITHER, UNKNOWN = "A only", "B only", "both", "neither", "u
 _SUCCESS = re.compile(r"\s*success(ful)?(\s+at step \d+)?[\s.!]*", re.I)
 _FAILURE = re.compile(r"\s*(no success|fail)", re.I)
 _STEP = re.compile(r"step (\d+)", re.I)
+_ENDED = re.compile(r"\s*(time limit|terminated|truncated)[\s.!]*$", re.I)
 
 
 def discover(inputs):
@@ -59,6 +60,30 @@ def succeeded(run, success_score=None):
     if success_score is not None and run.get("has_rewards", True):
         return run.get("score", 0) >= success_score
     return None
+
+
+def mark_success(rows, success_score=None, success_outcomes=(), *, plain_endings=True):
+    """Set `success` on every run of a comparison, as `rank` and `check` decide it.
+
+    Each row has `outcome`, `score` and `has_rewards`. With `success_outcomes`, only those
+    outcomes count. Otherwise, once any run is marked a success, runs that only say how they
+    ended are failures. Returns the rows that rule turned into failures.
+    """
+    wanted = {str(o).strip().lower() for o in success_outcomes}
+    for row in rows:
+        if wanted:
+            row["success"] = str(row["outcome"] or "").strip().lower() in wanted
+            if row["success"] and success_score is not None:
+                row["success"] = row["has_rewards"] and row["score"] >= success_score
+        else:
+            row["success"] = succeeded(row, success_score)
+    if not plain_endings or not any(row["success"] for row in rows):
+        return []
+    # Dropping them instead would keep only the episodes everyone solved.
+    ended = [row for row in rows if row["success"] is None and _ENDED.match(row["outcome"] or "")]
+    for row in ended:
+        row["success"] = False
+    return ended
 
 
 def success_step(run):

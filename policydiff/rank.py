@@ -13,20 +13,18 @@ import json
 import math
 import os
 import random
-import re
 import shlex
 import sys
 from collections import Counter, OrderedDict
 from pathlib import Path
 from statistics import NormalDist, fmean, stdev
 
-from .scan import SUFFIXES, group_key, succeeded, success_step
+from .scan import SUFFIXES, group_key, mark_success, succeeded, success_step
 
 RECORDINGS = SUFFIXES + (".pdrec.jsonl", ".pdrec.jsonl.gz")
 CONFIDENCE = 0.95
 FLIPS = 10_000
 _EPS = 1e-9
-_ENDED = re.compile(r"\s*(time limit|terminated|truncated)[\s.!]*$", re.I)
 
 
 # --- Reading -------------------------------------------------------------------------
@@ -441,24 +439,13 @@ def rank(inputs, *, by=None, metric=None, success_score=None, task=None, group_b
         rows = [r for r in rows if task.lower() in str(r["scene"][0] or "").lower()]
         if not rows:
             raise ValueError(f"No recordings have {task!r} in their task name")
-    for row in rows:
-        if wanted:
-            row["success"] = str(row["outcome"] or "").strip().lower() in wanted
-            if row["success"] and success_score is not None:
-                row["success"] = row["has_rewards"] and row["score"] >= success_score
-        else:
-            row["success"] = succeeded(row, success_score)
-    if any(r["success"] for r in rows) and metric != "reward":
-        # Runs marked as successes make plain endings failures. Dropping them would keep only scenes everyone solved.
-        ended = [r for r in rows if r["success"] is None and _ENDED.match(r["outcome"] or "")]
-        for row in ended:
-            row["success"] = False
-        if ended:
-            seen = ", ".join(f"'{text}'" for text in OrderedDict.fromkeys(r["outcome"] for r in ended))
-            notes.append(
-                f"{len(ended)} runs ended with {seen} and count as failures, because other runs are marked as "
-                "successes. If those endings are successes too, use --success-outcome."
-            )
+    ended = mark_success(rows, success_score, wanted, plain_endings=metric != "reward")
+    if ended:
+        seen = ", ".join(f"'{text}'" for text in OrderedDict.fromkeys(r["outcome"] for r in ended))
+        notes.append(
+            f"{len(ended)} runs ended with {seen} and count as failures, because other runs are marked as "
+            "successes. If those endings are successes too, use --success-outcome."
+        )
     if metric is None:
         known = success_score is not None or any(r["success"] is not None for r in rows)
         metric = "success" if known else "reward"

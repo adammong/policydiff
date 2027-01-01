@@ -39,6 +39,7 @@ from .adapters import (
     get_adapter,
 )
 from .artifacts import Issue, check, check_pair, validate
+from .labels import apply_labels, read_labels
 from .ros_commands import fallback_note, friendly_name, read_run
 from .policy_info import attach, load_policies
 from .recorder import FORMAT_VERSION, Run, _validate_dt, _write_json
@@ -2189,6 +2190,7 @@ def import_recordings(
     stream: TextIO | None = None,
     policies: list[str | Path] | None = None,
     policy_info: list[str | Path] | None = None,
+    outcomes: str | Path | None = None,
 ) -> int:
     """Import one paired/single recording or two single-run inputs into PolicyDiff JSON.
 
@@ -2209,6 +2211,7 @@ def import_recordings(
         raise ValueError("--policy-info adds details to the models given with --policies")
     # Read the models first, so a bad one stops the import before any questions are asked.
     described = load_policies(policies, policy_info) if policies else None
+    labels = read_labels(outcomes) if outcomes is not None else None
 
     loaded_map = load_import_mapping(mapping)
     saved_map = _clone_import_mapping(loaded_map)
@@ -2369,6 +2372,8 @@ def import_recordings(
                 print("Re-run with --yes to apply safe automatic fixes.", file=err)
             return 2
 
+        if labels:
+            apply_labels(episodes, labels, out)
         if save_map_path is not None:
             written = save_import_mapping(saved_map, save_map_path)
             print(f"Saved mapping to {written}", file=out)
@@ -2616,6 +2621,8 @@ def import_recordings(
         saved_map.dt = None
         if save_map_path is not None:
             print("  the episodes have different intervals, so the saved map leaves dt out", file=out)
+    if labels:
+        apply_labels(payload, labels, out)
     if save_map_path is not None:
         written = save_import_mapping(saved_map, save_map_path)
         print(f"Saved mapping to {written}", file=out)
@@ -2710,6 +2717,13 @@ def register(subparsers) -> None:
     )
     imp.add_argument("--task", help="Task name stored in the output recording")
     imp.add_argument(
+        "--outcomes",
+        type=Path,
+        metavar="CSV",
+        help="Say which runs succeeded: a CSV with columns run (A or B), episode, outcome (success or failure) "
+        "and optionally task, time (seconds) and note",
+    )
+    imp.add_argument(
         "--names",
         nargs="+",
         metavar="NAME",
@@ -2755,4 +2769,5 @@ def run(args) -> int:
         non_interactive=args.non_interactive,
         policies=args.policies,
         policy_info=args.policy_info,
+        outcomes=args.outcomes,
     )
