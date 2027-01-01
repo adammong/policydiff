@@ -2301,6 +2301,8 @@ def import_recordings(
         dt = float(_validate_dt(dt))
     if policy_info and not policies:
         raise ValueError("--policy-info adds details to the models given with --policies")
+    if states:
+        states = [topic.removesuffix(":position") for topic in states]
     # Read the models first, so a bad one stops the import before any questions are asked.
     described = load_policies(policies, policy_info) if policies else None
     labels = read_labels(outcomes) if outcomes is not None else None
